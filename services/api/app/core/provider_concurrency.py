@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import threading
 import time
@@ -118,6 +119,10 @@ class ProviderBusyError(Exception):
 
 class ProviderShutdownError(ProviderBusyError):
     """Admission was refused, or a call aborted, because of shutdown."""
+
+
+class ProviderDeadlineExceeded(TimeoutError):
+    """The wall-clock budget for the operation elapsed."""
 
 
 @dataclass
@@ -213,7 +218,7 @@ class ProviderLimiters:
         self.shutdown_event = asyncio.Event()
 
         self._pending: dict[str, int] = {name: 0 for name in _RESOURCE_ORDER}
-        self._inflight: dict[asyncio.Task, ProviderCallScope] = {}
+        self._inflight: dict[asyncio.Future, ProviderCallScope] = {}
 
     # -- construction -----------------------------------------------------
 
@@ -453,7 +458,7 @@ class _CallerObservation:
 
 
 def _on_worker_metrics(
-    task: asyncio.Task,
+    task: asyncio.Future,
     operation: str,
     resource: str,
     cancel_event,
@@ -544,7 +549,7 @@ def _release_all(permits: Sequence[asyncio.BoundedSemaphore]) -> None:
 
 
 def _completion_future(
-    task: asyncio.Task,
+    task: asyncio.Future,
     loop,
     *,
     label: str = "call",
@@ -561,7 +566,7 @@ def _completion_future(
     """
     waiter = loop.create_future()
 
-    def _settle(done: asyncio.Task) -> None:
+    def _settle(done: asyncio.Future) -> None:
         if waiter.done():
             # The caller already went away: consume the outcome.
             if not done.cancelled():
@@ -880,7 +885,7 @@ async def _acquire_one(
         _record_admission(operation, resource, outcome, _now() - started)
 
 
-def _on_worker_done(task: asyncio.Task, limiters: ProviderLimiters) -> None:
+def _on_worker_done(task: asyncio.Future, limiters: ProviderLimiters) -> None:
     """Release permits for a finished worker (the only release path).
 
     The worker's outcome is delivered to (or consumed by) its completion
@@ -907,8 +912,8 @@ async def run_bounded(
 ) -> _T:
     """Run one provider call under admission control.
 
-    ``fn`` is invoked exactly once, in a worker thread, with
-    ``cancel_event=``. ``resources`` lists every permit the call needs;
+    ``fn`` is invoked in a worker thread with a cancellation event and
+    the absolute deadline. ``resources`` lists every permit the call needs;
     they are acquired in canonical order under ONE admission deadline
     computed here (never two sequential budgets).
 
@@ -985,10 +990,19 @@ async def run_bounded(
 
     worker_started_at = _now()
 
+    worker_deadline = None if deadline_at is None else (
+        time.monotonic() + (deadline_at - loop.time())
+    )
+
+    def work():
+        if scope.cancel_event.is_set():
+            raise ProviderCallAborted("Provider call was cancelled before dispatch")
+        if worker_deadline is not None and time.monotonic() >= worker_deadline:
+            raise ProviderDeadlineExceeded()
+        return fn(*args, cancel_event=scope.cancel_event, deadline_at=worker_deadline)
+
     try:
-        task = loop.create_task(
-            asyncio.to_thread(fn, *args, cancel_event=scope.cancel_event)
-        )
+        task = loop.run_in_executor(None, contextvars.copy_context().run, work)
     except BaseException:
         _release_all(acquired)
         observation.finish("unexpected")
@@ -1013,8 +1027,20 @@ async def run_bounded(
 
     waiter = _completion_future(task, loop)
 
+    deadline = asyncio.timeout_at(deadline_at)
     try:
-        result = await waiter
+        async with deadline:
+            result = await waiter
+            if deadline_at is not None and loop.time() >= deadline_at:
+                raise ProviderDeadlineExceeded()
+    except TimeoutError as exc:
+        if deadline.expired() or isinstance(exc, ProviderDeadlineExceeded):
+            observation.finish("provider_failure")
+            scope.cancel()
+            _abandon_waiter(waiter)
+            raise ProviderDeadlineExceeded() from None
+        observation.finish(_caller_outcome_of(exc))
+        raise
     except asyncio.CancelledError:
         # Stop further retries; the worker keeps running and its permit
         # is released by the callback when the thread returns.

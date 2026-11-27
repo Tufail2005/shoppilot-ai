@@ -1,0 +1,24 @@
+-- Phase 6.13: order detail responses include their line items.
+--
+-- The backend reads order_items to build GET /orders/{id}. It never
+-- writes them: there is no order or order-item write endpoint, and the
+-- seed runs as the migration role. The grant is therefore read-only.
+--
+-- Table-level rather than column-level because every column is needed
+-- for the response or its ordering (id, order_id, product_id, quantity,
+-- price, created_at) and the table holds no PII. This matches the
+-- existing table-level SELECT on products and orders.
+--
+-- RLS on order_items stays enabled and the existing
+-- order_items_select_via_order_access policy is unchanged. The
+-- application role bypasses RLS, so ownership is enforced in the
+-- application SQL before the item query runs.
+--
+-- Deliberately not granted: INSERT, UPDATE, DELETE, TRUNCATE,
+-- REFERENCES, TRIGGER, MAINTAIN, sequences, and any client-role
+-- (anon/authenticated) access.
+--
+-- Forward-only and additive: no schema, constraint, index or policy
+-- change, and no other table's privileges change.
+
+grant select on public.order_items to shoppilot_api;

@@ -1,0 +1,203 @@
+[CmdletBinding()]
+param(
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh')]
+    [string]$Mode = 'Verify',
+    [ValidateRange(1000, 10000)]
+    [int]$PortOffset = 1000,
+    [switch]$Offline
+)
+
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
+$apiDir = Join-Path $repo 'services\api'
+$python = Join-Path $apiDir '.venv\Scripts\python.exe'
+$prep = Join-Path $PSScriptRoot 'prepare_phase610_stack.py'
+if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Create the services/api .venv and install the backend test dependencies first.'
+}
+Get-Command npx.cmd -ErrorAction Stop | Out-Null
+
+$projectId = 'shoppilot_phase610_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$scratch = Join-Path $tempRoot $projectId
+$scratchSupabase = Join-Path $scratch 'supabase'
+$scratchMigrations = Join-Path $scratchSupabase 'migrations'
+$scratchConfig = Join-Path $scratchSupabase 'config.toml'
+$dbPort = 54322 + $PortOffset
+$httpPort = 54321 + $PortOffset
+$cli = @('--yes')
+if ($Offline) { $cli += '--offline' }
+$cli += 'supabase@3.4.0'
+$envKeys = @(
+    'TEST_SUPABASE_DB_PORT', 'TEST_SUPABASE_HTTP_PORT', 'TEST_STACK_ID',
+    'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
+    'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
+    'INGESTION_RECOVERY_INTERVAL_SECONDS'
+)
+$savedEnv = @{}
+foreach ($key in $envKeys) {
+    $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+}
+
+function Invoke-TestPython {
+    & $python @args
+    if ($LASTEXITCODE -ne 0) {
+        throw "Disposable verification command failed with exit code $LASTEXITCODE."
+    }
+}
+
+function Invoke-IsolatedSupabase {
+    & npx.cmd @cli @args --workdir $scratch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Disposable Supabase command failed with exit code $LASTEXITCODE."
+    }
+}
+
+$ownsScratch = $false
+$startAttempted = $false
+try {
+    New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
+    $ownsScratch = $true
+    New-Item -ItemType Directory -Path $scratchMigrations -Force | Out-Null
+    $localConfig = Get-Content -LiteralPath (Join-Path $repo 'supabase\config.toml') -Raw
+    $localConfig = [regex]::Replace(
+        $localConfig, '(?m)^project_id = "[^"]+"', "project_id = `"$projectId`""
+    )
+    $localConfig = [regex]::Replace(
+        $localConfig, '(?m)^(port|shadow_port|inspector_port) = (\d+)',
+        { param($match) $match.Groups[1].Value + ' = ' + ([int]$match.Groups[2].Value + $PortOffset) }
+    )
+    $seedPattern = '(?m)(^\[db\.seed\]\r?\n(?:#[^\r\n]*\r?\n)*enabled = )true'
+    $localConfig = [regex]::Replace($localConfig, $seedPattern, '${1}false')
+    if ($localConfig -notmatch '(?m)^\[db\.seed\]\r?\n(?:#[^\r\n]*\r?\n)*enabled = false') {
+        throw 'Could not disable automatic seeding in the disposable configuration.'
+    }
+    [IO.File]::WriteAllText($scratchConfig, $localConfig)
+
+    $m4 = '20261125120000_phase_6_9_3_m4_remove_legacy_support_agent.sql'
+    $claims = '20261126120000_phase_6_12_ingestion_claims.sql'
+    $migrations = Get-ChildItem -LiteralPath (Join-Path $repo 'supabase\migrations') -Filter '*.sql' -File
+    if ($m4 -notin $migrations.Name) { throw 'The existing M4 migration is required.' }
+    if ($claims -notin $migrations.Name) { throw 'The Phase 6.12 migration is required.' }
+    foreach ($migration in ($migrations | Where-Object { $Mode -eq 'Fresh' -or $_.Name -lt $m4 })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+    }
+
+    $password = [guid]::NewGuid().ToString('N')
+    $env:TEST_SUPABASE_DB_PORT = [string]$dbPort
+    $env:TEST_SUPABASE_HTTP_PORT = [string]$httpPort
+    $env:TEST_STACK_ID = $projectId
+    $env:TEST_DATABASE_URL = "postgresql://shoppilot_api:${password}@127.0.0.1:${dbPort}/postgres"
+    $env:TEST_ADMIN_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:${dbPort}/postgres"
+    $env:PYTHONDONTWRITEBYTECODE = '1'
+    $env:RAG_ACCEPTANCE = '0'
+    $env:KB_LIVE_GEMINI = '0'
+    # Recovery race tests control their own sweeps; avoid a lifespan timer
+    # racing fixtures during the ordinary full-suite run.
+    $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
+
+    Write-Host "Starting $projectId on loopback API $httpPort and database $dbPort."
+    $startAttempted = $true
+    Invoke-IsolatedSupabase start -x 'studio,imgproxy,edge-runtime,logflare,vector' | Out-Null
+    $stack = Invoke-IsolatedSupabase status --output json | Out-String | ConvertFrom-Json
+    $dbEndpoint = [uri]$stack.DB_URL
+    $httpEndpoint = [uri]$stack.API_URL
+    $storageEndpoint = [uri]$stack.STORAGE_S3_URL
+    if (
+        $dbEndpoint.Host -ne '127.0.0.1' -or $dbEndpoint.Port -ne $dbPort -or
+        $httpEndpoint.Host -ne '127.0.0.1' -or $httpEndpoint.Port -ne $httpPort -or
+        $storageEndpoint.Host -ne '127.0.0.1' -or $storageEndpoint.Port -ne $httpPort -or
+        -not $stack.SERVICE_ROLE_KEY
+    ) {
+        throw 'The disposable stack did not report the configured database, API, and Storage endpoints.'
+    }
+    $env:TEST_SUPABASE_SERVICE_ROLE_KEY = $stack.SERVICE_ROLE_KEY
+
+    if ($Mode -eq 'Fresh') {
+        Invoke-TestPython -B $prep fresh-replay
+        return
+    }
+
+    Invoke-TestPython -B $prep before-m4
+    foreach ($migration in ($migrations | Where-Object { $_.Name -ge $m4 -and $_.Name -lt $claims })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+    }
+    Invoke-IsolatedSupabase migration up --local
+    $snapshot = Join-Path $scratch 'before-claims.json'
+    Invoke-TestPython -B $prep before-claims --snapshot $snapshot
+    foreach ($migration in ($migrations | Where-Object Name -ge $claims)) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+    }
+    Invoke-IsolatedSupabase migration up --local
+    Invoke-TestPython -B $prep after-claims --snapshot $snapshot
+    Invoke-TestPython -B $prep after-migrations
+
+    Push-Location -LiteralPath $apiDir
+    try {
+        $pytest = @('-B', '-m', 'pytest', '-q', '-rs', '-p', 'no:cacheprovider', '--tb=short')
+        if ($Mode -in @('Verify', 'All')) {
+            Invoke-TestPython @pytest `
+                'tests/test_rag_query_integration.py::TestEmptyRetrieval::test_no_chunks_returns_exact_message_without_generation_call' `
+                'tests/test_retrieval_integration.py::TestContractsAndEdgeCases::test_configured_cutoff_uses_a_strict_boundary' `
+                'tests/test_retrieval_integration.py::TestContractsAndEdgeCases::test_no_evidence_when_every_ready_chunk_fails_cutoff'
+            Invoke-TestPython @pytest 'tests/test_rag_query_integration.py' 'tests/test_retrieval_integration.py'
+            Invoke-TestPython @pytest -s 'tests/test_db_reliability_integration.py' `
+                'tests/test_ingestion_integration.py::test_large_document_with_statement_timeout'
+            Invoke-TestPython @pytest
+            $security = @(
+                'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
+                'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
+                'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
+                'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py'
+            )
+            $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
+                Select-Object -ExpandProperty FullName
+            $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_13_*.py' -File |
+                Select-Object -ExpandProperty FullName
+            Invoke-TestPython @pytest @security
+        }
+        if ($Mode -in @('Live', 'All')) {
+            $env:RAG_ACCEPTANCE = '1'
+            & $python @pytest -v -s -m live_provider 'tests/test_rag_acceptance.py'
+            $ragExit = $LASTEXITCODE
+            $env:KB_LIVE_GEMINI = '1'
+            & $python @pytest -v -s 'tests/test_kb_lifecycle_acceptance.py'
+            $kbExit = $LASTEXITCODE
+            Invoke-TestPython -B $prep check
+            if ($ragExit -ne 0 -or $kbExit -ne 0) {
+                throw "Live Gemini acceptance exit codes: RAG $ragExit; KB lifecycle $kbExit."
+            }
+        }
+        Invoke-TestPython -B $prep check
+    }
+    finally {
+        Pop-Location
+    }
+}
+finally {
+    try {
+        if ($ownsScratch) {
+            $resolvedScratch = (Resolve-Path -LiteralPath $scratch).Path
+            if (
+                $resolvedScratch -ne $scratch -or
+                (Get-Item -LiteralPath $resolvedScratch -Force).Attributes -band
+                    [IO.FileAttributes]::ReparsePoint
+            ) {
+                throw 'Unexpected disposable workspace path. Automatic cleanup stopped.'
+            }
+            if ($startAttempted) {
+                $writtenConfig = Get-Content -LiteralPath $scratchConfig -Raw
+                if ($writtenConfig -notmatch ('(?m)^project_id = "' + $projectId + '"\r?$')) {
+                    throw 'Unexpected Supabase project identity. Automatic cleanup stopped.'
+                }
+                Invoke-IsolatedSupabase stop --no-backup
+            }
+            Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
+        }
+    }
+    finally {
+        foreach ($key in $envKeys) {
+            [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process')
+        }
+    }
+}

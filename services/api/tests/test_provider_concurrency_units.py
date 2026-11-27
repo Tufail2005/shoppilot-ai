@@ -54,6 +54,37 @@ async def _wait_until(predicate, *, timeout: float = 5.0) -> None:
 
 
 class TestPermitLifetime:
+    def test_wall_deadline_and_shutdown_keep_active_worker_permit(self):
+        from app.core.provider_concurrency import ProviderDeadlineExceeded
+
+        async def scenario():
+            limiters = _limiters(embedding=1)
+            started = threading.Event()
+            release = threading.Event()
+
+            def work(*, cancel_event, deadline_at):
+                assert deadline_at is not None
+                started.set()
+                assert release.wait(2)
+                assert cancel_event.is_set()
+
+            caller = asyncio.create_task(run_bounded(
+                "embedding", limiters, work,
+                deadline_at=asyncio.get_running_loop().time() + 0.25,
+            ))
+            try:
+                assert await asyncio.to_thread(started.wait, 1)
+                with pytest.raises(ProviderDeadlineExceeded):
+                    await caller
+                await limiters.aclose(timeout=0.01)
+                assert limiters.embedding.locked()
+                assert len(limiters._inflight) == 1
+            finally:
+                release.set()
+            await _wait_until(lambda: not limiters.embedding.locked())
+
+        asyncio.run(scenario())
+
     def test_permit_is_held_while_a_cancelled_worker_still_runs(self):
         async def scenario():
             limiters = _limiters(embedding=1, rag_wait=0.05)
@@ -61,7 +92,7 @@ class TestPermitLifetime:
             release = threading.Event()
             completed = []
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 completed.append(True)
@@ -98,7 +129,7 @@ class TestPermitLifetime:
             release = threading.Event()
             started = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "ok"
@@ -128,7 +159,7 @@ class TestPermitLifetime:
 
             asyncio.get_running_loop().set_exception_handler(handler)
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 raise RuntimeError("abandoned failure")
@@ -180,7 +211,7 @@ class TestAdmissionFastPath:
             started = threading.Event()
             calls = []
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 calls.append(1)
                 started.set()
                 release.wait(5.0)
@@ -286,7 +317,7 @@ class TestCombinedAdmission:
             limiters = _limiters(embedding=4)
             calls = []
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 calls.append(1)
                 return "vectors"
 
@@ -365,7 +396,7 @@ class TestCombinedAdmission:
             peak = []
             gate = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 concurrent.append(1)
                 peak.append(len(concurrent))
                 gate.wait(2.0)
@@ -397,7 +428,7 @@ class TestShutdown:
             await limiters.embedding.acquire()
             calls = []
 
-            def fn(*, cancel_event=None):  # pragma: no cover - must not run
+            def fn(*, cancel_event=None, deadline_at=None):  # pragma: no cover - must not run
                 calls.append(1)
                 return "no"
 
@@ -438,7 +469,7 @@ class TestShutdown:
             release = threading.Event()
             started = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "late"
@@ -475,7 +506,7 @@ class TestShutdown:
             limiters = _limiters(embedding=1)
             started = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 cancel_event.wait(5.0)
                 raise ProviderCallAborted("shutdown")
@@ -498,7 +529,7 @@ class TestShutdown:
             release = threading.Event()
             started = threading.Event()
 
-            def ingestion_fn(*, cancel_event=None):
+            def ingestion_fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "batch"
@@ -873,7 +904,7 @@ class TestCallerOutcomeMetrics:
         async def scenario():
             limiters = _limiters(embedding=4)
 
-            def failing_fn(*, cancel_event=None):
+            def failing_fn(*, cancel_event=None, deadline_at=None):
                 raise EmbeddingError("simulated", stage="provider_request")
 
             with pytest.raises(EmbeddingError):
@@ -918,7 +949,7 @@ class TestWorkerMetrics:
             release = threading.Event()
             started = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "late success"
@@ -988,7 +1019,7 @@ class TestWorkerMetrics:
             release = threading.Event()
             started = threading.Event()
 
-            def late_failure(*, cancel_event=None):
+            def late_failure(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 raise EmbeddingError(
@@ -1043,7 +1074,7 @@ class TestWorkerMetrics:
         async def scenario():
             limiters = _limiters(embedding=4)
 
-            def aborted_fn(*, cancel_event=None):
+            def aborted_fn(*, cancel_event=None, deadline_at=None):
                 raise ProviderCallAborted("simulated retry-loop abort")
 
             with pytest.raises(ProviderShutdownError):
@@ -1077,7 +1108,7 @@ class TestWorkerMetrics:
         async def scenario():
             limiters = _limiters(embedding=4)
 
-            def failing_fn(*, cancel_event=None):
+            def failing_fn(*, cancel_event=None, deadline_at=None):
                 raise EmbeddingError("boom", stage="embedding_timeout")
 
             with pytest.raises(EmbeddingError):
@@ -1100,7 +1131,7 @@ class TestWorkerMetrics:
         async def scenario():
             limiters = _limiters(embedding=4)
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 return "done"
 
             for _ in range(3):
@@ -1140,7 +1171,7 @@ class TestWorkerMetrics:
             limiters = _limiters(embedding=2)
             holder["limiters"] = limiters
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 return "done"
 
             assert await run_bounded("embedding", limiters, fn) == "done"
@@ -1175,7 +1206,7 @@ class TestWorkerMetrics:
             limiters = _limiters(embedding=2)
             holder["limiters"] = limiters
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 return "done"
 
             assert await run_bounded("embedding", limiters, fn) == "done"
@@ -1196,7 +1227,7 @@ class TestWorkerMetrics:
             started = threading.Event()
             release = threading.Event()
 
-            def fn(*, cancel_event=None):
+            def fn(*, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "late"

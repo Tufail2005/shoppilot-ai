@@ -16,6 +16,7 @@ from app.repositories import documents as documents_repository
 
 
 _DOCUMENT_ID = uuid.uuid4()
+_ATTEMPT = uuid.uuid4()
 
 _FAKE_UPDATED_ROW = (
     _DOCUMENT_ID,
@@ -68,10 +69,9 @@ class RecordingCursor:
         return self._row
 
 
-def _assert_single_parameterized_update(cursor: RecordingCursor):
-    assert len(cursor.statements) == 1
+def _assert_parameterized_update(cursor: RecordingCursor):
 
-    sql, params = cursor.statements[0]
+    sql, params = cursor.statements[-1]
     # No client input is ever interpolated into the SQL text: when
     # parameters exist they are all bound through placeholder lists.
     assert params is not None
@@ -89,13 +89,14 @@ class TestMarkDocumentReady:
         cursor = RecordingCursor(row=_FAKE_UPDATED_ROW)
 
         document = asyncio.run(
-            documents_repository.mark_document_ready(
+            documents_repository._mark_document_ready(
                 cursor,
                 document_id=_DOCUMENT_ID,
+                ingestion_attempt=_ATTEMPT,
             )
         )
 
-        sql, params = _assert_single_parameterized_update(cursor)
+        sql, params = _assert_parameterized_update(cursor)
 
         assert document["id"] == _DOCUMENT_ID
         assert document["status"] == "ready"
@@ -107,16 +108,16 @@ class TestMarkDocumentReady:
         assert "failure_message = NULL" in sql
         # Ready is written as the enum literal.
         assert "status = 'ready'" in sql
-        # Exactly one parameter: the document id.
-        assert params == [_DOCUMENT_ID]
+        assert params == [_DOCUMENT_ID, _ATTEMPT]
 
     def test_zero_rows_transitioned_returns_none(self):
         cursor = RecordingCursor(row=None)
 
         document = asyncio.run(
-            documents_repository.mark_document_ready(
+            documents_repository._mark_document_ready(
                 cursor,
                 document_id=_DOCUMENT_ID,
+                ingestion_attempt=_ATTEMPT,
             )
         )
 
@@ -137,12 +138,15 @@ class TestMarkDocumentFailed:
             documents_repository.mark_document_failed(
                 cursor,
                 document_id=_DOCUMENT_ID,
+                ingestion_attempt=_ATTEMPT,
                 stage="database_insertion",
                 message="The document chunks could not be stored",
             )
         )
 
-        sql, params = _assert_single_parameterized_update(cursor)
+        assert "FOR UPDATE" in cursor.statements[0][0]
+        assert "clock_timestamp()" in cursor.statements[1][0]
+        sql, params = _assert_parameterized_update(cursor)
 
         assert document["id"] == _DOCUMENT_ID
         assert document["status"] == "failed"
@@ -158,6 +162,7 @@ class TestMarkDocumentFailed:
             "database_insertion",
             "The document chunks could not be stored",
             _DOCUMENT_ID,
+            _ATTEMPT,
         ]
 
     def test_zero_rows_transitioned_returns_none(self):
@@ -167,6 +172,7 @@ class TestMarkDocumentFailed:
             documents_repository.mark_document_failed(
                 cursor,
                 document_id=_DOCUMENT_ID,
+                ingestion_attempt=_ATTEMPT,
                 stage="database_insertion",
                 message="The document chunks could not be stored",
             )
@@ -180,9 +186,10 @@ class TestRowMapping:
         cursor = RecordingCursor(row=_FAKE_UPDATED_ROW)
 
         document = asyncio.run(
-            documents_repository.mark_document_ready(
+            documents_repository._mark_document_ready(
                 cursor,
                 document_id=_DOCUMENT_ID,
+                ingestion_attempt=_ATTEMPT,
             )
         )
 

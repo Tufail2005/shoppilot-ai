@@ -60,7 +60,8 @@ class TestCancelledIngestionMarker:
         async def cancelled_ingestion(*args, **kwargs):
             raise asyncio.CancelledError()
 
-        async def fake_record(pool, document_id, *, stage, message):
+        async def fake_record(pool, document_id, ingestion_attempt, *, stage, message):
+            assert ingestion_attempt == _DOCUMENT_ID
             recorded.append((document_id, stage, message))
             return {"status": "failed"}
 
@@ -78,6 +79,7 @@ class TestCancelledIngestionMarker:
                     object(),
                     object(),
                     document=_document(),
+                    ingestion_attempt=_DOCUMENT_ID,
                 )
 
             # The marker is detached: it has NOT written anything yet at
@@ -104,7 +106,7 @@ class TestCancelledIngestionMarker:
         async def cancelled_ingestion(*args, **kwargs):
             raise asyncio.CancelledError()
 
-        async def failing_record(pool, document_id, *, stage, message):
+        async def failing_record(pool, document_id, ingestion_attempt, *, stage, message):
             raise RuntimeError("database unavailable")
 
         monkeypatch.setattr(
@@ -123,6 +125,7 @@ class TestCancelledIngestionMarker:
                     object(),
                     object(),
                     document=_document(),
+                    ingestion_attempt=_DOCUMENT_ID,
                 )
 
             await _drain_marker_tasks()
@@ -149,7 +152,7 @@ class TestCancelledIngestionMarker:
                 stage="embedding_generation",
             )
 
-        async def fake_record(pool, document_id, *, stage, message):
+        async def fake_record(pool, document_id, ingestion_attempt, *, stage, message):
             recorded.append((document_id, stage, message))
             return {"status": "failed"}
 
@@ -166,6 +169,7 @@ class TestCancelledIngestionMarker:
                 object(),
                 object(),
                 document=_document(),
+                ingestion_attempt=_DOCUMENT_ID,
             )
         )
 
@@ -180,7 +184,7 @@ class TestCancelledIngestionMarker:
 
         # No running event loop: scheduling is impossible, and the
         # helper must degrade to a log rather than break cancellation.
-        documents_module._record_cancellation(object(), _DOCUMENT_ID)
+        documents_module._record_cancellation(object(), _DOCUMENT_ID, _DOCUMENT_ID)
 
         messages = "\n".join(
             record.getMessage() for record in caplog.records
@@ -198,16 +202,10 @@ class TestLimitersPlumbing:
 
         async def recording_ingestion(*args, **kwargs):
             seen.update(kwargs)
-            return 3
-
-        async def fake_mark_ready(pool, document_id):
             return {"status": "ready"}
 
         monkeypatch.setattr(
             ingestion_module, "ingest_document", recording_ingestion
-        )
-        monkeypatch.setattr(
-            documents_module, "_mark_document_ready", fake_mark_ready
         )
 
         sentinel_limiters = object()
@@ -219,6 +217,7 @@ class TestLimitersPlumbing:
                 object(),
                 object(),
                 document=_document(),
+                ingestion_attempt=_DOCUMENT_ID,
                 limiters=sentinel_limiters,
                 deadline_at=sentinel_deadline,
             )
@@ -228,3 +227,4 @@ class TestLimitersPlumbing:
         assert seen["limiters"] is sentinel_limiters
         assert seen["deadline_at"] == sentinel_deadline
         assert seen["document_id"] == _DOCUMENT_ID
+        assert seen["ingestion_attempt"] == _DOCUMENT_ID

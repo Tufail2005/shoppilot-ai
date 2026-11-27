@@ -1,9 +1,11 @@
 import uuid
 
 from fastapi import HTTPException, status
-from psycopg import AsyncCursor
+from psycopg import AsyncCursor, errors
 
+from app.repositories import audit as audit_repository
 from app.repositories import profiles as profiles_repository
+from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
 
 from app.services import ownership
@@ -24,7 +26,7 @@ async def _get_role(
             detail="User profile not found",
         )
 
-    if role not in ("customer", "support_agent", "admin"):
+    if role not in ("customer", "admin"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Insufficient permissions",
@@ -83,6 +85,7 @@ async def create_ticket(
     *,
     user_id: uuid.UUID,
     subject: str,
+    description: str | None,
     order_id: uuid.UUID | None,
 ) -> dict:
     role = await _get_role(cursor, user_id=user_id)
@@ -103,12 +106,32 @@ async def create_ticket(
 
     # The authenticated user determines customer_id.
     # Never accept customer_id from the request body.
-    return await tickets_repository.create_ticket(
+    ticket = await tickets_repository.create_ticket(
         cursor,
         customer_id=user_id,
         order_id=order_id,
         subject=subject,
+        description=description,
     )
+
+    # Same transaction as the insert: an audit failure rolls the ticket
+    # back. Only identifiers and lifecycle values are recorded; subject,
+    # description and any other customer content stay out of audit.
+    await audit_repository.insert_audit_log(
+        cursor,
+        actor_id=user_id,
+        actor_type=role,
+        action="ticket.created",
+        resource="public.tickets",
+        metadata={
+            "ticket_id": str(ticket["id"]),
+            "status": ticket["status"],
+            "priority": ticket["priority"],
+            "assigned_to_type": ticket["assigned_to_type"],
+        },
+    )
+
+    return ticket
 
 
 async def update_ticket(
@@ -120,10 +143,10 @@ async def update_ticket(
 ) -> dict:
     role = await _get_role(cursor, user_id=user_id)
 
-    if role not in ("support_agent", "admin"):
+    if role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only support agents or admins can update tickets",
+            detail="Only admins can update tickets",
         )
 
     # Refuse an empty PATCH request.
@@ -141,7 +164,9 @@ async def update_ticket(
                 detail=f"{field} cannot be null",
             )
 
-    ticket = await tickets_repository.get_ticket(
+    # Row lock: concurrent mutations serialize, and the comparison below
+    # always sees the committed state.
+    ticket = await tickets_repository.get_ticket_for_update(
         cursor,
         ticket_id=ticket_id,
     )
@@ -152,24 +177,31 @@ async def update_ticket(
             detail="Ticket not found",
         )
 
-    # A ticket can only be assigned to another support agent or admin.
-    if updates.get("assigned_to") is not None:
-        assignee_role = await profiles_repository.get_profile_role(
+    # Unchanged fields are dropped, so a status sent alongside a valid
+    # priority change cannot trip the transition trigger.
+    changed = {
+        field: value
+        for field, value in updates.items()
+        if ticket[field] != value
+    }
+
+    if not changed:
+        # No-op PATCH: no write, no updated_at change, no audit record.
+        return ticket
+
+    try:
+        updated_ticket = await tickets_repository.update_ticket(
             cursor,
-            user_id=str(updates["assigned_to"]),
+            ticket_id=ticket_id,
+            updates=changed,
         )
-
-        if assignee_role not in ("support_agent", "admin"):
+    except errors.CheckViolation as exc:
+        if exc.diag.constraint_name == "tickets_status_transition":
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Assignee must be a support agent or admin",
-            )
-
-    updated_ticket = await tickets_repository.update_ticket(
-        cursor,
-        ticket_id=ticket_id,
-        updates=updates,
-    )
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid ticket status transition",
+            ) from None
+        raise
 
     if updated_ticket is None:
         raise HTTPException(
@@ -177,4 +209,62 @@ async def update_ticket(
             detail="Ticket not found",
         )
 
+    metadata: dict = {
+        "ticket_id": str(ticket_id),
+        "changed_fields": sorted(changed),
+    }
+
+    for field in ("status", "priority"):
+        if field in changed:
+            metadata[f"previous_{field}"] = ticket[field]
+            metadata[f"new_{field}"] = changed[field]
+
+    # Same transaction as the update: an audit failure rolls the ticket
+    # change back.
+    await audit_repository.insert_audit_log(
+        cursor,
+        actor_id=user_id,
+        actor_type=role,
+        action="ticket.updated",
+        resource="public.tickets",
+        metadata=metadata,
+    )
+
     return updated_ticket
+
+
+async def list_ticket_messages(
+    cursor: AsyncCursor,
+    *,
+    user_id: uuid.UUID,
+    ticket_id: uuid.UUID,
+    limit: int,
+    offset: int,
+) -> tuple[list[dict], int]:
+    role = await _get_role(cursor, user_id=user_id)
+
+    # Resource ownership is enforced before any message is read. A
+    # customer can only resolve a ticket they own; admins resolve all.
+    customer_id = user_id if role == "customer" else None
+
+    ticket = await tickets_repository.get_ticket(
+        cursor,
+        ticket_id=ticket_id,
+        customer_id=customer_id,
+    )
+
+    if ticket is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ticket not found",
+        )
+
+    # Internal messages are administrator-only, derived from the trusted
+    # server-side role. There is no client parameter for this.
+    return await ticket_messages_repository.list_messages(
+        cursor,
+        ticket_id=ticket_id,
+        include_internal=role == "admin",
+        limit=limit,
+        offset=offset,
+    )

@@ -9,12 +9,8 @@ test_admin_document_deletion.py; the real-Storage removal policy runs
 against the actual local Storage service in
 test_storage_deletion_policy.py.
 
-Focus here: the failure sequencing and sanitization decisions of
-``documents_service.delete_document`` that are hard to induce through
-the test client — a commit failure AFTER a successful Storage removal
-(the documented row-without-object residual), statement failures
-BEFORE the removal, the 404-before-any-Storage-call rule, and the log
-hygiene policy (stage + exception type only, never paths or messages).
+Focus here: DB-first sequencing, commit reconciliation, cleanup failure,
+404 without Storage access, and sanitized logs.
 """
 
 import asyncio
@@ -32,9 +28,6 @@ from app.storage import DOCUMENTS_BUCKET
 _DOCUMENT_ID = uuid.UUID("00000000-0000-0000-0000-00000000f08e")
 _STORAGE_PATH = f"uploads/{_DOCUMENT_ID}.pdf"
 
-_DETAIL_404 = {"detail": "Document not found"}
-_DETAIL_503 = {"detail": "Document storage is temporarily unavailable"}
-_DETAIL_500 = {"detail": "Document could not be deleted"}
 
 
 class _FakeCursor:
@@ -51,6 +44,7 @@ class _FakeCursor:
         self._fail_statement = fail_statement
         self._statement_counter = 0
         self._last_deleted_path: str | None = None
+        self._exists = None
 
     async def execute(self, sql: str, params: list | None = None) -> None:
         self._statement_counter += 1
@@ -61,11 +55,15 @@ class _FakeCursor:
         if self._fail_statement == self._statement_counter:
             raise RuntimeError("simulated database failure")
 
-        if params:
-            # The only statement is DELETE ... RETURNING storage_path.
+        if "SELECT EXISTS" in sql:
+            self._exists = str(params[0]) in self._rows or params[0] in self._rows.values()
+        else:
+            self._exists = None
             self._last_deleted_path = self._rows.get(str(params[0]))
 
     async def fetchone(self) -> tuple | None:
+        if self._exists is not None:
+            return (self._exists,)
         if self._last_deleted_path is None:
             return None
 
@@ -101,6 +99,7 @@ class _FakeConnection:
             raise RuntimeError("simulated commit failure")
 
         self.commit_calls += 1
+        self._cursor._rows.clear()
 
     async def rollback(self) -> None:
         self.rollback_calls += 1
@@ -129,10 +128,10 @@ class _FakeStorageBucket:
         self._state = state
 
     def remove(self, paths: list[str]) -> list:
+        self._state.removes.extend(paths)
+        assert self._state.connection.commit_calls == 1
         if self._state.fail_removal:
             raise RuntimeError("simulated storage outage during removal")
-
-        self._state.removes.extend(paths)
 
         # The real Storage API returns metadata for removed objects and
         # [] for missing ones; a fake only needs the recording surface.
@@ -169,6 +168,7 @@ def _make_service(
     connection = _FakeConnection(cursor, fail_commit=fail_commit)
     pool = _FakePool(connection)
     state = _FakeStorageState(fail_removal=fail_removal)
+    state.connection = connection
     storage = _FakeStorage(state)
 
     return pool, storage, state, connection, cursor
@@ -196,9 +196,8 @@ class TestSuccessfulDeletionUnits:
         # ... one commit, no rollback (clean exit), ...
         assert connection.commit_calls == 1
         assert connection.rollback_calls == 0
-        # ... and a single parameterized DELETE WITHOUT any manual
-        # chunk deletion statement from the service or repository.
-        assert len(cursor.statements) == 1
+        # One DELETE, followed by a read-only reference check.
+        assert len(cursor.statements) == 2
         sql, params = cursor.statements[0]
         assert "DELETE FROM public.documents" in sql
         assert "document_chunks" not in sql
@@ -239,7 +238,7 @@ class TestUnknownDocumentUnits:
 
 
 class TestStorageFailureUnits:
-    def test_removal_failure_rolls_back_and_raises_sanitized_503(
+    def test_removal_failure_keeps_confirmed_db_deletion(
         self,
         caplog: pytest.LogCaptureFixture,
     ):
@@ -249,31 +248,24 @@ class TestStorageFailureUnits:
             fail_removal=True,
         )
 
-        with pytest.raises(HTTPException) as error:
-            asyncio.run(
-                documents_service.delete_document(
-                    pool,
-                    storage,
-                    document_id=_DOCUMENT_ID,
-                )
+        asyncio.run(
+            documents_service.delete_document(
+                pool,
+                storage,
+                document_id=_DOCUMENT_ID,
             )
+        )
 
-        assert error.value.status_code == 503
-        assert error.value.detail == "Document storage is temporarily unavailable"
-
-        # Never committed: the row (and cascaded chunks) survive.
-        assert connection.commit_calls == 0
-        assert connection.rollback_calls >= 1
-        # The removal was attempted once; its remote outcome is
-        # uncertain by design and the service does not claim either
-        # way — only the database side is pinned here (not committed).
+        assert connection.commit_calls == 1
+        assert connection.rollback_calls == 0
+        assert state.removes == [_STORAGE_PATH]
 
         messages = "\n".join(
             record.getMessage() for record in caplog.records
         )
 
         # Stage + exception type only; no path, no chained message.
-        assert "storage_removal" in messages
+        assert "Storage cleanup removal failed" in messages
         assert "RuntimeError" in messages
         assert "simulated" not in messages
         assert _STORAGE_PATH not in messages
@@ -281,14 +273,10 @@ class TestStorageFailureUnits:
 
 
 class TestDatabaseFailureUnits:
-    def test_commit_failure_after_removal_returns_sanitized_500(
+    def test_commit_failure_with_surviving_row_preserves_object(
         self,
         caplog: pytest.LogCaptureFixture,
     ):
-        """The committed-object-gone residual: after a successful
-        removal the commit fails — a possible row-without-object state
-        that a later retry heals (missing-object removal is verified
-        idempotent on the real Storage API)."""
         caplog.set_level(logging.DEBUG)
 
         pool, storage, state, connection, cursor = _make_service(
@@ -305,18 +293,16 @@ class TestDatabaseFailureUnits:
             )
 
         assert error.value.status_code == 500
-        assert error.value.detail == "Document could not be deleted"
+        assert error.value.detail == "Document deletion could not be confirmed"
 
-        # The removal was attempted (its remote result may already be
-        # applied); the database side never reported success.
-        assert state.removes == [_STORAGE_PATH]
+        assert state.removes == []
         assert connection.commit_calls == 0
 
         messages = "\n".join(
             record.getMessage() for record in caplog.records
         )
 
-        assert "database_deletion" in messages
+        assert "database_commit" in messages
         assert "RuntimeError" in messages
         assert "simulated" not in messages
         assert _STORAGE_PATH not in messages

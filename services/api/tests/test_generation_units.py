@@ -7,7 +7,7 @@ requests and replays canned responses. No live Gemini call is made.
 """
 
 import asyncio
-import re
+import json
 import threading
 from types import SimpleNamespace
 
@@ -73,8 +73,20 @@ def _completion(output_text: str, status: str = "completed") -> SimpleNamespace:
     return SimpleNamespace(status=status, output_text=output_text, steps=[])
 
 
+def model_output(*claims):
+    return json.dumps({
+        "outcome": "answer" if claims else "abstain",
+        "claims": [
+            {"text": text, "support": [
+                {"source_number": number, "quote": quote} for number, quote in support
+            ]}
+            for text, support in claims
+        ],
+    })
+
+
 def _default_response_factory(request):
-    return _completion("Returns are accepted within 30 days. [1]")
+    return _completion(model_output(("Returns take 30 days.", [(1, "within 30 days")])))
 
 
 class FakeInteractionsApi:
@@ -85,12 +97,14 @@ class FakeInteractionsApi:
         self.response_factory = response_factory
         self.error = error
 
-    def create(self, *, model, input, system_instruction, store, timeout=_UNSET):
+    def create(self, *, model, input, system_instruction, store, response_format, generation_config, timeout=_UNSET):
         request = {
             "model": model,
             "input": input,
             "system_instruction": system_instruction,
             "store": store,
+            "response_format": response_format,
+            "generation_config": generation_config,
         }
 
         if timeout is not _UNSET:
@@ -185,6 +199,8 @@ class TestRequestShape:
         _make_provider(api).generate(_prompt())
 
         assert api.requests[0]["store"] is False
+        assert api.requests[0]["response_format"]["mime_type"] == "application/json"
+        assert api.requests[0]["generation_config"] == {"max_output_tokens": 4096}
 
 
 # ---------------------------------------------------------------------------
@@ -369,170 +385,80 @@ class TestProviderTimeouts:
 
 
 class TestCitationValidation:
-    def test_valid_references_map_to_correct_source_references(self):
+    def test_server_renders_markers_and_copies_metadata(self):
         prompt = _prompt()
-        text = "Details [2] and [1]."
-
-        answer, citations = validate_citations(text, prompt.sources)
-
-        assert answer == text
-        assert [(c.number, c.chunk_id, c.document_id) for c in citations] == [
-            (2, "chunk-2", "doc-2"),
-            (1, "chunk-1", "doc-1"),
-        ]
-
-    def test_citation_fields_are_copied_from_source_reference(self):
-        prompt = _prompt()
-        reference = prompt.sources[0]
-
-        _, (citation,) = validate_citations("[1]", prompt.sources)
-
-        assert isinstance(citation, Citation)
-        assert citation.number == reference.number
-        assert citation.chunk_id == reference.chunk_id
-        assert citation.document_id == reference.document_id
-        assert citation.document_title == reference.document_title
-        assert citation.chunk_index == reference.chunk_index
-
-    def test_repeated_valid_markers_remain_and_citations_deduplicate(self):
-        prompt = _prompt()
-        text = "[2] then [1] then [2]."
-
-        answer, citations = validate_citations(text, prompt.sources)
-
-        assert answer == text
-        assert [c.number for c in citations] == [2, 1]
-
-    @pytest.mark.parametrize(
-        ("answer_text", "expected_answer"),
-        [
-            ("[7]", ""),
-            ("[0]", ""),
-            ("[99]", ""),
-            (
-                "A sentence with no reference markers.",
-                "A sentence with no reference markers.",
-            ),
-            (
-                "A sentence mentioning reference [7] inside prose.",
-                "A sentence mentioning reference inside prose.",
-            ),
-        ],
-    )
-    def test_invalid_or_unknown_references_are_removed(
-        self, answer_text, expected_answer
-    ):
-        prompt = build_rag_prompt(_PROMPT_QUERY, _PROMPT_CHUNKS)
-
-        answer, citations = validate_citations(answer_text, prompt.sources)
-
-        assert answer == expected_answer
-        assert citations == ()
-        assert re.search(r"\[\d+", answer) is None
-
-    def test_answer_with_only_invalid_markers_leaves_no_dangling_marker(self):
-        prompt = _prompt()
-
-        answer, citations = validate_citations(
-            "Unsupported [0] claims [7] and [99].", prompt.sources
+        output = model_output(
+            ("Delivery and returns are covered.", [(2, "3-5 business days"), (1, "within 30 days")]),
+            ("Return window is 30 days.", [(1, "Returns are accepted"), (1, "within 30 days")]),
+        )
+        answer, citations = validate_citations(output, prompt.sources)
+        assert answer == "Delivery and returns are covered. [2, 1]\nReturn window is 30 days. [1]"
+        assert citations == (
+            Citation(2, "chunk-2", "doc-2", "Shipping Handbook", 2),
+            Citation(1, "chunk-1", "doc-1", "Return Policy", 0),
         )
 
-        assert answer == "Unsupported claims and ."
-        assert citations == ()
-        assert re.search(r"\[\d+", answer) is None
+    @pytest.mark.parametrize("number", [0, -1, 3, 99])
+    def test_any_unknown_reference_rejects_the_entire_answer(self, number):
+        output = model_output(("Returns.", [(1, "within 30 days"), (number, "within 30 days")]))
+        assert validate_citations(output, _prompt().sources) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
 
-    def test_mixed_valid_and_invalid_references_keep_only_valid_ones(self):
-        prompt = _prompt()
-        text = "Claim [3] and [1] and [42]."
+    @pytest.mark.parametrize("quote", ["   ", "...", "30", "none", "3-5 business days", "invented text"])
+    def test_nonmeaningful_or_wrong_source_quotes_abstain(self, quote):
+        output = model_output(("Unsupported claim.", [(1, quote)]))
+        assert validate_citations(output, _prompt().sources) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
 
-        answer, citations = validate_citations(text, prompt.sources)
+    @pytest.mark.parametrize("marker", ["[9]", "[1, 9]", "[1;99]", "\uff3b\uff11\uff3d", "[source 2]", "[^1]", "<source 9>"])
+    def test_model_citation_markup_rejects_the_entire_answer(self, marker):
+        output = model_output((f"Unsupported claim {marker}", [(1, "within 30 days")]))
+        assert validate_citations(output, _prompt().sources) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
 
-        assert answer == "Claim and [1] and ."
-        assert [c.number for c in citations] == [1]
+    def test_answer_needs_sources_and_explicit_abstention_needs_none(self):
+        assert validate_citations(model_output(), _prompt().sources) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
+        answer = model_output(("Return window is 30 days.", [(1, "within 30 days")]))
+        assert validate_citations(answer, ()) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
 
-    def test_bracketed_list_keeps_only_mapped_numbers(self):
-        # The confirmed Phase 6 defect reproduction shape: one mapped and
-        # one invented number inside a single bracketed list. The mapped
-        # reference stays, the invented one is removed.
-        chunks = [
-            *_PROMPT_CHUNKS,
-            {
-                **_PROMPT_CHUNKS[0],
-                "id": "chunk-3",
-                "document_id": "doc-3",
-                "chunk_index": 5,
-            },
-        ]
-        prompt = build_rag_prompt(_PROMPT_QUERY, chunks)
+    @pytest.mark.parametrize("raw", [
+        None, "", "free text [1]", "{}{}", "NaN", '[' * 2000,
+        '{"outcome":"answer","outcome":"abstain","claims":[]}',
+        '{"outcome":"abstain","claims":[],"extra":"secret"}',
+        '{"outcome":"abstain","claims":[{"text":"unsupported","support":[]}]}',
+        '{"outcome":"answer","claims":[]}',
+        '{"outcome":"answer","claims":[{"text":"a","support":[{"source_number":1,"source_number":2,"quote":"quoted"}]}]}',
+        '{"outcome":"answer","claims":[{"text":"a","support":[{"source_number":NaN,"quote":"quoted"}]}]}',
+        model_output(("  ", [(1, "within 30 days")])),
+        model_output(("valid shape other than type", [("1", "within 30 days")])),
+        model_output(("valid shape other than type", [(True, "within 30 days")])),
+        model_output(("x" * 481, [(1, "within 30 days")])),
+        model_output(("Claim", [(1, "x" * 321)])),
+        model_output(("Claim", [(1, "within 30 days")] * 3)),
+        model_output(("Claim", [(1, "within 30 days")]),) + (" " * 16384),
+        model_output(("Claim", [(1, "within 30 days")]),) + ("\U0001f600" * 4097),
+        model_output(*[("Claim", [(1, "within 30 days")])] * 5),
+        model_output(("\ud800", [(1, "within 30 days")])),
+        '{"outcome":"answer","claims":[{"text":"x","support":[]}]}',
+    ], ids=lambda _: "invalid-output")
+    def test_invalid_provider_output_has_a_sanitized_typed_error(self, raw):
+        with pytest.raises(GenerationError) as exc:
+            validate_citations(raw, _prompt().sources)
+        assert exc.value.stage == "invalid_output"
+        assert "secret" not in str(exc.value)
 
-        answer, citations = validate_citations(
-            "The return window is 7 days [3, 4].", prompt.sources
-        )
-
-        assert answer == "The return window is 7 days [3]."
-        assert [c.number for c in citations] == [3]
-
-    def test_answer_without_citation_markers_is_unchanged(self):
-        prompt = _prompt()
-        text = "Plain prose with no reference markers at all."
-
-        answer, citations = validate_citations(text, prompt.sources)
-
-        assert answer == text
-        assert citations == ()
-
-    def test_unknown_reference_never_fabricates_a_citation_object(self):
-        only_one_chunk = build_rag_prompt(_PROMPT_QUERY, _PROMPT_CHUNKS[:1])
-
-        answer, citations = validate_citations(
-            "Answering [1] but the model also claims [2].",
-            only_one_chunk.sources,
-        )
-
-        assert answer == "Answering [1] but the model also claims ."
-        assert [c.number for c in citations] == [1]
-        assert all(
-            c.chunk_id == "chunk-1" for c in citations
-        )
-
-    def test_empty_sources_produce_no_citations_and_no_markers(self):
-        answer, citations = validate_citations("[1] [2]", ())
-
-        assert citations == ()
-        assert re.search(r"\[\d+", answer) is None
-
-    def test_non_string_answer_fails_with_type_error(self):
-        prompt = _prompt()
-
-        with pytest.raises(TypeError):
-            validate_citations(None, prompt.sources)
-
-    def test_known_limitation_citations_prove_syntax_not_grounding(self):
-        # Deliberate documentation-style test: a well-formed citation
-        # list says nothing about factual support; Phase 14.7/15 own
-        # deeper checks. A text full of citations validates cleanly.
-        prompt = _prompt()
-        text = "[1] [2] unsupported claim [1] [2]."
-
-        answer, citations = validate_citations(text, prompt.sources)
-
-        assert answer == text
-        assert [c.number for c in citations] == [1, 2]
-
-
-# ---------------------------------------------------------------------------
-# Orchestrator
-# ---------------------------------------------------------------------------
+    def test_matching_quote_does_not_prove_the_claim(self):
+        output = model_output(("Returns take only 7 days.", [(1, "within 30 days")]))
+        answer, citations = validate_citations(output, _prompt().sources)
+        assert answer == "Returns take only 7 days. [1]"
+        assert len(citations) == 1
 
 
 class StubGenerationProvider:
     """Records generate requests and returns a canned answer."""
 
-    def __init__(self, answer="Generated answer. [1]"):
+    def __init__(self, answer=None):
         self.requests = []
-        self._answer = answer
+        self._answer = model_output() if answer is None else answer
 
-    def generate(self, prompt, *, cancel_event=None):
+    def generate(self, prompt, *, cancel_event=None, deadline_at=None):
         self.requests.append(prompt)
         return self._answer
 
@@ -546,11 +472,11 @@ class StubEmbeddingProvider:
             else [[0.1 * i for i in range(768)]]
         )
 
-    def embed_query(self, texts, *, cancel_event=None):
+    def embed_query(self, texts, *, cancel_event=None, deadline_at=None):
         self.requests.append(list(texts))
         return list(self._vectors)
 
-    def embed_documents(self, texts, *, cancel_event=None):
+    def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
         raise AssertionError("unit test must not embed documents")
 
 
@@ -585,7 +511,7 @@ class TestGenerateRagAnswer:
         monkeypatch.setattr(
             generation_module.retrieval_service, "retrieve", fake_retrieve
         )
-        generator = StubGenerationProvider("Returns take 30 days. [2]")
+        generator = StubGenerationProvider(model_output(("Shipping takes 3-5 days.", [(2, "3-5 business days")])))
 
         result = asyncio.run(
             generate_rag_answer(
@@ -598,7 +524,7 @@ class TestGenerateRagAnswer:
         )
 
         assert isinstance(result, RagAnswer)
-        assert result.answer == "Returns take 30 days. [2]"
+        assert result.answer == "Shipping takes 3-5 days. [2]"
         assert [c.number for c in result.citations] == [2]
 
         # The generation received the prompt built from those chunks.
@@ -606,7 +532,7 @@ class TestGenerateRagAnswer:
         assert generator.requests[0].question == _PROMPT_QUERY
         assert len(generator.requests[0].sources) == len(chunk_dicts)
 
-    def test_full_generation_removes_invented_citation_marker(
+    def test_full_generation_rejects_answer_with_fabricated_reference(
         self, monkeypatch
     ):
         chunk_dicts = _PROMPT_CHUNKS
@@ -620,7 +546,7 @@ class TestGenerateRagAnswer:
             generation_module.retrieval_service, "retrieve", fake_retrieve
         )
         generator = StubGenerationProvider(
-            "Returns take 30 days. [1] and invented [9]."
+            model_output(("Returns take 30 days.", [(1, "within 30 days"), (9, "within 30 days")]))
         )
 
         result = asyncio.run(
@@ -634,10 +560,8 @@ class TestGenerateRagAnswer:
         )
 
         assert isinstance(result, RagAnswer)
-        # The invented [9] marker is removed; every remaining marker
-        # maps to exactly one returned citation.
-        assert result.answer == "Returns take 30 days. [1] and invented ."
-        assert [c.number for c in result.citations] == [1]
+        assert result.answer == INSUFFICIENT_EVIDENCE_MESSAGE
+        assert result.citations == ()
 
     def test_empty_retrieval_returns_exact_message_without_generation_call(
         self, monkeypatch
@@ -727,7 +651,7 @@ class TestGenerateRagAnswer:
         )
 
         class FailingProvider:
-            def generate(self, prompt, *, cancel_event=None):
+            def generate(self, prompt, *, cancel_event=None, deadline_at=None):
                 raise GenerationError(
                     "The RAG answer could not be generated",
                     stage="generation_request",
@@ -785,7 +709,7 @@ class TestProviderFactory:
 
         created = {}
 
-        def fake_client_factory(*, api_key):
+        def fake_client_factory(*, api_key, **kwargs):
             created["api_key"] = api_key
             return SimpleNamespace(interactions="fake-interactions")
 
@@ -828,7 +752,7 @@ class TestProviderFactory:
         monkeypatch.setattr(
             genai,
             "Client",
-            lambda *, api_key: SimpleNamespace(interactions=api),
+            lambda *, api_key, **kwargs: SimpleNamespace(interactions=api),
         )
 
         provider = create_gemini_generation_provider()
@@ -862,7 +786,7 @@ class TestProviderFactory:
         monkeypatch.setattr(
             genai,
             "Client",
-            lambda *, api_key: SimpleNamespace(interactions=api),
+            lambda *, api_key, **kwargs: SimpleNamespace(interactions=api),
         )
 
         provider = create_gemini_generation_provider()
@@ -875,7 +799,7 @@ class TestProviderFactory:
 
         api = FakeInteractionsApi()
 
-        def fake_client_factory(*, api_key):
+        def fake_client_factory(*, api_key, **kwargs):
             return SimpleNamespace(interactions=api)
 
         monkeypatch.setattr(
@@ -913,8 +837,7 @@ class TestRagPromptIntegration:
 
         # Builder-assigned reference numbers are part of the sources
         # exactly as built; the adapter never renumbers.
-        assert "[1]" in sources_text
-        assert "[2]" in sources_text
+        assert [item["source_number"] for item in json.loads(sources_text)] == [1, 2]
 
     def test_source_references_are_plain_values_for_citation_mapping(self):
         prompt = _prompt()
@@ -938,7 +861,7 @@ class SequencedInteractionsApi(FakeInteractionsApi):
         self.pending_errors = list(errors)
 
     def create(
-        self, *, model, input, system_instruction, store, timeout=_UNSET
+        self, *, model, input, system_instruction, store, response_format, generation_config, timeout=_UNSET
     ):
         if self.pending_errors:
             error = self.pending_errors.pop(0)
@@ -960,6 +883,8 @@ class SequencedInteractionsApi(FakeInteractionsApi):
             input=input,
             system_instruction=system_instruction,
             store=store,
+            response_format=response_format,
+            generation_config=generation_config,
             timeout=timeout,
         )
 
@@ -1104,7 +1029,7 @@ class TestBoundedRetries:
         monkeypatch.setattr(
             genai,
             "Client",
-            lambda *, api_key: SimpleNamespace(
+            lambda *, api_key, **kwargs: SimpleNamespace(
                 interactions=FakeInteractionsApi()
             ),
         )

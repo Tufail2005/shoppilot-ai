@@ -43,6 +43,9 @@ _LABEL_KEYS = {
     "ingestion_outcome",
     "stage",
     "document_lifecycle_outcome",
+    "claim_event",
+    "cleanup_stage",
+    "cleanup_outcome",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}

@@ -1,24 +1,8 @@
-"""Local Supabase integration tests for POST /rag/query (Phase 6.4).
+"""Endpoint integration on the fixture-only Supabase corpus.
 
-Run against the local Supabase stack the rest of the suite requires
-(``tests/conftest.py``): the real connection pool, the real role
-resolution through ``require_role`` (``public.profiles``), and the real
-pgvector ``<=>`` query over ``documents``/``document_chunks``. Both
-Gemini providers are faked through the endpoint's own FastAPI
-dependencies, so no embedding or generation network call is ever made.
-
-Documents/chunks are seeded with crafted 768-dimensional vectors
-exactly like ``tests/test_retrieval_integration.py``: the query vector
-has distance-0 twins in a public ``ready`` document and in an internal
-``ready`` document, so the visibility filter (not relevance) decides
-what can reach each role. Rows use unique titles/paths and are deleted
-in ``finally``.
-
-The empty-retrieval endpoint test replaces the repository's
-``retrieve_chunks`` with an empty result (retrieval has no similarity
-threshold, so any visible ready chunk would otherwise always be
-returned); the full pipeline above it — embedding, prompt building, and
-the no-generation decision — still runs untouched.
+Auth role lookup, the restricted pool and pgvector are real. Gemini
+providers are deterministic stubs. The empty-evidence case queries an
+axis orthogonal to every seeded embedding.
 """
 
 import os
@@ -34,6 +18,13 @@ from app.services import rag as rag_service
 from app.services.embeddings import EMBEDDING_DIMENSIONS, EmbeddingError
 from app.services.generation import GenerationError
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
+from tests.test_generation_units import model_output
+
+
+pytestmark = [
+    pytest.mark.isolated_rag_corpus,
+    pytest.mark.usefixtures("clean_rag_corpus"),
+]
 
 
 _DATABASE_URL = os.environ["DATABASE_URL"]  # set by tests/conftest.py
@@ -156,7 +147,7 @@ class Seed:
 
 
 @pytest.fixture
-def kb(client: TestClient) -> Seed:
+def kb(clean_rag_corpus, client: TestClient) -> Seed:
     """Seeded public/internal ready documents with cleanup."""
 
     seeded = Seed()
@@ -174,7 +165,7 @@ class StubQueryProvider:
         self.error = error
         self.calls: list[list[str]] = []
 
-    def embed_query(self, texts, *, cancel_event=None):
+    def embed_query(self, texts, *, cancel_event=None, deadline_at=None):
         self.calls.append(list(texts))
 
         if self.error is not None:
@@ -182,25 +173,24 @@ class StubQueryProvider:
 
         return [list(self.vector) for _ in texts]
 
-    def embed_documents(self, texts, *, cancel_event=None):
+    def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
         raise AssertionError("retrieval must only call embed_query")
 
 
 class StubGenerationProvider:
     """Records generate requests; replays a canned answer or error."""
 
-    def __init__(self, *, answer: str = _CANNED_ANSWER, error=None):
+    def __init__(self, *, error=None):
         self.requests: list = []
-        self.answer = answer
         self.error = error
 
-    def generate(self, prompt, *, cancel_event=None) -> str:
+    def generate(self, prompt, *, cancel_event=None, deadline_at=None) -> str:
         self.requests.append(prompt)
 
         if self.error is not None:
             raise self.error
 
-        return self.answer
+        return model_output(("Grounded answer.", [(1, prompt.sources[0].content)]))
 
 
 class Providers:
@@ -282,7 +272,7 @@ class TestRoleAccess:
 
     @pytest.mark.parametrize(
         "role_fixture_name",
-        ["agent_client", "admin_client"],
+        ["admin_client"],
     )
     def test_staff_roles_can_reach_internal_documents(
         self, request, providers: Providers, kb: Seed, role_fixture_name
@@ -402,14 +392,9 @@ class TestEmptyRetrieval:
         self,
         customer_client: TestClient,
         providers: Providers,
-        monkeypatch: pytest.MonkeyPatch,
+        kb: Seed,
     ):
-        async def no_chunks(cursor, *, query_embedding, visibility):
-            return []
-
-        monkeypatch.setattr(
-            retrieval_repository, "retrieve_chunks", no_chunks
-        )
+        providers.embedding.vector = [0.0, 0.0, 1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 3)
 
         response = _post(customer_client, {"query": _QUERY})
 
@@ -480,8 +465,10 @@ class TestFailureSanitization:
         providers: Providers,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        async def failing_retrieve_chunks(cursor, *, query_embedding, visibility):
-            raise RuntimeError("simulated database failure")
+        async def failing_retrieve_chunks(
+            cursor, *, query_embedding, visibility, max_cosine_distance
+        ):
+            raise psycopg.DatabaseError("simulated database failure")
 
         monkeypatch.setattr(
             retrieval_repository,

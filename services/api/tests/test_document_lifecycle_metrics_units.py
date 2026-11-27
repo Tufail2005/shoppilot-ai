@@ -129,7 +129,7 @@ def _document() -> dict:
 
 
 async def _successful_ingestion(*args, **kwargs):
-    return 3
+    return {"status": "ready"}
 
 
 def _run_registered(pool, *, ingestion_impl) -> dict:
@@ -141,6 +141,7 @@ def _run_registered(pool, *, ingestion_impl) -> dict:
             object(),  # storage
             object(),  # embedding provider
             document=_document(),
+            ingestion_attempt=_FAKE_UPDATED_ROW[0],
         )
 
     return asyncio.run(runner())
@@ -191,16 +192,17 @@ class TestLifecycleOutcomes:
     def test_ready_status_conflict_records_conflict_exactly_once(
         self, metrics, monkeypatch
     ):
+        async def lost_claim(*args, **kwargs):
+            raise IngestionError("Ingestion claim lost", stage="claim_lost")
+
         monkeypatch.setattr(
-            ingestion_module, "ingest_document", _successful_ingestion
+            ingestion_module, "ingest_document", lost_claim
         )
 
-        # Real `_mark_document_ready` with a zero-row guarded update:
-        # a newer terminal status already won.
         try:
             _run_registered(
                 _StatusPool(RecordingCursor(row=None)),
-                ingestion_impl=_successful_ingestion,
+                ingestion_impl=lost_claim,
             )
         except HTTPException as exc:
             assert exc.status_code == 500
@@ -245,22 +247,22 @@ class TestLifecycleOutcomes:
     def test_unexpected_persistence_failure_records_unexpected_exactly_once(
         self, metrics, monkeypatch
     ):
+        async def failing_ingestion(*args, **kwargs):
+            raise IngestionError("Ingestion failed", stage="database_insertion")
+
         monkeypatch.setattr(
-            ingestion_module, "ingest_document", _successful_ingestion
+            ingestion_module, "ingest_document", failing_ingestion
         )
 
-        # The cursor explodes: `_mark_document_ready` maps the
-        # persistence failure to the same sanitized 500 as before, and
-        # the lifecycle layer sees an `unexpected` outcome.
         try:
             _run_registered(
                 _StatusPool(RecordingCursor(row=_FAKE_UPDATED_ROW, fail=True)),
-                ingestion_impl=_successful_ingestion,
+                ingestion_impl=failing_ingestion,
             )
         except HTTPException as exc:
             assert exc.status_code == 500
             assert exc.detail == (
-                documents_module._STATUS_CONFLICT_DETAIL_READY
+                documents_module._STATUS_CONFLICT_DETAIL_FAILED
             )
         else:
             raise AssertionError("expected the sanitized persistence 500")
@@ -275,7 +277,7 @@ class TestLifecycleOutcomes:
         async def cancelled_ingestion(*args, **kwargs):
             raise asyncio.CancelledError()
 
-        async def fake_record(pool, document_id, *, stage, message):
+        async def fake_record(pool, document_id, ingestion_attempt, *, stage, message):
             recorded.append((document_id, stage, message))
             return {"status": "failed"}
 
@@ -293,6 +295,7 @@ class TestLifecycleOutcomes:
                     object(),
                     object(),
                     document=_document(),
+                    ingestion_attempt=_FAKE_UPDATED_ROW[0],
                 )
 
             # The detached marker has not written anything yet; the

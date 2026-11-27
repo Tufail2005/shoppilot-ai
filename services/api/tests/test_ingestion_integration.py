@@ -20,12 +20,14 @@ cannot:
 
 import asyncio
 import os
+import time
 import uuid
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.config import settings
 from app.db import create_pool
 from app.repositories import documents as documents_repository
 from app.services.chunking import chunk_text
@@ -37,10 +39,41 @@ from tests.ingestion_fakes import (
     FakeStorageState,
 )
 from tests.test_documents_units import _build_pdf
+from tests.conftest import _require_isolated_stack
 
 
 _BATCH_SIZE = 2
 _DATABASE_URL = os.environ["DATABASE_URL"]  # set by tests/conftest.py
+
+
+def test_large_document_with_statement_timeout(monkeypatch, request):
+    _require_isolated_stack()
+    monkeypatch.setattr(settings, "db_statement_timeout_ms", 10_000)
+    document_id, storage_path = request.getfixturevalue("document_row")
+    page_count = 128
+    pdf = _build_pdf([_page_text(4200)] * page_count)
+    expected = len(chunk_text(extract_text(pdf)))
+    assert expected >= 1_000
+    insert_chunks = documents_repository.insert_document_chunks
+    write_seconds = []
+
+    async def timed_insert(*args, **kwargs):
+        started = time.perf_counter()
+        inserted = await insert_chunks(*args, **kwargs)
+        write_seconds.append(time.perf_counter() - started)
+        return inserted
+
+    monkeypatch.setattr(documents_repository, "insert_document_chunks", timed_insert)
+    started = time.perf_counter()
+    assert _run_ingest(
+        document_id, storage_path, FakeEmbeddingProvider(), pdf_bytes=pdf, batch_size=16
+    )["status"] == "ready"
+    elapsed = time.perf_counter() - started
+    assert _count_chunks(document_id) == expected
+    print(
+        f"Large PDF: {page_count} pages, {expected} chunks; "
+        f"{write_seconds[0]:.2f}s DB write, {elapsed:.2f}s total"
+    )
 
 
 def _page_text(word_count: int) -> str:
@@ -59,17 +92,18 @@ def _connect() -> psycopg.Connection:
 
 
 def _create_document(storage_path: str) -> uuid.UUID:
+    document_id = uuid.uuid4()
     with _connect() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO public.documents (title, storage_path, visibility)
-                VALUES (%s, %s, 'internal')
-                RETURNING id
+                INSERT INTO public.documents (
+                    id, title, storage_path, visibility, ingestion_attempt, ingestion_expires_at
+                )
+                VALUES (%s, %s, %s, 'internal', %s, clock_timestamp() + interval '2 minutes')
                 """,
-                ("Ingestion Integration Test", storage_path),
+                (document_id, "Ingestion Integration Test", storage_path, document_id),
             )
-            document_id = cursor.fetchone()[0]
 
     return document_id
 
@@ -148,12 +182,14 @@ def _run_ingest(
     document_id: uuid.UUID,
     storage_path: str,
     provider: FakeEmbeddingProvider,
+    *,
+    pdf_bytes: bytes = _PDF_BYTES,
     **kwargs,
-) -> int:
+) -> dict:
     kwargs.setdefault("batch_size", _BATCH_SIZE)
 
     state = FakeStorageState()
-    state.objects[storage_path] = _PDF_BYTES
+    state.objects[storage_path] = pdf_bytes
     storage = FakeStorageClient(state)
 
     async def scenario():
@@ -168,6 +204,7 @@ def _run_ingest(
                 storage,
                 provider,
                 document_id=document_id,
+                ingestion_attempt=document_id,
                 storage_path=storage_path,
                 **kwargs,
             )
@@ -201,7 +238,7 @@ class TestSuccessfulIngestion:
 
         inserted = _run_ingest(document_id, storage_path, FakeEmbeddingProvider())
 
-        assert inserted == len(_EXPECTED_CHUNKS)
+        assert inserted["status"] == "ready"
 
         chunks = _load_chunks(document_id)
 
@@ -214,19 +251,18 @@ class TestSuccessfulIngestion:
 
 
 class TestDuplicateIngestion:
-    def test_replacement_semantics_leave_no_duplicates(self, document_row):
+    def test_finalized_attempt_cannot_replace_committed_chunks(self, document_row):
         document_id, storage_path = document_row
 
         first = _run_ingest(document_id, storage_path, FakeEmbeddingProvider(offset=1.0))
-        assert first == len(_EXPECTED_CHUNKS)
+        assert first["status"] == "ready"
         assert _count_chunks(document_id) == len(_EXPECTED_CHUNKS)
         embeddings_before = _load_embedding_texts(document_id)
 
-        # A second ingestion with different embeddings must replace the
-        # previous chunk set: no unique-violation, no duplicate rows.
-        second = _run_ingest(document_id, storage_path, FakeEmbeddingProvider(offset=2.0))
+        with pytest.raises(IngestionError) as error:
+            _run_ingest(document_id, storage_path, FakeEmbeddingProvider(offset=2.0))
 
-        assert second == len(_EXPECTED_CHUNKS)
+        assert error.value.stage == "claim_lost"
         assert _count_chunks(document_id) == len(_EXPECTED_CHUNKS)
 
         chunks = _load_chunks(document_id)
@@ -234,10 +270,7 @@ class TestDuplicateIngestion:
             range(len(_EXPECTED_CHUNKS))
         )
 
-        # The stored embeddings really were replaced, not merged.
-        embeddings_after = _load_embedding_texts(document_id)
-        assert len(embeddings_after) == len(embeddings_before)
-        assert embeddings_after != embeddings_before
+        assert _load_embedding_texts(document_id) == embeddings_before
 
 
 class TestFailureAtomicity:
@@ -284,7 +317,7 @@ class TestFailureAtomicity:
         # A clean retry succeeds: the rollback left no residue that
         # could collide with unique (document_id, chunk_index).
         inserted = _run_ingest(document_id, storage_path, FakeEmbeddingProvider())
-        assert inserted == len(_EXPECTED_CHUNKS)
+        assert inserted["status"] == "ready"
 
         chunks = _load_chunks(document_id)
         assert [chunk["chunk_index"] for chunk in chunks] == list(

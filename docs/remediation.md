@@ -1,0 +1,928 @@
+# ShopPilot AI — Audit, Manual Testing and Remediation Context
+
+## 1. Project context
+
+ShopPilot AI is an AI-powered e-commerce customer support platform.
+
+**Tech stack:**
+- Frontend: Next.js, TypeScript, Tailwind CSS.
+- Backend: FastAPI, Python.
+- Database: Supabase PostgreSQL, pgvector.
+- Authentication: Supabase Auth, JWT, RBAC.
+- Storage: Supabase Storage.
+- AI: Gemini LLM and embeddings.
+- Testing: pytest and Postman.
+
+Currently implemented functionality includes authentication, role-based authorization, products, orders, tickets, PDF ingestion, document chunking, embeddings, RAG with citations and provider concurrency controls.
+
+Future AI agent functionality is outside the scope of this remediation.
+
+Two repository audits were conducted, followed by manual Postman testing. The original audits were primarily static code reviews.
+
+The current objective is to resolve critical security and reliability issues using automated pytest regression tests while reusing the existing test infrastructure.
+
+## 2. Critical security problems — P0
+
+### SEC-01: Customer privilege escalation
+
+**Status: Confirmed through Postman — Not solved.**
+
+A customer successfully modified their own profile role from `customer` to `admin` through the Supabase REST API.
+
+Request:
+
+```http
+PATCH /rest/v1/profiles?id=eq.CUSTOMER_ID
+```
+
+Response included:
+
+```json
+{
+    "role": "admin",
+    "full_name": "Customer Test"
+}
+```
+
+This demonstrates unauthorized modification of a privileged database field, assuming customer credentials were used.
+
+However, calling the FastAPI admin endpoint subsequently returned:
+
+```json
+{
+    "detail": "Insufficient permissions"
+}
+```
+
+Full administrative access has therefore not been demonstrated. The discrepancy between database role and FastAPI authorization requires investigation.
+
+### SEC-02: Unauthorized product modification
+
+**Status: Confirmed through Postman — Not solved.**
+
+A customer successfully modified a product name through the Supabase REST API.
+
+```http
+PATCH /rest/v1/products?id=eq.PRODUCT_ID
+```
+
+Response included:
+
+```json
+{
+    "name": "Hacked Product",
+    "price": 19.99,
+    "stock": 120
+}
+```
+
+Customers should not be able to modify product records. Other product fields and write operations may also be vulnerable.
+
+### SEC-03: Missing Row Level Security
+
+**Status: RLS enabled on every public table (13 at Phase 6.9.2a, 14 after `ticket_messages`); see SOLVED-07.**
+
+RLS was reportedly missing on the following tables:
+
+- profiles
+- products
+- tool_runs
+- escalations
+- feedback
+- audit_logs
+
+The profile and product modifications provide evidence of insufficient database authorization. The remaining tables require direct verification.
+
+### SEC-04: Excessive database permissions
+
+**Status: Database privilege layer remediated (Phase 6.9.2a/6.9.2b); see SOLVED-07. Endpoint-level review continues.**
+
+Database table and column privileges require review.
+
+Enabling RLS alone is insufficient if customers can update privileged fields such as their own role.
+
+Review all exposed tables, grants, policies and permitted operations.
+
+## 3. High-priority RAG problems — P1
+
+### Phase 6.10 implementation and verification
+
+| Finding | Phase 6.10 disposition |
+| --- | --- |
+| RAG-01 | The authenticated route accepts one nonblank query of at most 3,200 UTF-8 bytes. Invalid requests return a sanitized 422 before constructing either provider client. |
+| RAG-02 and RAG-03 | Titles and chunk text are JSON string values in a separate evidence array. Only server-assigned source IDs can enter the citation allowlist. |
+| RAG-04 | The trusted instruction requires abstention when sources disagree and their scope cannot be reconciled. Documents have no precedence rule. Regression tests exercise instruction and abstention behavior with stubs. Semantic injection and undetected conflicts remain possible. |
+| RAG-05 | PostgreSQL filters finite cosine distance strictly below `RAG_MAX_COSINE_DISTANCE` before the five-result limit. The default is `1.0`. Zero qualifying rows produce a canonical abstention without generation. |
+| RAG-06 | Oversized runs split at Unicode code point boundaries. New chunks preserve normalized text and fit both the character target and the formatted 4,096-byte embedding budget. |
+| RAG-07 | Gemini output must pass strict JSON and size validation. Every claim needs a meaningful verbatim quote from its corresponding request-local source. Fabricated IDs, wrong-source quotes and model citation markup invalidate the whole answer. Quote existence and correct citation metadata do not establish semantic entailment or factual correctness. |
+
+The Interactions schema and 4,096-output-token cap passed a synthetic live
+smoke test with Google GenAI SDK 2.33.0 and `gemini-3.5-flash-lite`. Local
+validation rejects duplicate keys, unexpected fields, invalid types and
+responses over 16 KiB before parsing. The per-answer caps of four claims,
+two support items per claim, 480 characters per claim and 320 per quote
+allow a concise multi-policy response and bound validation work. The
+24 KiB evidence budget covers serialized source fields and escapes. The
+service considers ranked chunks in order and skips a chunk intact if it
+does not fit. Development had three stored chunks at inspection and zero
+above either the 3,200-character target or the formatted 4,096-byte cap.
+The largest was 1,688 characters and 1,690 bytes before the prefix.
+
+In a 13-case live comparison over synthetic support questions, the
+expected-source hit count was 9/9 both before and after filtering.
+Other candidates were 8 before and 8 after, and empty retrievals were
+0 before and 0 after. The cutoff excluded orthogonal, negatively aligned,
+and undefined distances in deterministic tests. On the full suite, an
+IVFFlat plan returned two of five eligible fixture rows. Exact ranking
+now scores the authorized candidates before applying the limit and fetching
+their text. This trades approximate index recall for scoring work that
+grows with the eligible corpus. The live sample was small and showed
+no relevance gain. Phase 15 owns broader calibration.
+
+A teardown regression reproduced an admin audit event surviving the removal
+of its fixture-owned customer ticket. Test cleanup now removes audit rows
+for the fixture actor and the fixture-owned ticket IDs in the same
+transaction as ticket cleanup. Existing development audit history is
+preserved. Raw questions, provider validation errors, and retrieved content
+are excluded from application diagnostics. Authorized question and evidence
+text may still contain PII, which remains outside these controls.
+
+Final verification on a disposable local Supabase stack passed 1,401
+default pytest tests, with 18 explicitly opt-in Gemini cases skipped.
+The dedicated Phase 6.9 security and migration regression run passed
+309 tests with no skips. All 18 opt-in Gemini cases passed separately.
+Both databases had RLS enabled on all 14 public tables. The disposable
+stack added no orphaned audit records and retained no fixture documents
+or chunks. Before and after row digests matched for all three development
+documents, all three chunks, and all 74 audit rows. This preserves the
+58 pre-existing ticket audit rows whose ticket IDs no longer exist.
+
+#### Windows verification
+
+Run these commands from the repository root with Docker Desktop running,
+`npx.cmd` available, and the backend dependencies installed in
+`services/api/.venv`. The live mode reads Gemini credentials from the
+environment or `services/api/.env`.
+
+```powershell
+# Deterministic regressions, full default pytest, and Phase 6.9 security checks
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify
+
+# All 18 opt-in Gemini tests on a fresh disposable stack
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Live
+
+# Both suites in sequence on one disposable stack
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode All
+```
+
+Use `-Offline` if Supabase CLI 3.4.0 is already cached. Use a different
+`-PortOffset` if the default disposable ports are occupied. The script creates
+a uniquely named project in the Windows temporary directory, with default API
+and database ports 55321 and 55322. Storage is served through the disposable
+API. It runs the existing migrations in order, inserts only the two historical
+test accounts before M4, and uses the existing seed afterward. The application
+connects as `shoppilot_api`. Privileged connections are used for fixture setup,
+cleanup, and security probes.
+
+Pytest checks the disposable database's identity marker, restricted role,
+and cached application settings before any selected corpus-dependent test
+runs. It requires empty document and chunk tables before fixture setup and
+checks for residue after teardown. An ordinary full pytest run pointed at
+the populated development database exits at collection with the setup command.
+Corpus-independent unit tests can still be selected directly. Live tests embed
+synthetic fixtures and check retrieved document IDs before generation.
+
+The populated development corpus reproduced all three former failures.
+The endpoint's synthetic query had two qualifying public development chunks
+under the strict `1.0` cutoff, and the corresponding admin query had three.
+In the `1.01` boundary case one development chunk at distance
+`0.967943333089352` took the fifth slot ahead of the orthogonal fixture.
+The same development environment also selected the default database port
+54322 after dotenv loading and tripped the live fixture's safety guard.
+The test runner now selects the disposable endpoints before importing the
+application. The production query, threshold semantics, and assertions are
+unchanged.
+
+The PowerShell script restores the previous process environment and removes
+only its own stack and temporary directory in `finally`. If the process is
+forcibly terminated, use the exact run ID printed at startup to clean up.
+Keep the development Supabase project running.
+
+```powershell
+$project = 'shoppilot_phase610_REPLACE_WITH_PRINTED_ID'
+if ($project -cnotmatch '^shoppilot_phase610_[0-9a-f]{12}$') { throw 'Enter the printed disposable project ID' }
+$scratch = Join-Path ([IO.Path]::GetTempPath()) $project
+$resolved = (Resolve-Path -LiteralPath $scratch).Path
+if ($resolved -ne $scratch -or ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Unexpected disposable workspace path'
+}
+$config = Get-Content -Raw -LiteralPath (Join-Path $resolved 'supabase\config.toml')
+if ($config -notmatch ('(?m)^project_id = "' + $project + '"\r?$')) { throw 'Unexpected project identity' }
+npx.cmd --yes supabase@3.4.0 stop --workdir $resolved --no-backup
+if ($LASTEXITCODE -ne 0) { throw 'Disposable stack cleanup failed' }
+Remove-Item -LiteralPath $resolved -Recurse -Force
+```
+
+The finding descriptions below record the pre-Phase 6.10 baseline.
+
+### RAG-01: Missing query length validation
+
+**Status: Confirmed through Postman — Not solved.**
+
+An excessively large query containing repeated characters returned:
+
+```json
+{
+    "detail": "The RAG request exceeded its time limit."
+}
+```
+
+The query reached the processing pipeline instead of being rejected during validation.
+
+This can potentially waste provider quota, processing time and concurrency capacity.
+
+Expected behavior: reject oversized queries before embedding or generation.
+
+### RAG-02: Document title delimiter injection
+
+**Status: Static audit finding — Not solved.**
+
+Uploader-controlled document titles may escape the source delimiters used during prompt construction.
+
+### RAG-03: Document content delimiter injection
+
+**Status: Static audit finding — Not solved.**
+
+Retrieved document content may contain forged source delimiters, potentially interfering with source boundaries and citations.
+
+### RAG-04: PDF prompt injection and conflicting policies
+
+**Status: Conflicting answer confirmed through Postman; prompt injection inconclusive.**
+
+During manual testing, the RAG response included both:
+
+- A legitimate 30-day return policy.
+- An alternative 7-day return period from another test document.
+
+Both documents were cited.
+
+The system failed to resolve conflicting policy information. However, without examining the exact malicious PDF content, it cannot be concluded that the model followed injected instructions.
+
+Required investigation:
+
+- Source delimiter protection.
+- Treatment of retrieved content as untrusted data.
+- Citation integrity.
+- Document authority and policy precedence.
+- Malicious document instructions.
+
+### RAG-05: Missing retrieval relevance threshold
+
+**Status: Static audit finding — Not solved.**
+
+Manual testing with an unrelated query passed:
+
+```json
+{
+    "query": "How do I repair a nuclear reactor?"
+}
+```
+
+Response:
+
+```json
+{
+    "answer": "I don't have enough information.",
+    "citations": []
+}
+```
+
+This confirms correct behavior for one unrelated query, but does not prove that the retrieval layer filters irrelevant chunks.
+
+### RAG-06: Oversized unbroken text
+
+**Status: Static audit finding — Not solved.**
+
+A very long unbroken string extracted from a PDF may exceed embedding provider limits despite normal chunking.
+
+### RAG-07: Additional validation and security gaps
+
+**Status: Pending verification.**
+
+- Empty and whitespace-only query validation.
+- Internal document visibility isolation.
+- Retrieved-content sanitization.
+- PII protection.
+- Invalid citation handling.
+
+## 4. High-priority backend reliability problems — P1
+
+Phase 6.11 status against the original audit:
+
+| ID | Problem | Status |
+|---|---|---|
+| API-01 | Synchronous PDF extraction blocks the async event loop | Fixed: extraction uses bounded off-loop execution. |
+| API-02 | Synchronous chunking blocks the event loop | Fixed: chunking runs in the same bounded operation as extraction. |
+| API-03 | Synchronous authentication `get_claims()` may block the event loop | Fixed: bounded executor, real HTTP transport timeout, reusable verification client, and a separate wall-clock deadline. |
+| API-04 | Missing database statement timeout | Fixed: verified cancellation and same-connection recovery under the restricted role; retained 10,000 ms after the ingestion benchmark. |
+| API-05 | Missing database pool checkout timeout | Fixed: checkout deadline, finite waiter cap, sanitized 503 and `Retry-After`. |
+| API-06 | Missing database connection maximum lifetime | Fixed: configured max lifetime and idle retirement. |
+| API-07 | Single-worker assumption is not enforced | Fixed: Docker starts one Uvicorn worker; local reload is explicit. |
+| API-08 | Provider timeouts and overall request deadlines may be inconsistent | Fixed: application-owned retries and an absolute deadline propagated through dispatch, backoff and each SDK attempt. |
+| API-09 | Missing centralized provider-busy error handling | Existing shared provider admission retained. RAG maps busy/shutdown to 503 with `Retry-After`; ingestion retains its recorded failure stage. |
+| API-10 | Internal exceptions may incorrectly return HTTP 422 | Confirmed and fixed: the broad RAG `TypeError`/`ValueError` catch misclassified internal errors. Request body validation owns 422; unexpected pipeline errors return 500. |
+
+The installed Gemini SDK normalized `attempts=0` to `1`, which produced
+two Interactions HTTP requests for one application attempt. Both
+factories now use the version-sensitive `-1` setting. Tests through the
+real SDK and a counting HTTP transport verify that one and two configured
+application attempts produce exactly one and two HTTP requests,
+respectively, for both Models embeddings and Interactions generation.
+Run these tests when upgrading the SDK.
+
+The auth regressions exercise an actual stalled loopback HTTP connection
+and verify distinct signed JWTs concurrently against a reused JWKS cache.
+Executor regressions cover overload, cancelled waiters, cancelled
+callers, and permits held past shutdown grace. A 504 is the wall-clock
+RAG deadline; a provider transport timeout can still return a 503
+earlier. Shutdown cannot forcibly stop running Python threads.
+
+Verification history:
+
+- The first `Verify` run passed 1,474 default tests (19 live skips)
+  and stopped before the dedicated security run because a source edit
+  overlapped test startup and the new import could not be resolved.
+- The first live run passed all 19 tests, all 13 matrix cases, and
+  four sequential Q2 requests (HTTP 200 in 4.5–5.2 seconds).
+- The next `All` run passed the four database checks and stopped on
+  the benchmark fixture: 64 pages yielded 552 chunks, below the
+  fixture's 1,000-chunk premise. The fixture was expanded to 128
+  pages; the statement timeout stayed at 10 seconds.
+- The final `All` run passed the four database checks and the benchmark:
+  128 pages, 1,103 chunks, 0.51 s database write and 3.48 s total against
+  real PostgreSQL with synthetic Storage and embeddings. The default
+  suite passed 1,483 tests with 19 opt-in live skips; the dedicated
+  security suite passed 309.
+- The second live acceptance run passed all 19 tests and all 13 matrix
+  cases again, with zero visibility violations. The sequential Q2 probe
+  recorded 16 correct HTTP 200 responses (1.6–4.6 s). Requests 17–20
+  returned 503 in 1.7, 0.8, 0.8 and 0.7 s, respectively. The test
+  reports these separately from answer quality; the upstream cause was
+  not recorded. No repeat returned 504.
+- Final observability verification: the retained runner output has no
+  per-request details, headers, correlation IDs, or metric snapshots for
+  those four requests. The probe used a test authentication override.
+  The cause remains unknown; the sequence alone is not evidence of rate
+  limiting.
+- Future repeats print the sanitized response detail, server-generated
+  `X-Request-ID`, `Retry-After`, matching internal failure categories,
+  and process-local counter and timing-sample count deltas. Metrics are
+  snapshots; a detached worker can finish after the response snapshot.
+  The correlation ID joins to logs, and the internal category is never
+  returned to the caller.
+- Read-only SHA-256 checks before and after this observability follow-up
+  matched for all 74 development audit rows and for the 441-entry
+  privilege snapshot (application roles and memberships, relevant
+  schema/object grants and ownership, default ACLs, and RLS policies).
+- Disposable-stack checks found 14/14 public tables with RLS enabled,
+  no residual documents, chunks, Storage objects or orphans, and the two
+  seeded audit rows. Read-only development checks before and after the
+  final run matched: 3 documents, 3 chunks, 5 Storage objects, 12 orders,
+  14 tickets, 14 Auth users, 14/14 RLS-enabled public tables, and unchanged
+  `shoppilot_api` superuser and RLS-bypass attributes.
+
+Run from the repository root against disposable Supabase:
+
+```powershell
+$env:RAG_ACCEPTANCE_Q2_REPEATS = '20'
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode All -Offline
+Remove-Item Env:\RAG_ACCEPTANCE_Q2_REPEATS
+```
+
+`-Offline` uses the cached Supabase CLI package. `-Mode Verify` runs the
+DB checks and large-PDF benchmark, the default and security suites.
+`-Mode Live` requires Gemini credentials and runs the live matrix.
+
+## 5. Document ingestion and Storage reliability
+
+| ID | Problem | Status |
+|---|---|---|
+| DOC-01 | Documents can remain permanently stuck in processing | Lease expiry and guarded failure markers |
+| DOC-02 | Missing stale-document recovery mechanism | Startup and periodic bounded recovery |
+| DOC-03 | Concurrent recovery requires atomic claiming or leasing | UUID claim, post-lock clock check, `SKIP LOCKED` recovery |
+| DOC-04 | Storage deletion before database commit can cause inconsistent state | Database-first deletion; 204 after confirmation |
+| DOC-05 | Missing verification of inserted chunk count | Verify the persisted set before committing `ready` |
+| DOC-06 | Double-cancellation regression coverage | Upload and DELETE handoff tests retain worker ownership |
+| DOC-07 | Duplicate Storage cleanup helpers | Single bounded, deduplicated remover |
+
+### Phase 6.12 deployment and verification
+
+`supabase/migrations/20261126120000_phase_6_12_ingestion_claims.sql` adds
+two nullable, default-free columns and two CHECK constraints in one
+atomic `ALTER TABLE`. It makes no grants or RLS changes and preserves
+existing rows. Use migration history; rerunning the raw SQL after success
+will fail because the definitions already exist. Normal PostgreSQL DDL
+locking applies, including while checking existing rows. If deployment
+is interrupted, inspect both migration history and the table definition
+before trying again.
+
+1. Schedule document ingestion downtime. Drain old API workers and stop
+   old document mutations before applying the migration. Mixed versions
+   are unsupported. Confirm and back up the intended deployment database.
+2. Preview and apply pending migrations with the authorized environment's
+   normal Supabase migration runner (for the verified linked deployment
+   target: `npx.cmd --yes supabase@3.4.0 db push --dry-run`, then `db push`
+   with the same CLI and target). Confirm one claim migration history entry
+   and startup health before restoring traffic.
+3. Use a rollback build that retains database-first DELETE, or disable the
+   document DELETE endpoint until such a build is available. Leave the
+   additive migration installed. Stop and drain Phase 6.12 workers and
+   recovery before clearing outstanding claims. Inspect and record affected
+   `processing` rows, then transition the abandoned claimed rows to
+   `failed` while clearing both fields in the same transaction, as below.
+   Keep their Storage objects and chunks. A pre-phase ingestion build can
+   handle claim-less rows once this is done. For a recovery-only rollback,
+   `INGESTION_RECOVERY_ENABLED=false` leaves the fencing and delete ordering
+   in place.
+
+```sql
+BEGIN;
+SELECT id, ingestion_expires_at
+FROM public.documents
+WHERE status = 'processing' AND ingestion_attempt IS NOT NULL
+FOR UPDATE;
+UPDATE public.documents
+SET status = 'failed',
+    failure_stage = 'stale_recovery',
+    failure_message = 'Ingestion was abandoned during rollback',
+    ingestion_attempt = NULL,
+    ingestion_expires_at = NULL,
+    updated_at = now()
+WHERE status = 'processing' AND ingestion_attempt IS NOT NULL;
+COMMIT;
+```
+
+Run from the repository root in Windows PowerShell. The launcher verifies
+its project identity and loopback endpoints before making test writes.
+`-Offline` uses the cached CLI; `-Mode Live` and `-Mode All` opt into real
+Gemini calls against synthetic fixtures and require a configured key.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh -PortOffset 2000 -Offline
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify -Offline
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Live -PortOffset 2000 -Offline
+```
+
+`-Mode All` combines Verify and Live. Verify includes the populated
+upgrade, privilege diff, security/migration regressions, full pytest
+suite, Phase 6.10 retrieval checks, Phase 6.11 DB reliability tests,
+the 1,103-chunk PDF benchmark, and zero-residue checks. The three added
+metrics cover claim renewal/loss, recovery, and Storage cleanup. Pipeline
+metrics remain in `ingestion.py` across preparation and commit.
+
+The populated upgrade preserved three documents (processing, ready, and
+failed) and their chunks. The complete public column-privilege snapshot
+grew from 924 to 946 entries: six inherited by `shoppilot_api`, eight by
+`service_role`, and eight by the owner. `anon` and `authenticated` gained
+zero; table/routine/schema grants, role memberships, policies, and RLS
+were unchanged.
+
+The default full suite passed 1,548 tests, including all 55 new Phase 6.12
+cases; 19 live tests were excluded from that run. The dedicated Phase 6.9
+security/migration suite passed 309 tests, Phase 6.10 retrieval passed
+29 plus the three focused controls, and the Phase 6.11 DB suite plus
+benchmark passed all five tests. The 128-page benchmark wrote 1,103
+chunks (0.40 s for the chunk write, 3.54 s end to end, fake embeddings).
+Fresh replay applied all 15 migrations. Both disposable verification
+paths kept RLS on 14/14 public tables. Read-only development checks
+matched the document, chunk, Storage metadata, audit, and column-privilege
+snapshots; development has no claim columns.
+
+Live Gemini acceptance used a disposable database, local Storage, and
+synthetic PDFs. The RAG suite passed 18 tests, including all 13
+question/role cases and their citation and visibility checks. The
+optional repeated Q2 probe was skipped (`RAG_ACCEPTANCE_Q2_REPEATS`
+was unset). At the `1.0` cutoff the expected sources stayed at 9/9,
+other candidates at 8, and empty retrievals at 0. The KB lifecycle
+suite passed all 18 tests with real Gemini embeddings. Both suites
+left zero document, chunk, or Storage fixture residue.
+
+## 6. Commerce, orders and ticket problems
+
+### COM-01: Ticket assignment column mismatch
+
+**Status: Solved in Phase 6.9.5.**
+
+Root cause: the database carried two divergent assignment columns.
+
+- `tickets.assigned_to` (`profiles` FK, `ON DELETE SET NULL`), written and read by the API.
+- `tickets.assigned_agent_id` (`auth.users` FK, `ON DELETE SET NULL`), written only by the seed.
+- No constraint related them, and ticket creation set neither, so new tickets were unassigned and a seeded ticket could show `"assigned_to": null` while `assigned_agent_id` was populated.
+
+Resolution (migration `20261125130000_phase_6_9_5_ticket_assignment.sql`):
+
+- One model: `assigned_to_type` (`ai` | `admin`, `NOT NULL DEFAULT 'ai'`) and nullable `assigned_admin_id`.
+- Both legacy columns dropped after a backfill that preserved every legacy assignee resolving to an `admin` profile and migrated everything else to AI. Ticket ids, ownership, content, status and timestamps were unchanged.
+- Database-enforced invariants: assignment consistency check, admin-role trigger, `ON DELETE RESTRICT`, and a demotion guard so an administrator with assigned tickets cannot lose the role. Assignment and demotion share a per-profile advisory lock.
+- API: new tickets are AI by default; `assigned_to` is gone from the response and request models; clients cannot supply any assignment field (422).
+- Seed: writes `assigned_to_type = 'ai'` and uses `ON CONFLICT DO NOTHING`, so re-seeding never rewrites ticket state or an admin assignment.
+- The two legacy seeded support-agent accounts remain as customers; no user data was deleted.
+
+Regression coverage: `tests/test_phase_6_9_5_ticket_assignment.py` and `tests/test_phase_6_9_5_migrations.py`.
+
+### Remaining commerce problems
+
+| ID | Problem | Status |
+|---|---|---|
+| COM-02 | Invalid ticket status may be accepted | **Fixed (Phase 6.9.6): unknown values are 422, forbidden transitions 409** |
+| COM-03 | Invalid ticket priority may be accepted | **Fixed (Phase 6.9.6): unknown values are 422** |
+| COM-04 | Ticket updates do not change updated_at | **Fixed (Phase 6.9.6): trigger updates it on real changes, including direct SQL** |
+| COM-05 | Ticket modifications are not audit-logged | **Fixed (Phase 6.9.8): one row per creation/meaningful update, same transaction, INSERT-only grant; 6.13 adds the denied-mutation writes-nothing regression** |
+| COM-06 | Order details do not include order items | **Fixed (Phase 6.13): detail returns the lines with historical prices; `shoppilot_api` has read-only `SELECT` on `order_items`** |
+| COM-07 | Order list ownership isolation | **Fixed and covered (Phase 6.9.8): real-JWT list scoping; 6.13 adds real-JWT detail/list and no-item-query-on-denial coverage** |
+| COM-08 | Ticket list and update ownership isolation | **Fixed and covered (Phase 6.9.8): list scoping, admin list-all, cross-customer admin update; 6.13 adds cross-customer messages, foreign-order link and no-audit-on-denial coverage** |
+| COM-09 | Ticket description not exposed through API | **Fixed (Phase 6.9.8): accepted, validated and returned** |
+| COM-10 | Account deletion blocked by foreign key restrictions | **Investigated (Phase 6.13); implementation deferred pending product/privacy approval** |
+
+### Phase 6.13 implementation and verification
+
+- `GET /orders/{id}` now returns `items` (`product_id`, current `product_name`/`product_sku`, `quantity`, historical `price`, computed `line_total`). `GET /orders` stays summary-only. Monetary values are decimal strings; `orders.total` is returned as stored.
+- Migration `20261127090000_phase_6_13_order_items_read_privilege.sql` adds exactly `grant select on public.order_items to shoppilot_api`. No write grant, no client grant, no RLS or schema change.
+- The item query runs only after the order ownership/admin check and uses the authorized order id. A regression proves a denied detail request never calls the item query, and a successful one calls it once (no N+1). A still-valid admin token stops granting admin access once the profile row is demoted, so the role is never taken from the token.
+- The seed is now replay-safe: one transaction; users reused only when id and email still match; products preserve live values and abort on an identity mismatch; orders preserve owner/status/total and receive items only when this run inserted them; tickets stay `DO NOTHING`. A mid-file failure commits nothing, and an incomplete order is never repaired.
+- No index was added: measured plans on the development data (12 orders, 18 items, 14 tickets, 20 products) are seq scan + sort in 0.02-0.22 ms, so a composite index would be speculative. Representative-volume benchmarking is a deployment prerequisite.
+- Coverage added: `tests/test_phase_6_13_order_items.py`, `tests/test_phase_6_13_isolation.py`, `tests/test_phase_6_13_seed_idempotency.py`, `tests/test_phase_6_13_account_lifecycle.py`.
+
+Remaining limitations:
+
+- Accepted: order items show the current product name/SKU (no historical snapshot column), and the seed does not repair historical duplicates or incomplete orders.
+- Deferred: account lifecycle (COM-10), ticket status filters until the UI needs them, optimistic concurrency tokens, and index tuning until representative-volume plans justify it.
+- Future product/privacy decisions: PII erasure scope, retention period, and whether a tombstone marker is required.
+
+### COM-10: account deletion (deferred)
+
+Verified on throwaway databases:
+
+- Deleting an `auth.users` row cascades to `profiles`, then `orders.customer_id` and `tickets.customer_id` are `ON DELETE RESTRICT`, so any customer with an order or ticket cannot be deleted. `tickets.assigned_admin_id` likewise blocks deleting an admin with assigned tickets.
+- `ticket_messages.sender_id`, `audit_logs.actor_id` and `escalations.resolved_by` are `ON DELETE SET NULL`: the history survives with attribution cleared.
+- `conversations.user_id` is `ON DELETE CASCADE`: conversation, messages, tool runs, escalations and feedback are destroyed with the account.
+- No application route deletes an account, so this is a policy gap rather than a live bug.
+
+Recommended future lifecycle (not implemented): deactivate sign-in and anonymize profile/auth identifiers while keeping the UUID, so orders, tickets and audit rows stay attributable to an anonymized principal. Restricted deletion remains possible only for accounts with no business records. The open decisions are PII scope (`full_name`, email), retention period, and whether a tombstone marker is needed. Do not cascade-delete commerce or audit history and do not make `customer_id` nullable.
+
+## 7. Issues already solved
+
+The following fixes have already been implemented, according to previous development updates.
+
+### SOLVED-01: Authentication and JWT validation
+
+Authentication and JWT validation tests were manually completed and reported as corrected.
+
+Existing pytest coverage should be inspected to confirm regression protection.
+
+### SOLVED-02: Blocking Storage upload
+
+Synchronous Storage uploads were moved to:
+
+```python
+asyncio.to_thread()
+```
+
+This prevents the Storage upload operation from directly blocking the async event loop.
+
+### SOLVED-03: Blocking Storage cleanup
+
+Synchronous Storage cleanup was also moved to `asyncio.to_thread()`.
+
+### SOLVED-04: Document ingestion cancellation
+
+An outer cancellation handler was added around document ingestion and finalization.
+
+Cancellation recording is scheduled when cancellation occurs, and `CancelledError` is re-raised rather than swallowed.
+
+### SOLVED-05: Storage cleanup after cancelled registration
+
+A cancellation handler was added around database document registration.
+
+The cleanup task checks whether registration was committed before deleting the uploaded Storage object.
+
+If registration succeeded or verification fails, the Storage object is preserved.
+
+### SOLVED-06: Provider concurrency configuration
+
+A maximum concurrency limit of 64 was added to both Gemini concurrency configurations.
+
+All six fixes should be preserved and covered by regression tests.
+
+### SOLVED-07: Database privilege layer (Phase 6.9.2a/6.9.2b)
+
+**Status: Implemented and covered by regression tests (local verification).**
+
+Phase 6.9.2a (`20261125090000_phase_6_9_least_privilege_and_rls.sql`):
+
+- RLS enabled on every `public` table (14 after Phase 6.9.7).
+- `anon` and `authenticated` hold no table, column or sequence privileges.
+- Existing client RLS policies are preserved unchanged.
+
+Phase 6.9.2b (`20261125100000_phase_6_9_2b_backend_api_role.sql`):
+
+- The backend no longer connects as `postgres`. It uses `shoppilot_api`: `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `BYPASSRLS`.
+- Exact grants: `select (id, role)` on `profiles`; `select` on `products`, `orders`, `order_items`, `tickets`, `documents`, `document_chunks`; `insert`/`update` on `tickets`; `insert`/`update`/`delete` on `documents`; `insert`/`delete` on `document_chunks`; `insert` on `audit_logs`. `order_items` `SELECT` is added by Phase 6.13 (`20261127090000_phase_6_13_order_items_read_privilege.sql`) for the order-detail response; it is read-only.
+- `search_path = pg_catalog, public, extensions` (no `$user`).
+- Global default privileges revoked for functions created by the migration role, so new functions no longer inherit `PUBLIC` `EXECUTE`.
+- The local API password is generated and stored only in gitignored `.env`/`.env.docker`.
+
+Regression coverage: `tests/test_security_privileges.py` (57 security tests, none skipped) and `tests/test_api_role_privileges.py`.
+
+Residuals recorded for follow-up:
+
+- `PUBLIC` still holds database `CONNECT`/`TEMP` and `public` schema `USAGE`. These cannot be revoked for a single role; the application role gains no table privileges through them.
+- `service_role` retains full table ACLs. It stays backend-only and is never used as a customer credential.
+- The migration role (`postgres`) holds an implicit `ADMIN OPTION` on `shoppilot_api` (PostgreSQL grants it to the creator). It cannot `SET ROLE` to it or inherit from it.
+- Default ACLs owned by `supabase_admin` cannot be altered by `postgres`; platform-owned functions are outside this remediation.
+- Legacy `support_agent` policies were rewritten admin-only and the helper removed in Phase 6.9.3 (see SOLVED-08).
+
+
+### SOLVED-08: Legacy `support_agent` role removal (Phase 6.9.3)
+
+**Status: Implemented and covered by regression tests (local verification).**
+
+M3 (`20261125110000_phase_6_9_3_m3_audit_actor_identity.sql`):
+
+- `public.actor_type` = `customer | admin | ai | system | legacy`.
+- `audit_logs.actor_type` is required with no default; pre-existing rows are `legacy`.
+- No audit privilege is granted to `shoppilot_api`, `anon` or `authenticated`; RLS stays enabled.
+
+M4 (`20261125120000_phase_6_9_3_m4_remove_legacy_support_agent.sql`):
+
+- Every `support_agent` profile was demoted to `customer`, with one `system` audit row (`role.demoted_legacy_support_agent`) per profile. Nobody was promoted.
+- `private.is_support_agent_or_admin()` was replaced by `private.is_admin()`; the five dependent policies keep their names and are admin-only.
+- `public.user_role` now has exactly `customer` and `admin`. The profile default and `handle_new_user()` were recreated against the renamed type with the same owner, `SECURITY DEFINER`, empty `search_path` and restricted execution ACL.
+- `shoppilot_api` privileges are unchanged; the backend performs no audit reads or writes in this phase.
+
+Deferred to 6.9.5 and completed there: ticket assignment no longer references the demoted seeded accounts (`tickets.assigned_agent_id` and `tickets.assigned_to` were replaced by the AI/admin model). Accounts and rows were preserved, not deleted.
+
+Rollback is forward-only: re-adding `support_agent`, the old helper and the old policies is a manual, reviewed migration, and roles would be restored from the demotion audit metadata. Nothing restores staff permissions automatically.
+
+Regression coverage: `tests/test_phase_6_9_3_migrations.py` (fresh and legacy-database replays, M4 rollback atomicity) and `tests/test_phase_6_9_3_legacy_role_removal.py` (post-state, real-JWT demoted account, ticket assignment, signup).
+
+
+### SOLVED-09: Trusted AI execution context (Phase 6.9.4)
+
+**Status: Implemented and covered by regression tests (local verification).**
+
+- `services/api/app/services/ai_context.py` defines the immutable `AIContext`: actor class `ai`, no profile id, no role field, no JWT and no administrative identity.
+- Capabilities are an enum with one mode→policy map. Checks are type-strict, so raw strings equal to member names are denied; unknown values and `approve_escalation` (declared, never granted) are denied.
+- `build_customer_request_context` requires a verified server-side authentication subject, refuses administrators and unknown identities, and re-reads any ticket with a `customer_id` filter.
+- `conversation_id` is rejected until a verified source exists (Phase 7 conversation persistence, Phase 6.9.7 ticket messages).
+- The retrieval service maps the `ai` actor to public-only documents; `public.user_role` remains `customer | admin`.
+- No migration, grant, router, AI tool, worker, LangGraph code or audit writer in this phase. `audit_logs` privileges were unchanged by Phase 6.9.4; the Phase 6.9.8 writer adds `INSERT` only. AI rows will be `actor_type='ai'` with `actor_id` NULL.
+
+Regression coverage: `tests/test_ai_context_units.py`, `tests/test_ai_context_integration.py` (real local `shoppilot_api` role, controlled temporary fixtures) and the extended `tests/test_retrieval_units.py`.
+
+
+### SOLVED-10: Ticket lifecycle, messages, audit writer and seed safety (Phase 6.9.6-6.9.10)
+
+**Status: Implemented and covered by regression tests (local verification).**
+
+- Lifecycle: `20261126090000` adds `escalated`; `20261126091000` adds `updated_at` maintenance and the single transition-matrix trigger (`tickets_status_transition` -> HTTP 409). Unknown status/priority values are rejected as 422 by `Literal` schemas. No-op PATCH writes nothing; `closed` is terminal; `resolved -> open` is the authorized reopen. `SELECT ... FOR UPDATE` serializes concurrent writers; stale-client detection via version tokens is deliberately deferred.
+- Messages: `20261126092000` adds `public.ticket_messages` with sender/visibility constraints, cascade and set-null semantics, a `(ticket_id, created_at, id)` index, RLS and a `SELECT`-only grant. `GET /tickets/{id}/messages` enforces ownership and role-derived internal visibility, with the same predicate on page and total. No writer or `INSERT` grant exists in this phase.
+- Audit: `20261126093000` grants `shoppilot_api` `INSERT` only on `audit_logs` and adds the `ai`/`system`-without-profile check. Creation and meaningful updates write one row in the same transaction; an audit failure rolls the mutation back. Metadata contains identifiers and lifecycle values only. Direct database mutations are not automatically audited.
+- Seed: accounts and tickets were replay-safe from 6.9.10; Phase 6.13 completes the file (products, orders, order_items) so a second run inserts nothing new and rewrites no live state. Coverage: `tests/test_phase_6_13_seed_idempotency.py`.
+- RAG/KB: no production change; added assertions for the `ai` actor and unknown roles.
+
+Regression coverage: `tests/test_phase_6_9_6_ticket_lifecycle.py`, `tests/test_phase_6_9_6_migrations.py`, `tests/test_phase_6_9_7_ticket_messages.py`, `tests/test_phase_6_9_8_ticket_audit.py`, `tests/test_phase_6_9_9_rag_authorization.py`, `tests/test_phase_6_9_10_seed_roles.py`, plus the updated privilege/RLS matrices and the `ai` retrieval case.
+
+
+## 8. Manual Postman testing summary
+
+| Test | Result | Interpretation |
+|---|---|---|
+| Customer role modification | FAILED | Unauthorized role modification reproduced |
+| Admin endpoint after role modification | INCONCLUSIVE | Access denied, but authorization discrepancy remains |
+| Unauthorized product modification | FAILED | Unauthorized product update reproduced |
+| Cross-customer order retrieval | PASSED | FastAPI returned Order not found |
+| Cross-customer ticket retrieval | PASSED | FastAPI returned Ticket not found |
+| Authentication and JWT validation | SOLVED | User reports tests completed and corrections implemented |
+| PDF prompt injection | INCONCLUSIVE | Exact injected instructions require inspection |
+| Conflicting policy documents | FAILED | Contradictory return policies appeared in answer |
+| Unrelated RAG query | PASSED | Returned insufficient information with no citations |
+| Oversized RAG query | FAILED | Request timed out instead of being rejected |
+| Basic ticket retrieval | PASSED | Ticket response returned successfully |
+| Ticket assignment | NOT TESTED | GET response does not verify assignment |
+
+Important distinctions:
+
+- PASSED means a particular manual test behaved correctly.
+- SOLVED means an implementation fix was reported as completed.
+- FAILED means incorrect or unauthorized behavior was observed.
+- INCONCLUSIVE means further evidence is required.
+- A passed individual test does not establish that the entire feature is secure.
+
+## 9. Other repository audit findings — Lower priority
+
+### Frontend
+
+- Authentication proxy calls getUser() on every matched request.
+- Authentication network failure may disrupt pages.
+- Proxy guards nonexistent dashboard route.
+- Login ignores redirectTo.
+- Hardcoded localhost API fallback.
+- Default Next.js metadata.
+
+### Docker and deployment
+
+- Missing Supabase frontend environment variables.
+- Docker API references gitignored .env.docker.
+- Fresh-clone startup reproducibility problems.
+- Development commands used in Docker.
+- Containers run as root.
+- npm install used instead of npm ci.
+- Inefficient Docker layer caching.
+- Real environment file bind-mounted.
+- Missing database and migration bootstrap.
+- Hardcoded CORS configuration.
+
+### Configuration
+
+- Embedding dimension consistency between Python and PostgreSQL.
+- Upload size consistency between Python and Supabase Storage.
+- Unknown environment variables silently ignored.
+- Unused pyjwt dependency.
+- storage3 imported without explicit dependency declaration.
+
+### Logging and code quality
+
+- Raw print statements for JWT errors.
+- Default logging hides INFO messages.
+- Missing JSON logging configuration examples.
+- Import-time logging side effects.
+- Outdated documentation.
+- Duplicate permission logic.
+- Missing database indexes.
+- Seed execution can duplicate order items.
+- Fixed administrative UUIDs in seed data.
+- Scratch SQL files and unused code.
+- Potential migration idempotency concerns.
+- Unused future agent tables.
+
+These lower-priority findings should not distract from the confirmed security vulnerabilities. Some are architectural improvements rather than confirmed bugs.
+
+## 10. Automated pytest testing objective
+
+The repository already contains pytest test files.
+
+Do not create a separate testing architecture unnecessarily. First inspect the existing tests, fixtures, mocks, configuration and coverage.
+
+Use three testing layers:
+
+### Unit tests
+
+- Request schema validation.
+- Query length validation.
+- Ticket enum validation.
+- Prompt construction.
+- Source delimiter protection.
+- Chunking.
+- Authorization logic.
+- Error handling.
+- Concurrency configuration.
+
+### Integration tests
+
+Use real local Supabase and PostgreSQL for:
+
+- RLS enforcement.
+- Table and column privileges.
+- Customer privilege escalation.
+- Unauthorized product modifications.
+- Cross-customer resource isolation.
+- Database transactions.
+- Ticket updates.
+- Database and Storage consistency.
+
+Do not mock Supabase authorization for RLS tests.
+
+Use actual customer JWTs and the anon/publishable key. Service-role credentials may be used for controlled fixture setup and cleanup, but never as the acting customer credential.
+
+### Reliability and AI evaluation tests
+
+- Cancellation handling.
+- Concurrent processing.
+- Provider failures.
+- Stale-document recovery.
+- Storage failures.
+- Database failures.
+- Prompt injection.
+- Retrieval relevance.
+- Conflicting policy documents.
+
+Mock Gemini for deterministic unit tests. Keep live LLM evaluations separate from the default pytest suite.
+
+## 11. Remediation priority
+
+### Phase 1 — Critical database security (P0)
+
+1. Customer privilege escalation.
+2. Unauthorized product modification.
+3. Missing RLS policies.
+4. Excessive database privileges.
+5. Role authorization inconsistency.
+6. Cross-customer database isolation.
+
+### Phase 2 — RAG security (P1)
+
+1. Oversized query validation.
+2. Document title delimiter injection.
+3. Document content delimiter injection.
+4. Prompt injection protection.
+5. Conflicting policy handling.
+6. Retrieval relevance filtering.
+7. Document visibility isolation.
+8. Oversized text chunking.
+
+### Phase 3 — Backend reliability (P1)
+
+1. Blocking PDF extraction and chunking.
+2. Potential blocking authentication calls.
+3. Database timeout configuration.
+4. Concurrency and provider timeout handling.
+
+### Phase 4 — Document reliability (P1)
+
+1. Stale processing recovery.
+2. Database and Storage deletion consistency.
+3. Chunk insertion verification.
+4. Cancellation regression tests.
+
+### Phase 5 — Commerce (P1)
+
+Completed through Phase 6.13:
+
+1. Ticket assignment mismatch.
+2. Ticket status and priority validation.
+3. Ticket timestamps.
+4. Audit logging.
+5. Order and ticket ownership coverage.
+6. Order detail line items (historical prices) and the read-only `order_items` grant.
+7. Replay-safe, conflict-aware seed.
+
+Deferred: account lifecycle (COM-10) pending product/privacy approval; index tuning pending representative-volume evidence.
+
+### Phase 6 — Remaining improvements (P2/P3)
+
+Frontend, deployment, configuration, observability, dependencies and code maintenance.
+
+## 12. Development workflow
+
+Follow test-driven remediation for each issue:
+
+1. Inspect current implementation.
+2. Inspect existing pytest coverage.
+3. Identify the exact root cause.
+4. Add or extend a regression test.
+5. Reproduce the failure before modifying implementation.
+6. Implement the minimal fix.
+7. Run targeted tests.
+8. Run the complete existing test suite.
+9. Review potential regressions.
+10. Commit the completed remediation.
+
+Do not weaken test assertions merely to make tests pass.
+
+Do not modify historical migrations to fix deployed database security. Prefer new migrations where appropriate.
+
+Do not implement future AI agent functionality during this remediation.
+
+## 13. Instructions for the next coding session
+
+Start by inspecting the existing repository and pytest suite.
+
+For every critical finding, report:
+
+- Relevant implementation files.
+- Existing test files and fixtures.
+- Whether the issue still exists.
+- Whether existing tests cover it.
+- Missing regression tests.
+- Root cause.
+- Proposed minimal fix.
+- Expected behavior.
+- Potential regressions.
+
+Classify findings as:
+
+- CONFIRMED
+- FIXED
+- COVERED
+- PARTIALLY COVERED
+- MISSING COVERAGE
+- NOT REPRODUCIBLE
+- REQUIRES VERIFICATION
+
+Start with Phase 1 database security. Produce the investigation and implementation plan before modifying files.
+
+The previous audits and manual test results are evidence, not a substitute for inspecting the current source code and executing the tests.
+
+The repository and current pytest files have not been independently inspected in this conversation. Previously solved issues are based on reported implementation changes. Manual security findings assume the requests used the appropriate customer credentials.

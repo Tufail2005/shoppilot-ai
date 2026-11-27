@@ -67,7 +67,7 @@ async def get_metrics_snapshot(
 async def upload_document(
     current_user: Annotated[
         dict,
-        Depends(require_role("support_agent", "admin")),
+        Depends(require_role("admin")),
     ],
     file: Annotated[UploadFile, File()],
     pool: Annotated[AsyncConnectionPool, Depends(get_db)],
@@ -102,6 +102,7 @@ async def upload_document(
 @router.delete(
     "/documents/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    description="Confirms deletion of the document and its chunks. Storage cleanup is best effort.",
 )
 async def delete_document(
     document_id: uuid.UUID,
@@ -113,7 +114,7 @@ async def delete_document(
     storage: Annotated[SyncStorageClient, Depends(get_storage)],
 ):
     # Admin-only: deletion is destructive and irreversible, and the
-    # documents table has no creator column to scope a support agent's
+    # documents table has no creator column to scope any non-admin
     # deletion right to their own uploads.
     await documents_service.delete_document(
         pool,
@@ -136,9 +137,9 @@ async def update_document_visibility(
     pool: Annotated[AsyncConnectionPool, Depends(get_db)],
 ):
     # Admin-only. Flipping `internal -> public` is a content-exposure
-    # grant, and the documents table has no creator column to scope a
-    # support agent's update right to their own uploads (the same
-    # rationale as the admin-only deletion in Phase 5.8). Changing
+    # grant, and the documents table has no creator column to scope any
+    # non-admin update right to their own uploads (the same rationale as
+    # the admin-only deletion in Phase 5.8). Changing
     # visibility never touches Storage, chunks, or embeddings.
     return await documents_service.update_document_visibility(
         pool,

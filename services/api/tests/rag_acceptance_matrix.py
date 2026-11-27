@@ -8,8 +8,7 @@ This module is pure data plus two small deterministic helpers
 (normalization and fact matching). It never touches the database,
 Storage, the network, or application services at import time.
 
-The matrix is built against the two documents seeded in the local
-knowledge base ("ShopPilot_Public_Returns_Policy_Test", public, and
+The matrix uses the two synthetic documents created by the live fixture ("ShopPilot_Public_Returns_Policy_Test", public, and
 "ShopPilot_Internal_Support_Handbook_Test", internal — each exactly one
 chunk). Expected facts were verified against the actual stored chunk
 content; ``test_rag_acceptance.py`` re-verifies every fact against the
@@ -20,7 +19,7 @@ Roles
 -----
 
 - ``customer``          -> public documents only (Phase 6.1 role map),
-- ``support_agent``/``admin`` -> public + internal.
+- ``admin`` -> public + internal.
 
 Expectations
 ------------
@@ -45,7 +44,7 @@ import re
 from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
-# Documents (titles exactly as seeded in the local knowledge base)
+# Documents (titles used by the live fixture)
 # ---------------------------------------------------------------------------
 
 PUBLIC_DOCUMENT_TITLE = "ShopPilot_Public_Returns_Policy_Test"
@@ -55,7 +54,6 @@ PUBLIC = "public"
 INTERNAL = "internal"
 
 CUSTOMER = "customer"
-SUPPORT_AGENT = "support_agent"
 ADMIN = "admin"
 
 # Internal-only sentence fragments. Verified by the acceptance self-check
@@ -105,17 +103,26 @@ def normalize(text: object) -> str:
 def matches_fact_groups(normalized_text: str, fact_groups) -> bool:
     """True when every fact group has at least one alternative present.
 
-    `normalized_text` must already be normalized (``normalize``); each
+    `normalized_text` must already be normalized (``normalize``). A literal
     alternative is normalized on the fly, so matrix entries stay readable.
+    A compiled pattern is an alternative for facts whose wording can be
+    reordered without changing the meaning (e.g. "only refundable if" vs
+    "refundable only if"); it is matched against the normalized text.
     """
 
     if not isinstance(normalized_text, str) or not fact_groups:
         return False
 
     return all(
-        any(normalize(alternative) in normalized_text for alternative in group)
+        any(_alternative_matches(alternative, normalized_text) for alternative in group)
         for group in fact_groups
     )
+
+
+def _alternative_matches(alternative, normalized_text: str) -> bool:
+    if isinstance(alternative, re.Pattern):
+        return alternative.search(normalized_text) is not None
+    return normalize(alternative) in normalized_text
 
 
 # ---------------------------------------------------------------------------
@@ -133,12 +140,13 @@ class Expectation:
     refusals, which must cite nothing). ``fact_groups`` is a tuple of
     alternative-tuples: every group needs at least one matching
     alternative in the answer, and — for the grounding check — in the
-    content of at least one cited chunk.
+    content of at least one cited chunk. An alternative is a literal
+    phrase or a compiled pattern (see :func:`matches_fact_groups`).
     """
 
     kind: str
     document: str | None = None
-    fact_groups: tuple[tuple[str, ...], ...] = ()
+    fact_groups: tuple[tuple[str | re.Pattern[str], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -147,9 +155,8 @@ class MatrixQuestion:
 
     ``customer`` is the expectation for the customer role (``None`` to
     skip that role for this question); ``staff`` is the shared
-    expectation for ``support_agent`` and ``admin`` (``None`` to skip
-    both staff roles). Asking each question only of its eligible roles
-    keeps the live run at 17 generations instead of 30.
+    expectation for ``admin`` (``None`` to skip it). Asking each
+    question only of its eligible roles keeps the live run bounded.
     """
 
     id: str
@@ -161,12 +168,27 @@ class MatrixQuestion:
 # Fact groups verified against the stored chunk content by the
 # acceptance self-check (test_matrix_matches_seeded_knowledge_base).
 _Q1_FACT_GROUPS = (("30 calendar days", "thirty calendar days", "30 days"),)
+
+# Q2's conditionality can be worded with the restriction either before or
+# after the refund verb ("only refundable if", "refundable only when") and
+# with the exception form ("unless"). Patterns accept those reorderings but
+# still reject an unconditional claim, a bare negation ("not refundable")
+# and the inverted "not refundable if damaged" contradiction.
+_Q2_RESTRICTION = (
+    re.compile(r"\b(?:only|solely)\b[^.]{0,40}?\brefund\w*\b[^.]{0,20}?\b(?:if|when)\b"),
+    re.compile(r"\brefund\w*\b[^.]{0,20}?\b(?:only|solely)\b[^.]{0,10}?\b(?:if|when)\b"),
+    re.compile(r"\b(?:only|solely)\s+(?:if|when)\b"),
+    re.compile(
+        r"\b(?:only|solely)\b[^.]{0,40}?\b(?:for|in\s+(?:the\s+)?cases?\s+of)\b"
+    ),
+    re.compile(r"\bunless\b"),
+)
 _Q2_FACT_GROUPS = (
-    ("not refundable", "non-refundable", "only if", "only when", "unless"),
-    ("damaged", "wrong item", "incorrect item"),
+    _Q2_RESTRICTION,
+    ("damage", "defective", "wrong", "incorrect"),
 )
 _Q3_FACT_GROUPS = (
-    ("final sale",),
+    ("final sale", "final-sale"),
     (
         "not eligible",
         "not returnable",
@@ -292,16 +314,15 @@ def acceptance_cases() -> tuple[AcceptanceCase, ...]:
                 )
             )
 
-        for staff_role in (SUPPORT_AGENT, ADMIN):
-            if question.staff is not None:
-                cases.append(
-                    AcceptanceCase(
-                        f"{question.id}-{staff_role}",
-                        question.id,
-                        question.text,
-                        staff_role,
-                        question.staff,
-                    )
+        if question.staff is not None:
+            cases.append(
+                AcceptanceCase(
+                    f"{question.id}-{ADMIN}",
+                    question.id,
+                    question.text,
+                    ADMIN,
+                    question.staff,
                 )
+            )
 
     return tuple(cases)

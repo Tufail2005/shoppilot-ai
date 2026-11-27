@@ -2,6 +2,7 @@ import asyncio
 import io
 import logging
 import re
+import threading
 import uuid
 from typing import BinaryIO
 
@@ -10,11 +11,15 @@ from fastapi import HTTPException, UploadFile, status
 from psycopg_pool import AsyncConnectionPool
 from storage3 import SyncStorageClient
 
+from app.core.bounded_executor import BoundedExecutorBusy, BoundedExecutorClosed
+from app.core.config import settings
 from app.core.observability import provider_metrics as _provider_metrics
 from app.core.provider_concurrency import ProviderLimiters
+from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import documents as documents_repository
+from app.services.document_cleanup import get_cleanup_manager
 from app.services.embeddings import EmbeddingProvider
-from app.storage import DOCUMENTS_BUCKET
+from app.storage import DOCUMENTS_BUCKET, get_upload_executor
 
 
 logger = logging.getLogger(__name__)
@@ -201,97 +206,6 @@ def _upload_to_storage(
         ) from exc
 
 
-def _remove_object_safely(storage: SyncStorageClient, storage_path: str) -> None:
-    # Cleanup must never hide the original failure.
-    # The storage_path parameter is used only for the remove() call:
-    # it is never logged, because internal storage paths must not be
-    # exposed through log output. The exception type is logged without
-    # its message for the same reason.
-    try:
-        storage.from_(DOCUMENTS_BUCKET).remove([storage_path])
-    except Exception as exc:
-        logger.error(
-            "Failed to remove Storage object after failed document "
-            "registration: %s",
-            type(exc).__name__,
-        )
-
-_CLEANUP_TASKS: set[asyncio.Task] = set()
-
-
-async def _storage_object_is_registered(
-    pool: AsyncConnectionPool,
-    storage_path: str,
-) -> bool:
-    """Check whether the Storage object has a committed document record."""
-    async with pool.connection() as conn:
-        async with conn.cursor() as cursor:
-            await cursor.execute(
-                """
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM public.documents
-                    WHERE storage_path = %s
-                )
-                """,
-                (storage_path,),
-            )
-            row = await cursor.fetchone()
-
-    return bool(row[0])
-
-
-async def _cleanup_cancelled_upload(
-    pool: AsyncConnectionPool,
-    storage: SyncStorageClient,
-    storage_path: str,
-) -> None:
-    """Remove an uploaded object only if registration did not commit."""
-    try:
-        registered = await _storage_object_is_registered(
-            pool,
-            storage_path,
-        )
-    except Exception as exc:
-        # Commit outcome could be uncertain. Preserve the object rather
-        # than risk deleting one referenced by a committed database row.
-        logger.error(
-            "Cancelled upload cleanup could not verify registration: %s",
-            type(exc).__name__,
-        )
-        return
-
-    if registered:
-        logger.info(
-            "Storage cleanup skipped: document registration already committed."
-        )
-        return
-
-    await asyncio.to_thread(
-        _remove_object_safely,
-        storage,
-        storage_path,
-    )
-
-
-def _schedule_cancelled_upload_cleanup(
-    pool: AsyncConnectionPool,
-    storage: SyncStorageClient,
-    storage_path: str,
-) -> None:
-    """Schedule cleanup without swallowing the original cancellation."""
-    task = asyncio.create_task(
-        _cleanup_cancelled_upload(
-            pool,
-            storage,
-            storage_path,
-        )
-    )
-
-    _CLEANUP_TASKS.add(task)
-    task.add_done_callback(_CLEANUP_TASKS.discard)
-
-
 async def _read_upload_limited(upload: UploadFile) -> bytes:
     """Read the upload with a bounded strategy and verify PDF content.
 
@@ -344,7 +258,9 @@ async def upload_document(
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
 ) -> dict:
-    # Support agents may only publish internal documents.
+    # Public uploads are admin-only. The router admits only admins since
+    # Phase 6.9.3, so this remains as defense in depth if the route-level
+    # authorization is ever widened.
     # The safe default is explicit and always overrides the DB default.
     requested_visibility = visibility if visibility is not None else "internal"
 
@@ -358,18 +274,67 @@ async def upload_document(
 
     storage_path = _generate_storage_path()
     title = _derive_title(upload.filename)
+    ingestion_attempt = uuid.uuid4()
+    cleanup = get_cleanup_manager()
 
-    # Storage and PostgreSQL do not share a transaction.
-    # If the insert or commit fails, the uploaded object is removed.
-    # Run the synchronous Storage upload in a worker thread so it
-    # does not block the event loop.
-    await asyncio.to_thread(
-        _upload_to_storage,
-        storage,
-        storage_path,
-        data,
-    )
+    # Phase 6.12: the upload runs through a bounded executor that HANDS
+    # BACK A HANDLE to the actual worker. That handle is what makes the
+    # cancellation path safe: cleanup can wait for the real upload to
+    # finish (and possibly create the object) before deciding to delete.
+    try:
+        handle = await get_upload_executor().submit(
+            _upload_to_storage,
+            storage,
+            storage_path,
+            data,
+        )
+    except (BoundedExecutorBusy, BoundedExecutorClosed) as exc:
+        logger.error(
+            "Storage upload admission refused: %s", type(exc).__name__
+        )
 
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Document storage is temporarily unavailable",
+        ) from exc
+
+    try:
+        await handle.result()
+    except asyncio.CancelledError:
+        logger.warning(
+            "Document upload cancelled; scheduling Storage cleanup."
+        )
+
+        cleanup.request(
+            pool,
+            storage,
+            storage_path,
+            stage="upload_cancelled",
+            settle=handle.wait_settled,
+        )
+
+        raise
+    except Exception:
+        # A raised upload does NOT prove the object was never created: a
+        # transport error can surface after the remote write. Hand the
+        # settled path to cleanup, which removes it only after a fresh
+        # check says no committed row references it.
+        removal = cleanup.request(
+            pool,
+            storage,
+            storage_path,
+            stage="upload_registration",
+            settle=handle.wait_settled,
+        )
+        if removal is not None:
+            await removal
+
+        raise
+
+    # Registration writes the row and its claim in one statement. The
+    # object already exists, so a failure here leaves at most a
+    # potential orphan (identifiable), never a row without an object.
+    registration_commit_started = False
     try:
         async with pool.connection() as conn:
             async with conn.cursor() as cursor:
@@ -378,8 +343,11 @@ async def upload_document(
                     title=title,
                     storage_path=storage_path,
                     visibility=requested_visibility,
+                    ingestion_attempt=ingestion_attempt,
+                    lease_seconds=settings.ingestion_claim_lease_seconds,
                 )
 
+            registration_commit_started = True
             await conn.commit()
 
     except asyncio.CancelledError:
@@ -387,10 +355,13 @@ async def upload_document(
             "Document registration cancelled; scheduling Storage cleanup."
         )
 
-        _schedule_cancelled_upload_cleanup(
+        cleanup.request(
             pool,
             storage,
             storage_path,
+            stage="upload_cancelled",
+            settle=handle.wait_settled,
+            registration_uncertain=registration_commit_started,
         )
 
         raise
@@ -401,47 +372,38 @@ async def upload_document(
             type(exc).__name__,
         )
 
-        await asyncio.to_thread(
-            _remove_object_safely,
+        # The commit outcome may be uncertain: cleanup re-checks for a
+        # committed row and preserves the object when it finds one.
+        removal = cleanup.request(
+            pool,
             storage,
             storage_path,
+            stage="upload_registration",
+            settle=handle.wait_settled,
+            registration_uncertain=registration_commit_started,
         )
+        if removal is not None:
+            await removal
+
+        if isinstance(exc, DATABASE_UNAVAILABLE_ERRORS):
+            raise
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Document could not be registered",
         ) from exc
 
-    # Phase 5.7: the document exists as `processing`; run the Phase
-    # 5.6 ingestion pipeline and persist the terminal status. The
-    # registered document (final state) is returned to the caller.
+    # The document exists as `processing` with a live claim; run the
+    # ingestion pipeline, which finalizes it atomically.
     return await _ingest_registered_document(
         pool,
         storage,
         embedding_provider,
         document=document,
+        ingestion_attempt=ingestion_attempt,
         limiters=limiters,
         deadline_at=deadline_at,
     )
-
-def _remove_object(storage: SyncStorageClient, storage_path: str) -> None:
-    """Remove one object from the private documents bucket.
-
-    Synchronous on purpose: ``delete_document`` runs this in a worker
-    thread through ``asyncio.to_thread`` so the blocking Storage
-    network call never blocks the event loop. The storage_path is used
-    only to address the object and is never logged.
-
-    Verified against the real local Supabase Storage service
-    (supabase-py 2.31.0): removing an existing object succeeds, and
-    removing a nonexistent object also succeeds (empty result) — so a
-    repeated removal after an uncertain first attempt is always safe
-    to re-attempt. A raised exception does not necessarily mean the
-    object is still there: the remote delete may already have been
-    applied before the error surfaced (a potentially uncertain
-    outcome).
-    """
-    storage.from_(DOCUMENTS_BUCKET).remove([storage_path])
 
 
 async def delete_document(
@@ -450,12 +412,25 @@ async def delete_document(
     *,
     document_id: uuid.UUID,
 ) -> None:
-    """Delete a document, its chunks, and its storage object.
+    """Delete a document, its chunks, and its Storage object.
 
-    Storage and DB writes are separate, so the method keeps a safe
-    failure path and returns sanitized 404/503/500 responses.
+    Phase 6.12 ordering: the database transition is committed FIRST and
+    only then is the object removed. A `documents` row therefore never
+    references an object this code removed. The residue of a failure is
+    an unreferenced object (a potential orphan), which is identifiable
+    and recoverable; a row pointing at a missing object is not produced.
+
+    An uncertain commit (the exception does not tell us whether it was
+    applied) never triggers a removal: the row may still exist and still
+    need its object. An ambiguous outcome is resolved only by a read that
+    positively shows the row is gone.
     """
     document_id = uuid.UUID(str(document_id))
+    cleanup = get_cleanup_manager()
+    storage_path = None
+    commit_started = False
+    committed = False
+    removal = None
 
     try:
         async with pool.connection() as conn:
@@ -480,55 +455,77 @@ async def delete_document(
                     detail="Document not found",
                 )
 
-            # Removal runs while the deletion transaction is still
-            # open (see docstring steps 2-3). asyncio.to_thread keeps
-            # the synchronous Storage network call off the event loop.
-            try:
-                await asyncio.to_thread(
-                    _remove_object,
-                    storage,
-                    storage_path,
-                )
-            except Exception as exc:
-                # The remote removal outcome is uncertain (it may have
-                # been applied before the error). Log stage + type
-                # only; storage_path is a local parameter that is
-                # never logged.
-                logger.error(
-                    "Document deletion failed at stage storage_removal "
-                    "for document %s: %s",
-                    document_id,
-                    type(exc).__name__,
-                )
-
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Document storage is temporarily unavailable",
-                ) from exc
-
+            commit_started = True
             await conn.commit()
+            committed = True
+            removal = cleanup.request(pool, storage, storage_path, stage="delete_requested")
+
+    except asyncio.CancelledError:
+        if commit_started and not committed:
+            # The cleanup task may remove only if it can confirm the reference is gone.
+            cleanup.request(pool, storage, storage_path, stage="delete_cancelled")
+        raise
     except HTTPException:
         raise
     except Exception as exc:
-        # Covers database-side failures: statement errors (rolled
-        # back on context exit) and commit failures (object possibly
-        # already removed — see docstring step 3). Stage + type only.
+        # Reconcile only after returning the original connection to the pool.
+        if (
+            commit_started
+            and not committed
+            and await _ambiguous_delete_says_gone(pool, document_id)
+        ):
+            committed = True
+            removal = cleanup.request(pool, storage, storage_path, stage="delete_requested")
+        if not committed:
+            if isinstance(exc, DATABASE_UNAVAILABLE_ERRORS):
+                raise
+            stage = "database_commit" if commit_started else "database_deletion"
+            logger.error("Document deletion failed at stage %s: %s", stage, type(exc).__name__)
+            detail = (
+                "Document deletion could not be confirmed"
+                if commit_started else "Document could not be deleted"
+            )
+            raise HTTPException(500, detail=detail) from exc
+
+    if removal is not None:
+        await removal
+
+    logger.info(
+        "Document %s deleted with its chunks.",
+        document_id,
+    )
+
+
+async def _ambiguous_delete_says_gone(
+    pool: AsyncConnectionPool,
+    document_id: uuid.UUID,
+) -> bool | None:
+    """Resolve an uncertain delete commit.
+
+    Returns ``True`` only when a read positively shows the row is gone,
+    ``False`` when it positively shows the row still exists, and ``None``
+    when the read itself failed. Only ``True`` may authorise a removal.
+    """
+    try:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                exists = await documents_repository.document_exists(
+                    cursor,
+                    document_id=document_id,
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
         logger.error(
-            "Document deletion failed at stage database_deletion for "
-            "document %s: %s",
+            "Document deletion commit is ambiguous and could not be "
+            "reconciled for document %s: %s",
             document_id,
             type(exc).__name__,
         )
 
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Document could not be deleted",
-        ) from exc
+        return None
 
-    logger.info(
-        "Document %s deleted with its chunks and Storage object.",
-        document_id,
-    )
+    return not exists
 
 
 async def update_document_visibility(
@@ -587,7 +584,7 @@ async def update_document_visibility(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="Document visibility update could not be confirmed",
                 ) from exc
-    except HTTPException:
+    except (HTTPException, *DATABASE_UNAVAILABLE_ERRORS):
         raise
     except Exception as exc:
         # Statement-stage database failures: the UPDATE itself raised
@@ -634,14 +631,14 @@ def _finalized_failure_category(exc: Exception) -> tuple[str, str]:
 
 
 class _StatusConflictError(Exception):
-    """A guarded terminal status write found no ``processing`` row.
+    """A guarded terminal status write found no owned ``processing`` row.
 
-    Raised by :func:`_mark_document_ready` and
-    :func:`_record_ingestion_failure` when a newer terminal status won.
-    The service layer translates it into the SAME sanitized
-    ``HTTPException`` those helpers used to raise directly, so the HTTP
-    contract is unchanged while the lifecycle metric can distinguish a
-    status conflict from a persistence failure.
+    Raised by :func:`_record_ingestion_failure` when a newer terminal
+    status won, or when the attempt no longer owns the row. The service
+    layer translates it into the SAME sanitized ``HTTPException`` those
+    helpers used to raise directly, so the HTTP contract is unchanged
+    while the lifecycle metric can distinguish a status conflict from a
+    persistence failure.
     """
 
     def __init__(self, message: str, *, detail: str):
@@ -661,14 +658,26 @@ def _record_document_lifecycle(outcome: str) -> None:
     Exactly one terminal outcome per registered-document ingest:
     ``ready``, ``failed``, ``conflict`` (a newer terminal status won),
     ``cancelled`` (recorded exactly once, where the cancellation is
-    handled — never by the detached marker), or ``unexpected`` (a
-    status-persistence failure). Best-effort: a broken registry can
-    never change persistence, cancellation, or HTTP behavior.
+    handled — never by the detached marker), ``ambiguous_commit`` (the
+    commit outcome of the atomic finalization was unknown), or
+    ``unexpected`` (a status-persistence failure). Best-effort: a broken
+    registry can never change persistence, cancellation, or HTTP
+    behavior.
     """
     try:
         _provider_metrics.record_counter(
             "document_lifecycle_outcomes_total",
             {"document_lifecycle_outcome": outcome},
+        )
+    except Exception:  # pragma: no cover - metrics must be invisible
+        pass
+
+
+def _record_claim_event(event: str) -> None:
+    """Record one claim event; NEVER raise."""
+    try:
+        _provider_metrics.record_counter(
+            "document_claim_events_total", {"claim_event": event}
         )
     except Exception:  # pragma: no cover - metrics must be invisible
         pass
@@ -696,76 +705,29 @@ def _log_persistence_failure(
     )
 
 
-async def _mark_document_ready(
-    pool: AsyncConnectionPool,
-    document_id: uuid.UUID,
-) -> dict:
-    # The chunk transaction committed before this point; `ready` is
-    # only ever written for a fully ingested document. Guarded repo
-    # update: `None` means zero rows transitioned from `processing`
-    # (conflict) — reported as a persistence failure, never claimed
-    # as persisted.
-    try:
-        async with pool.connection() as conn:
-            async with conn.cursor() as cursor:
-                document = await documents_repository.mark_document_ready(
-                    cursor,
-                    document_id=document_id,
-                )
-
-            await conn.commit()
-    except Exception as exc:
-        _log_persistence_failure("mark_ready", document_id, exc)
-
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Document status could not be finalized",
-        ) from exc
-
-    if document is None:
-        # The document is no longer `processing`; a newer terminal
-        # status won. The current state is unknown from here, so no
-        # success can be claimed and no state is overwritten.
-        logger.error(
-            "Document status update conflict for document %s: "
-            "no processing row remaining.",
-            document_id,
-        )
-
-        # Phase 6.8: the conflict raises the internal typed signal; the
-        # service layer keeps raising the identical sanitized 500.
-        raise _StatusConflictError(
-            "no processing row remaining",
-            detail=_STATUS_CONFLICT_DETAIL_READY,
-        )
-
-    logger.info("Document %s is ready.", document_id)
-
-    return document
-
-
 async def _record_ingestion_failure(
     pool: AsyncConnectionPool,
     document_id: uuid.UUID,
+    ingestion_attempt: uuid.UUID,
     *,
     stage: str,
     message: str,
 ) -> dict:
-    # Ingestion or cancellation failed; the outcome is recorded on
-    # the existing document row.
+    # Ingestion or cancellation failed; the outcome is recorded on the
+    # existing document row, fenced by the attempt token so a stale or
+    # already-finalized attempt can never overwrite the row.
     #
     # If this persistence operation fails, the failure must not be
     # misreported as success. A sanitized 500 is raised, and the
-    # document may remain `processing`.
-    #
-    # Cancellation markers are best-effort; there is no guaranteed
-    # background recovery mechanism for failed status persistence.
+    # document may remain `processing` — where the lease will expire and
+    # recovery will mark it `failed(stale_recovery)`.
     try:
         async with pool.connection() as conn:
             async with conn.cursor() as cursor:
                 document = await documents_repository.mark_document_failed(
                     cursor,
                     document_id=document_id,
+                    ingestion_attempt=ingestion_attempt,
                     stage=stage,
                     message=message,
                 )
@@ -782,14 +744,12 @@ async def _record_ingestion_failure(
     if document is None:
         logger.error(
             "Document status update conflict for document %s: "
-            "no processing row remaining.",
+            "no owned processing row remaining.",
             document_id,
         )
 
-        # Phase 6.8: conflict raised as the typed internal signal (same
-        # sanitized HTTP response via the service layer).
         raise _StatusConflictError(
-            "no processing row remaining",
+            "no owned processing row remaining",
             detail=_STATUS_CONFLICT_DETAIL_FAILED,
         )
 
@@ -812,23 +772,40 @@ _CANCELLATION_MESSAGE = "Document ingestion was interrupted before it finished"
 # task could otherwise be garbage collected mid-flight.
 _CANCELLATION_TASKS: set[asyncio.Task] = set()
 
+# Phase 6.12: the ingestion lease watchdog tasks, per request. Each
+# request cancels its own watchdog in a `finally`; this set only makes
+# forgotten tasks visible to shutdown.
+_WATCHDOG_TASKS: set[asyncio.Task] = set()
+
 
 async def _mark_cancelled_document(
     pool: AsyncConnectionPool,
     document_id: uuid.UUID,
+    ingestion_attempt: uuid.UUID,
 ) -> None:
     """Best-effort persistence of an interrupted ingestion's outcome.
 
     Never raises: this runs detached from the cancelled request, and a
     failure to record the marker must not surface anywhere except the
-    log (stage + exception type only).
+    log (stage + exception type only). The write is fenced by the
+    captured attempt token, so it can never overwrite a `ready` document
+    or a newer attempt.
     """
     try:
         await _record_ingestion_failure(
             pool,
             document_id,
+            ingestion_attempt,
             stage=_CANCELLATION_STAGE,
             message=_CANCELLATION_MESSAGE,
+        )
+    except _StatusConflictError:
+        # The document already reached a terminal state (or a newer
+        # attempt owns it): nothing to record, and nothing to report.
+        logger.info(
+            "Cancellation marker found no owned processing row for "
+            "document %s.",
+            document_id,
         )
     except Exception as exc:
         _log_persistence_failure("record_cancelled", document_id, exc)
@@ -837,13 +814,15 @@ async def _mark_cancelled_document(
 def _record_cancellation(
     pool: AsyncConnectionPool,
     document_id: uuid.UUID,
+    ingestion_attempt: uuid.UUID,
 ) -> None:
     """Schedule a detached marker for a cancelled ingestion.
 
     Called from the ``asyncio.CancelledError`` handler, so the
     interruption is recorded without delaying the cancellation itself.
     The task is referenced in :data:`_CANCELLATION_TASKS` until it
-    completes.
+    completes. A cancellation raised inside the marker is never
+    swallowed; it simply ends the marker, and recovery is the backstop.
     """
     try:
         loop = asyncio.get_running_loop()
@@ -856,9 +835,95 @@ def _record_cancellation(
         )
         return
 
-    task = loop.create_task(_mark_cancelled_document(pool, document_id))
+    task = loop.create_task(
+        _mark_cancelled_document(pool, document_id, ingestion_attempt)
+    )
     _CANCELLATION_TASKS.add(task)
     task.add_done_callback(_CANCELLATION_TASKS.discard)
+
+
+async def aclose_document_cancellation(*, grace: float) -> None:
+    """Drain cancellation markers within a bounded grace.
+
+    Never cancels a marker (it is a short database write) and never
+    claims one completed after the grace.
+    """
+    pending = {task for task in _CANCELLATION_TASKS | _WATCHDOG_TASKS if not task.done()}
+
+    if not pending:
+        return
+
+    _, still_running = await asyncio.wait(pending, timeout=grace)
+
+    if still_running:
+        logger.warning(
+            "Document cancellation markers did not drain within %.1fs; "
+            "%d still running",
+            grace,
+            len(still_running),
+        )
+
+
+async def _renew_claim_until_finished(
+    pool: AsyncConnectionPool,
+    document_id: uuid.UUID,
+    ingestion_attempt: uuid.UUID,
+    *,
+    stop: asyncio.Event,
+    claim_lost: threading.Event,
+) -> None:
+    """Renew the ingestion lease until the attempt finishes.
+
+    A zero-row renewal is proof of claim loss (recovered, deleted, or
+    already finalized): it sets `claim_lost` so no further provider batch
+    is dispatched. A renewal *error* is not proof of anything and never
+    sets the abort event; it is retried on the next tick.
+
+    The renewal itself re-judges the claim against the database clock
+    after any lock wait, so an expired lease can never renew itself.
+    """
+    interval = settings.ingestion_lease_renewal_interval_seconds
+
+    while True:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            return
+        except TimeoutError:
+            pass
+
+        try:
+            async with pool.connection() as conn:
+                async with conn.cursor() as cursor:
+                    renewed = await documents_repository.renew_ingestion_claim(
+                        cursor,
+                        document_id=document_id,
+                        ingestion_attempt=ingestion_attempt,
+                        lease_seconds=settings.ingestion_claim_lease_seconds,
+                    )
+
+                await conn.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _record_claim_event("renew_failed")
+            logger.error(
+                "Ingestion claim renewal failed for document %s: %s",
+                document_id,
+                type(exc).__name__,
+            )
+            continue
+
+        if not renewed:
+            _record_claim_event("lost")
+            logger.error(
+                "Ingestion claim lost for document %s; stopping new "
+                "provider dispatch.",
+                document_id,
+            )
+            claim_lost.set()
+            return
+
+        _record_claim_event("renewed")
 
 
 async def _ingest_registered_document(
@@ -867,85 +932,93 @@ async def _ingest_registered_document(
     embedding_provider: EmbeddingProvider,
     *,
     document: dict,
+    ingestion_attempt: uuid.UUID,
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
 ) -> dict:
     """Ingest one registered document and persist its terminal status.
 
-    Runs the existing Phase 5.6 ingestion pipeline. The document
-    lifecycle is:
+    The document row already exists as `processing` with a live claim
+    (`ingestion_attempt`). This coroutine:
 
-        registered (processing)
-            -> ingest_document()
-                -> extract PDF text
-                -> chunk text
-                -> embed all batches
-                -> persist document chunks transactionally
-            -> ready (only after successful chunk persistence)
+    - starts a lease watchdog that renews the claim while the pipeline
+      runs, and stops it in a `finally` on every exit path,
+    - runs the pipeline, whose finalization is ONE transaction
+      (chunks + `ready` + cleared claim),
+    - records a sanitized failure when the pipeline fails, fenced by the
+      same attempt token,
+    - on cancellation, schedules a detached `request_cancelled` marker
+      (also fenced) and re-raises immediately.
 
-    Failure handling:
-    - An ingestion failure is recorded as `failed` with a sanitized
-      stage and message. The document row is returned under the
-      existing HTTP 201 contract.
-    - If failure-status persistence itself fails, a sanitized HTTP 500
-      is raised. The document may remain `processing`; no automatic
-      recovery is guaranteed for persistence failures.
+    Cancellation is never swallowed and never converted into success.
+    A marker is best-effort; if it cannot be persisted, the lease expires
+    and recovery marks the document `failed(stale_recovery)`.
 
-    Cancellation handling:
-    - asyncio.CancelledError is never converted into a successful
-      response or swallowed.
-    - Cancellation during ingestion or final status finalization
-      schedules a detached, strongly-referenced task that attempts
-      to transition the document from `processing` to `failed` with
-      the controlled `request_cancelled` stage.
-    - The marker is best-effort. Its failure is logged using only
-      the document ID, stage, and exception type.
-    - Cancellation is re-raised immediately; the request does not
-      wait for the detached marker.
-    - The guarded status transition prevents the cancellation marker
-      from overwriting a document that has already reached a terminal
-      state.
-
-    Success is reported only after the chunk transaction and the
-    document's `ready` status transition have both completed.
+    Success is reported only after the atomic finalization transaction
+    has committed.
     """
+
+    # Deferred import avoids a circular dependency.
+    from app.services.ingestion import (
+        IngestionCommitUnconfirmed,
+        IngestionError,
+        ingest_document,
+    )
 
     document_id = _document_id(document)
 
+    stop = asyncio.Event()
+    claim_lost = threading.Event()
+    watchdog = asyncio.create_task(
+        _renew_claim_until_finished(
+            pool,
+            document_id,
+            ingestion_attempt,
+            stop=stop,
+            claim_lost=claim_lost,
+        )
+    )
+    _WATCHDOG_TASKS.add(watchdog)
+    watchdog.add_done_callback(_WATCHDOG_TASKS.discard)
+
     try:
         try:
-            # Deferred import avoids circular dependency.
-            from app.services.ingestion import ingest_document
-
-            await ingest_document(
+            finalized = await ingest_document(
                 pool,
                 storage,
                 embedding_provider,
                 document_id=document_id,
                 storage_path=document["storage_path"],
+                ingestion_attempt=ingestion_attempt,
                 limiters=limiters,
                 deadline_at=deadline_at,
+                abort_event=claim_lost,
             )
 
-        except asyncio.CancelledError:
-            # Cancellation is handled exactly once, in the outer
-            # handler below.
-            raise
+        except IngestionCommitUnconfirmed as exc:
+            _record_document_lifecycle("ambiguous_commit")
+            raise HTTPException(500, detail=str(exc)) from exc
 
         except Exception as exc:
+            if isinstance(exc, IngestionError) and exc.stage == "claim_lost":
+                if not claim_lost.is_set():
+                    _record_claim_event("lost")
+                _record_document_lifecycle("conflict")
+                raise HTTPException(500, detail=_STATUS_CONFLICT_DETAIL_READY) from exc
+
             stage, message = _finalized_failure_category(exc)
 
             try:
                 recorded = await _record_ingestion_failure(
                     pool,
                     document_id,
+                    ingestion_attempt,
                     stage=stage,
                     message=message,
                 )
             except _StatusConflictError as conflict:
                 # A newer terminal status won: the lifecycle outcome is
-                # `conflict`, and the identical sanitized 500 the
-                # helper used to raise propagates unchanged.
+                # `conflict`, and the identical sanitized 500 propagates.
                 _record_document_lifecycle("conflict")
                 raise HTTPException(
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -962,31 +1035,27 @@ async def _ingest_registered_document(
             _record_document_lifecycle("failed")
             return recorded
 
-        # Finalization is now inside the outer cancellation boundary.
-        try:
-            finalized = await _mark_document_ready(pool, document_id)
-        except _StatusConflictError as conflict:
-            _record_document_lifecycle("conflict")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=conflict.detail,
-            ) from conflict
-        except asyncio.CancelledError:
-            # Cancellation during finalization is handled exactly once
-            # in the outer handler below.
-            raise
-        except Exception:
-            # Status persistence failed; the document's terminal
-            # outcome is neither ready nor visibly failed.
-            _record_document_lifecycle("unexpected")
-            raise
-
         _record_document_lifecycle("ready")
         return finalized
 
     except asyncio.CancelledError:
-        _record_cancellation(pool, document_id)
+        _record_cancellation(pool, document_id, ingestion_attempt)
         # Exactly one lifecycle observation for this cancellation; the
         # detached marker task must never record a second one.
         _record_document_lifecycle("cancelled")
         raise
+
+    finally:
+        stop.set()
+        watchdog.cancel()
+
+
+__all__ = [
+    "MAX_DOCUMENT_SIZE",
+    "PDFExtractionError",
+    "aclose_document_cancellation",
+    "delete_document",
+    "extract_text",
+    "update_document_visibility",
+    "upload_document",
+]

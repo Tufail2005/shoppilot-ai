@@ -3,31 +3,37 @@ import uuid
 from pydantic import BaseModel, ConfigDict, field_validator
 
 
+MAX_QUERY_BYTES = 3200
+
+
+def validate_rag_query(value: object) -> str:
+    """Validate the raw request without altering what is embedded."""
+    if not isinstance(value, str):
+        raise TypeError("Query must be text")
+    if len(value) > MAX_QUERY_BYTES:
+        raise ValueError("Query exceeds the byte limit")
+    try:
+        byte_count = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("Query must be valid Unicode") from None
+    if byte_count > MAX_QUERY_BYTES:
+        raise ValueError("Query exceeds the byte limit")
+    if not value.strip():
+        raise ValueError("Query must contain a non-whitespace character")
+    return value
+
+
 class RagQueryIn(BaseModel):
-    """Phase 6.4 request body for POST /rag/query.
+    """The caller supplies a question. Authorization stays server-side."""
 
-    Only the ``query`` field is accepted: ``extra="forbid"`` rejects any
-    unexpected field (``role``, ``user_id``, ``top_k``, ...) with a 422
-    instead of silently ignoring it. The endpoint has no client-side
-    knobs — the role is resolved server-side by ``require_role`` and the
-    retrieval limit is a fixed server-side constant.
-
-    The validator only enforces that the query is not blank; the value
-    is forwarded to the pipeline unmodified (never stripped or
-    rewritten). Input length limits are Phase 14.1 territory.
-    """
-
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     query: str
 
     @field_validator("query")
     @classmethod
-    def query_must_not_be_blank(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("query must not be empty or whitespace-only")
-
-        return value
+    def validate_query(cls, value: str) -> str:
+        return validate_rag_query(value)
 
 
 class RagCitationOut(BaseModel):

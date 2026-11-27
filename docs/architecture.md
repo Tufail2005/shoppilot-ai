@@ -1,31 +1,49 @@
 # ShopPilot AI Architecture
 
+## Architecture Status
+
+Phases 1–6.8 are implemented.
+
+Phase 6.9 introduces the AI-first architecture correction.
+
+This document defines the target architecture. Features scheduled for future roadmap phases must not be assumed to exist or implemented prematurely.
+
+The legacy human `support_agent` role is superseded by the Phase 6.9 architecture correction.
+
 ## Product
 
-ShopPilot AI is an AI customer-support platform for an e-commerce business.
+ShopPilot AI is an autonomous AI customer-support platform for an e-commerce business.
 
-It supports:
+The AI support agent is responsible for routine customer support. Human administrators supervise the system and intervene when necessary.
 
-- customer support chat
-- knowledge-base question answering
-- product lookup
-- order lookup
-- ticket creation
-- refund workflows
-- human approval for sensitive actions
-- employee/admin operations
-- audit logging
-- evaluation and analytics
+The platform supports:
+
+- Customer support chat.
+- Knowledge-base question answering with citations.
+- Product lookup.
+- Order lookup.
+- Ticket creation.
+- Automatic AI ticket assignment.
+- Autonomous ticket investigation and resolution.
+- Customer clarification and follow-up.
+- Refund workflows.
+- Administrator approval for sensitive actions.
+- Administrator escalation and manual takeover.
+- AI execution monitoring.
+- Audit logging.
+- Evaluation and analytics.
 
 ## Core Stack
 
-Frontend:
+### Frontend
+
 - Next.js
 - TypeScript
 - App Router
 - Tailwind CSS
 
-Backend:
+### Backend
+
 - FastAPI
 - Python
 - Pydantic
@@ -34,332 +52,1201 @@ Backend:
 - pytest
 - uv
 
-Database / platform:
+### Database / Platform
+
 - Supabase
 - PostgreSQL
 - Supabase Auth
 - Supabase Storage
 - pgvector
 
-AI:
+### AI
+
 - Gemini
 - LangGraph
+- LangGraph PostgreSQL checkpointer
+
+### Background Processing
+
+- PostgreSQL-backed durable ticket job queue.
+- Python ticket worker using the existing backend codebase.
+
+The ticket worker and LangGraph components are implemented in their respective roadmap phases.
+
+Do not introduce Redis, Celery, another database, or unnecessary infrastructure without explicit architectural approval.
 
 ## High-Level Architecture
 
-Browser
-    │
-    ▼
-Next.js
-    │
-    │ HTTP/SSE
-    ▼
-FastAPI
-    │
-    ├── routers
-    │
-    ├── services
-    │
-    ├── repositories
-    │
-    └── PostgreSQL
-            │
-            └── Supabase PostgreSQL
+```text
+Customer / Admin Browser
+          |
+          v
+       Next.js
+          |
+       HTTP/SSE
+          |
+          v
+       FastAPI
+          |
+          +-- Authentication / Authorization
+          +-- Routers
+          +-- Services
+          +-- Repositories
+          +-- AI Chat Execution
+          |
+          v
+   Supabase PostgreSQL
+          |
+          +-- Application Data
+          +-- Knowledge Base
+          +-- Ticket Jobs
+          +-- Agent Checkpoints
+          |
+          v
+     Ticket Worker
+          |
+          v
+   LangGraph AI Agent
+          |
+          +-- Gemini
+          +-- RAG
+          +-- Authorized Tools
+          +-- Deterministic Workflows
+          +-- Admin Escalation
+```
 
 Supabase also provides:
 
-- Auth
-- Storage
-- pgvector
+- Authentication.
+- Private document Storage.
+- pgvector embeddings.
+
+The API and ticket worker share application services, repositories, tools and business logic.
 
 ## Frontend
 
-apps/web/
+Directory:
+
+`apps/web/`
 
 Use React Server Components by default.
 
 Client Components are used only for:
 
-- browser APIs
-- event handlers
-- client state
-- effects
-- interactive UI
+- Browser APIs.
+- Event handlers.
+- Client state.
+- Effects.
+- Interactive UI.
 
 API calls are centralized under:
 
-apps/web/lib/
+`apps/web/lib/`
 
-Docker:
+Docker API configuration:
 
-- browser-facing API URL: http://localhost:8000
-- server-side container API URL: http://api:8000
+- Browser-facing API URL: `http://localhost:8000`
+- Server-side container API URL: `http://api:8000`
+
+### Customer Interface
+
+- `/chat`
+- `/orders`
+- `/orders/[id]`
+- `/tickets`
+- `/tickets/[id]`
+- `/tickets/new`
+
+Customers can view ticket status, AI responses, clarification requests and escalation outcomes.
+
+### Admin Interface
+
+- `/admin/dashboard`
+- `/admin/ai-agent`
+- `/admin/orders`
+- `/admin/tickets`
+- `/admin/knowledge`
+- `/admin/escalations`
+- `/admin/users`
+- `/admin/tool-runs`
+- `/admin/conversations`
+- `/admin/jobs`
+- `/admin/analytics`
+
+There is no human support-agent dashboard.
 
 ## Backend
 
-services/api/
+Directory:
 
-Architecture:
+`services/api/`
 
-routers
-  ↓
-services
-  ↓
-repositories
-  ↓
+Application layering:
+
+```text
+Routers
+   |
+Services
+   |
+Repositories
+   |
 psycopg / PostgreSQL
-  ↓
+   |
 Supabase PostgreSQL
+```
 
-Keep business logic out of routers.
+Rules:
+
+- Routers handle HTTP contracts and dependency resolution.
+- Services enforce business rules and orchestrate operations.
+- Repositories handle parameterized database operations.
+- Authorization must be enforced before accessing protected resources.
+- Keep business logic out of routers.
+- AI tools reuse existing services rather than duplicate business logic.
+- Do not allow the LLM to execute arbitrary SQL.
+- Do not hold database transactions open during LLM calls.
+
+Future agent modules should follow the existing backend organization.
 
 ## Database
 
-supabase/migrations/
+`supabase/migrations/` is the source of truth for database schema.
 
-is the source of truth for schema.
+`supabase/seed.sql` contains development seed data.
 
-supabase/seed.sql
+The seed is replay-safe (Phase 6.13). One transaction covers the whole file, and a second run against the same database inserts nothing new and rewrites no live state:
 
-contains development seed data.
+- auth users are reused only when the seeded id still carries the seeded email; the role/name is applied only when this run inserted the user,
+- products keep every live modification; a seeded SKU owned by a different id (or a seeded id carrying a different SKU) aborts the seed with a diagnostic,
+- orders keep their owner, status and total; line items are created only for orders inserted by the current execution,
+- tickets use `ON CONFLICT (id) DO NOTHING`, preserving status, priority and assignment.
 
-Core domain:
+An incompatible identity aborts the transaction, so no partially seeded fixture is committed. The seed never repairs or deletes historical duplicates or incomplete orders.
 
-profiles
-products
-orders
-order_items
-tickets
+Do not modify historical migrations to implement new architectural changes.
 
-Knowledge:
+### Core Domain
 
-documents
-document_chunks
+- profiles
+- products
+- orders
+- order_items
+- tickets
 
-Agent:
+### Order Responses (Phase 6.13)
 
-conversations
-messages
-tool_runs
-escalations
-feedback
-audit_logs
+`GET /orders` is summary-only: `id`, `customer_id`, `status`, `total`, `created_at`, plus `limit`/`offset`/`total` on the envelope. The list contract is unchanged.
 
-pgvector is used for document embeddings.
+`GET /orders/{id}` adds `items`:
+
+```json
+{"id": "...", "customer_id": "...", "status": "delivered", "total": "64.98",
+ "created_at": "...",
+ "items": [{"id": "...", "product_id": "...", "product_name": "Classic Black T-Shirt",
+            "product_sku": "TSHIRT-001", "quantity": 1, "price": "19.99",
+            "line_total": "19.99"}]}
+```
+
+- `price` is the historical `order_items.price`; `products.price` is never substituted.
+- `line_total` is `price * quantity` computed in PostgreSQL `numeric` arithmetic.
+- Monetary values serialize as decimal strings (same contract as `total`).
+- `product_name`/`product_sku` are the **current** product attributes; no historical product snapshot is stored.
+- Items are ordered by `(created_at, id)`. An authorized order with no lines returns `items: []`.
+- `orders.total` is returned exactly as stored and is not recomputed from the items.
+- Ownership (or authorized admin access) is enforced before the item query, which uses the authorized order id; `shoppilot_api` has read-only `SELECT` on `order_items`.
+
+### Knowledge
+
+- documents
+- document_chunks
+
+### Agent and Operations
+
+- conversations
+- messages
+- ticket_messages
+- ticket_jobs
+- tool_runs
+- escalations
+- feedback
+- audit_logs
+- LangGraph checkpoint tables
+
+New tables and fields are introduced only in their corresponding roadmap phases.
+
+pgvector is used for 768-dimensional document embeddings.
+
+## Identity and Authorization
+
+### Human Roles
+
+The target human roles are:
+
+- `customer`
+- `admin`
+
+The legacy `support_agent` human role was removed in Phase 6.9.3. Every existing support-agent profile was demoted to `customer` and audited; no account was promoted.
+
+Do not automatically promote legacy support-agent accounts to admin.
+
+### AI Support Agent
+
+The AI support agent is a trusted backend execution component.
+
+It is not:
+
+- A Supabase Auth user.
+- A human employee.
+- An administrator.
+- An independently authenticated frontend user.
+
+The AI does not receive an administrator JWT.
+
+There is one logical AI support agent with specialized execution paths.
+
+### Trusted AI Execution Context
+
+AI execution requires a server-created context containing:
+
+- Actor type.
+- Authorized customer identity.
+- Active conversation or ticket identifier.
+- Execution mode.
+- Permitted capabilities.
+- Correlation identifier.
+
+The context is derived from verified authentication or a trusted durable job record.
+
+Authorization must remain outside mutable LLM-generated graph state.
+
+The AI must not select its own identity, permissions or customer scope.
+
+### Implemented AI Execution Context (Phase 6.9.4)
+
+`services/api/app/services/ai_context.py` defines the contract. No AI
+tool, LangGraph workflow, ticket worker or audit writer exists yet: the
+capability vocabulary is a declaration of intent, not a list of
+implemented tools.
+
+Identity:
+
+- `actor_type = "ai"` (the existing `public.actor_type` label) with
+  `actor_id` NULL.
+- No Supabase Auth user, JWT, profile row or administrative identity.
+- `ai` is not a `public.user_role` value; `user_role` remains
+  `customer | admin`. The retrieval service maps the `ai` actor to
+  public-only knowledge.
+
+Context (`AIContext`: frozen dataclass, `slots`, validated):
+
+| Field | Trusted source |
+|---|---|
+| `customer_id` | Verified server-side authentication subject (the JWT `sub` resolved by `get_current_user`); never a request value. A UUID alone is not proof of identity. |
+| `ticket_id` | Optional lookup input, re-read from `public.tickets` with a `customer_id` filter. |
+| `conversation_id` | Reserved and rejected until a verified source exists. Conversation persistence is Phase 7; ticket messages are Phase 6.9.7. |
+| `mode` | `customer_request`. |
+| `capabilities` | `_MODE_CAPABILITIES[mode]`, a code constant. |
+| `correlation_id` | `observability.current_request_id()` or another trusted server-side source; never customer or model input. |
+
+Capabilities are an enum (`AICapability`) and checks are type-strict, so
+a raw string equal to a member name is denied. `approve_escalation` is
+declared but granted to no mode. Construction fails closed for a missing
+profile, an administrator, an unknown identity, a malformed ticket id or
+a ticket owned by another customer.
+
+The context is not an authorization boundary. Every future tool must
+independently call `require_capability`, re-enforce resource ownership
+against current database rows, and re-check relevant current
+authorization before sensitive operations.
+
+Future audit rows use `actor_type='ai'` with `actor_id` NULL, carrying
+the customer, ticket/conversation and correlation identifiers as
+metadata.
 
 ## Security
 
 Authentication:
-Supabase Auth
+
+Supabase Auth and verified JWTs.
 
 Authorization:
-RBAC + resource ownership + RLS
 
-Roles:
+RBAC, resource ownership, database privileges, RLS and server-side capability checks.
 
-customer
-support_agent
-admin
+### Customer Permissions
 
-Never trust client-supplied:
+Customers can:
+
+- Browse products.
+- Access their own orders.
+- Access their own tickets.
+- Access their own conversations.
+- Create tickets.
+- Send authorized messages.
+- Access public knowledge.
+
+Customers cannot:
+
+- Change their own role.
+- Modify product records.
+- Access another customer's resources.
+- Set ticket assignment or privileged status fields.
+- Approve escalations.
+- Access internal documents.
+- Modify AI execution records.
+
+### Admin Permissions
+
+Administrators can:
+
+- Manage products, orders and tickets through authorized operations.
+- Manage knowledge-base documents.
+- Inspect AI execution records.
+- Approve or reject escalations.
+- Take over tickets or conversations.
+- Retry eligible failed jobs.
+- Manage human user roles through protected operations.
+
+### AI Permissions
+
+AI execution is limited to the active customer, ticket or conversation and explicitly allowed capabilities.
+
+The AI may:
+
+- Retrieve authorized order information.
+- Search products.
+- Retrieve authorized tickets.
+- Create tickets.
+- Request customer clarification.
+- Propose ticket resolutions.
+- Execute validated business workflows.
+- Request administrator review.
+
+The AI cannot:
+
+- Approve its own escalation.
+- Change user roles.
+- Access unrelated customer resources.
+- Modify knowledge-base permissions.
+- Bypass deterministic business rules.
+- Perform unrestricted database operations.
+
+### Database Security
+
+Never trust client-supplied or LLM-generated authorization-sensitive identifiers:
 
 - user_id
 - customer_id
 - role
 - order_id
+- ticket_id
+- administrator identity
 
-Authorization must be enforced by the backend.
+Resource identifiers supplied by customers are lookup inputs, not proof of ownership.
+
+Enforce table and column privileges alongside RLS.
+
+Review all exposed tables for unauthorized read, insert, update and delete operations.
 
 RLS must reinforce application-level authorization.
 
+Backend operations using credentials that bypass RLS must explicitly enforce authorization and resource ownership.
+
 service_role credentials are backend-only.
 
-## AI Architecture
+### Backend Database Role (Phase 6.9.2b)
 
-Before the agent:
+The FastAPI backend connects as `shoppilot_api`, never as `postgres` or `service_role`.
 
-retrieval → permitted context → Gemini → answer + citations
+- Attributes: `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `BYPASSRLS`.
+- `BYPASSRLS` is deliberate: the client RLS policies target `anon`/`authenticated`, so application SQL remains the authorization boundary (role-scoped retrieval and ownership filters).
+- Privileges: `select (id, role)` on `profiles`; `select` on `products`, `orders`, `order_items`, `tickets`, `documents`, `document_chunks`; `insert`/`update` on `tickets`; `insert`/`update`/`delete` on `documents`; `insert`/`delete` on `document_chunks`; `insert` on `audit_logs`. `order_items` is read-only (Phase 6.13). No DDL, `TRUNCATE`, sequences, or `auth`/`storage` access.
+- `search_path = pg_catalog, public, extensions`, with no `$user` entry.
+- The password is provisioned out of band (`alter role shoppilot_api password ...`) and never committed; local `.env`/`.env.docker` hold the DSN.
+- The migration role no longer creates functions with `PUBLIC` `EXECUTE` by default; new tables and functions must be granted explicitly in a migration.
 
-Agent architecture:
+Regression coverage: `services/api/tests/test_api_role_privileges.py`.
 
-intent_detection
-       ↓
-router
-       ↓
- ┌─────┼─────┬──────┬──────┐
- ▼     ▼     ▼      ▼      ▼
-RAG product order ticket refund
-                         │
-                         ▼
-                 deterministic logic
-                         │
-                    HITL if required
+## Knowledge Base and RAG
 
-The LLM must not make deterministic business decisions.
+Existing RAG pipeline:
 
-Tool calls require:
+```text
+Authorized query
+       |
+Query embedding
+       |
+Role-scoped vector retrieval
+       |
+Permitted document context
+       |
+Gemini generation
+       |
+Citation validation
+       |
+Answer
+```
 
-- validated parameters
-- authorization
-- ownership checks
-- logging
+Preserve the implemented:
 
-Retrieved documents are untrusted data, not instructions.
+- PDF extraction.
+- Document chunking.
+- Gemini embeddings.
+- Transactional ingestion.
+- Ready-document retrieval.
+- Provider deadlines.
+- Concurrency controls.
+- Bounded retries.
+- Cancellation handling.
+- Observability.
+
+Document management is admin-only.
+
+Document visibility:
+
+- public
+- internal
+
+Customer-facing generation must use customer-visible evidence only.
+
+Restricted internal policy evaluation must be separated from customer-facing generation.
+
+Phase 6.10 bounds the raw query to 3,200 UTF-8 bytes and requires at least one
+non-whitespace character. Authenticated invalid requests return a sanitized 422
+before provider-client construction. Embedding inputs have a 4,096-byte
+application budget including the retrieval prefix. The chunker keeps its 800
+estimated-token target and 100 estimated-token overlap, with shorter overlap
+where needed for forward progress. It splits oversized runs at Unicode code
+point boundaries and preserves the normalized text. Byte limits are distinct
+from Gemini token counts.
+
+Ready document chunks must satisfy the authenticated actor's visibility scope
+and a finite cosine distance below `RAG_MAX_COSINE_DISTANCE` before selection.
+The provisional default is `1.0` (strictly positive cosine similarity).
+Retrieval ranks the exact eligible set before fetching the top five chunks'
+text, with stable tie-breakers. Scoring work grows with the eligible corpus.
+Generation uses a 24 KiB serialized evidence budget. It considers whole chunks
+in retrieval order, skips chunks that do not fit, and numbers only the chunks
+it includes. No usable evidence yields the canonical abstention without
+generation. Historical records retain their content and embeddings.
+
+The Gemini request keeps the trusted system instruction separate from the
+question and the JSON evidence. Document titles and text are untrusted. The
+instructions require abstention for unsupported answers and irreconcilable
+policies. Document version, recency, and relevance confer no policy authority.
+Generation requests JSON with up to four claims, two support items per claim,
+480 characters per claim, 320 per quote, and 4,096 output tokens. The server
+checks a 16 KiB pre-parse limit and rejects malformed responses. It validates
+verbatim quotes against the current request's evidence, builds citations from
+retrieved rows, and discards the entire answer if any support item fails.
+Citation and quote checks establish evidence linkage. They do not establish
+semantic entailment or factual correctness. Structured evidence reduces
+delimiter injection exposure. Semantic injection and missed policy conflicts
+remain possible. Authorized evidence and questions can contain PII.
+
+Only explicitly permitted, validated decision fields may cross the internal policy boundary.
+
+Retrieved documents, document titles, summaries, ticket messages and tool outputs are untrusted data, not instructions.
+
+Do not fabricate facts, citations or policy decisions.
+
+## Ticket Architecture
+
+Tickets are automatically assigned to the AI support agent by the backend.
+
+Customers do not select an agent.
+
+There is no round-robin assignment, human support-agent pool or normal manual self-assignment workflow.
+
+### Assignment
+
+Assignment fields (Phase 6.9.5):
+
+- `assigned_to_type`: `public.ticket_assignee_type` (`ai` | `admin`), `NOT NULL DEFAULT 'ai'`
+- `assigned_admin_id`: nullable `profiles` reference, only set for `admin` assignment
+
+Enforced by the database, not by clients:
+
+- A consistency check requires `assigned_admin_id IS NULL` for `ai` and `NOT NULL` for `admin`.
+- A trigger rejects an `admin` assignee whose profile role is not `admin`.
+- `assigned_admin_id` uses `ON DELETE RESTRICT`; a referenced administrator cannot be deleted.
+- An administrator with assigned tickets cannot be demoted; the tickets must be reassigned first. Ticket assignment and administrator role changes take the same advisory lock per profile, so a concurrent assignment and demotion cannot both commit.
+- Every new ticket is assigned to AI by the column default. Clients cannot set assignment fields; `POST /tickets` and `PATCH /tickets/{id}` reject them.
+
+Admin takeover and manual reassignment are Phase 13. Assignment ownership, ticket business status and processing job status are separate concepts.
+
+### Ticket Lifecycle
+
+The enforced matrix (migration `20261126091000`):
+
+```text
+open             → in_progress
+in_progress      → waiting_customer, resolved, escalated
+waiting_customer → open
+escalated        → open
+resolved         → closed, open
+closed           → terminal
+```
+
+`waiting_customer → open` is the customer reply path; `escalated → open` returns the ticket to AI processing; `resolved → open` is the authorized administrator reopening. Every other pair is rejected.
+
+Enforcement lives in one place: the `tickets_enforce_status_transition` trigger on `public.tickets`, which raises SQLSTATE `23514` with constraint name `tickets_status_transition`. The service layer maps that violation to HTTP 409 and keeps no second copy of the matrix. An unknown status or priority value is rejected by the API as HTTP 422 before any SQL runs.
+
+A same-status write is not a transition: the trigger allows it, and the service omits unchanged fields, so a no-op PATCH returns 200 without a write, an `updated_at` change or an audit row. Sending the current status alongside a real priority change is therefore accepted.
+
+`private.set_ticket_updated_at` maintains `updated_at` for every writer, including direct database updates, but only when a column actually changes.
+
+Concurrency uses `SELECT ... FOR UPDATE`: concurrent mutations serialize and a queued writer validates against the committed row. Row locking is not stale-client detection. Two sequential transitions that are each valid against the row as it stood when the client read it can both succeed (for example `open → in_progress`, then a queued `in_progress → resolved`). Optimistic version tokens are deliberately deferred; the current architecture does not require them.
+
+Only administrators may update a ticket. Assignment, ticket business status and processing job status are separate concepts; no processing state or job exists in this phase.
+
+Failed processing must never automatically mark a ticket resolved.
+
+### Ticket Messages
+
+`public.ticket_messages` stores one row per message:
+
+| Column | Contract |
+|---|---|
+| `ticket_id` | FK to `public.tickets`, `ON DELETE CASCADE` |
+| `sender_type` | `ticket_message_sender`: `customer`, `ai`, `admin` |
+| `sender_id` | nullable FK to `public.profiles`, `ON DELETE SET NULL` |
+| `content` | non-empty text |
+| `is_internal` | administrator-only evidence when true |
+| `created_at` | `timestamptz` default `now()` |
+
+Constraints: an AI message never carries a human profile id; a customer message can never be internal. Messages are indexed by `(ticket_id, created_at, id)`, matching the deterministic endpoint ordering.
+
+Sender identity is assigned by the backend, never by a request body. No message writer exists in Phase 6.9: the backend role holds `SELECT` only. A future writer must add its own migration and grant, derive `sender_type` from the authenticated role or trusted AI context, derive `sender_id` from the authenticated subject, and re-check ticket ownership before inserting.
+
+`GET /tickets/{id}/messages` returns a page (`items`, `total`, `limit`, `offset`). A customer resolves only their own ticket (otherwise 404, with no existence leak) and never sees `is_internal = true` rows; the same predicate is applied to the page and to `total`. Administrators see every message. Internal visibility is derived from the trusted server-side role; there is no client parameter for it.
+
+Internal evidence and administrator-only information must remain separate from customer-visible messages.
+
+### Automatic Ticket Processing
+
+When autonomous processing is enabled in Phase 12:
+
+```text
+Customer creates ticket
+         |
+Server assigns AI
+         |
+Persist ticket + processing job
+         |
+Worker atomically claims job
+         |
+Load authorized context
+         |
+LangGraph execution
+         |
+Validate proposed outcome
+         |
+Persist response and state
+         |
+Resolve / Clarify / Escalate / Retry
+```
+
+Ticket creation and initial job creation must be transactional.
+
+Before worker activation, tickets remain open without fabricated AI processing results.
+
+## Durable Ticket Worker
+
+The ticket worker runs from the existing backend codebase.
+
+PostgreSQL stores durable processing jobs.
+
+Job states:
+
+- pending
+- processing
+- completed
+- failed
+
+Required reliability properties:
+
+- Atomic job claiming.
+- Expiring leases.
+- Bounded retries.
+- Retry backoff.
+- Recovery after process restarts.
+- One active processing job per ticket.
+- Idempotent messages and business actions.
+- Stale-worker fencing.
+- Graceful shutdown.
+- Explicit terminal failure handling.
+
+Use short database transactions and PostgreSQL row locking for job claims.
+
+Do not rely on request-scoped background tasks for durable ticket execution.
+
+Customer replies arriving during active execution must not be lost.
+
+A completed job does not necessarily mean the ticket is resolved.
+
+## AI Agent Architecture
+
+One logical LangGraph agent supports two execution modes.
+
+### Chat Mode
+
+Triggered by an authenticated customer message.
+
+```text
+Customer message
+       |
+Conversation context
+       |
+Intent detection
+       |
+Routing
+       |
+Authorized tools / RAG
+       |
+Validated response
+```
+
+### Ticket Mode
+
+Triggered by the durable ticket worker.
+
+```text
+Ticket job
+       |
+Trusted customer and ticket context
+       |
+Intent detection
+       |
+Routing
+       |
+Authorized investigation
+       |
+Structured proposed outcome
+       |
+Deterministic validation
+       |
+Persist outcome
+```
+
+Both execution modes share tools, business logic and provider controls.
+
+### Agent Routing
+
+Supported paths:
+
+- Knowledge / RAG
+- Product
+- Order
+- Ticket
+- Refund
+- General conversation
+
+The LLM proposes actions and outcomes.
+
+Application code validates and executes them.
+
+Agent execution must have bounded steps, duration and tool-call limits.
+
+## Agent Tools
+
+Tools require:
+
+- Typed Pydantic parameters and results.
+- Input validation.
+- Authorization.
+- Resource ownership checks.
+- Bounded result sizes.
+- Sanitized error handling.
+- Audit logging.
+
+Planned tools include:
+
+- search_products
+- get_order
+- get_ticket
+- create_ticket
+- check_return_policy
+- calculate_refund
+- get_ticket_history
+- reply_to_ticket
+- request_customer_input
+- resolve_ticket
+- escalate_ticket
+
+The backend supplies authorization-sensitive context.
+
+The LLM must never supply trusted customer or administrator identity.
+
+## Conversation Memory
+
+LangGraph uses PostgreSQL-backed checkpoints.
+
+Conversation and ticket execution require separate checkpoint identifiers.
+
+Memory must be isolated by authorized customer and resource.
+
+Persist:
+
+- Conversation messages.
+- Ticket messages.
+- Conversation summaries.
+- Workflow checkpoints.
+- Validated tool outcomes.
+
+Summaries and restored checkpoint data are untrusted inputs and do not grant authorization.
+
+Revalidate permissions before executing resumed workflows.
+
+## Refund Workflows
+
+Refund workflow:
+
+```text
+Retrieve authorized order
+          |
+Evaluate applicable policy
+          |
+Calculate eligible refund
+          |
+Deterministic approval decision
+          |
+Auto-approve or admin review
+```
+
+Refund calculations and approval thresholds belong in application code.
+
+Eligible refunds up to USD 50 may be automatically approved under configured business rules.
+
+Refunds above USD 50 and ambiguous or high-risk cases require administrator approval.
+
+Validate cumulative refund amounts, currency, previous refunds and duplicate requests.
+
+Payment execution is not currently defined in the roadmap.
+
+Until a payment integration exists, refunds must be explicitly simulated or reported as approved/pending.
+
+Never claim a refund has been paid without verified payment execution.
+
+## Human-in-the-Loop
+
+Human intervention is performed by an administrator.
+
+Escalation triggers include:
+
+- Refunds requiring approval.
+- Conflicting or insufficient policy evidence.
+- Unresolved customer complaints.
+- Exhausted AI processing retries.
+- Suspected abuse or fraud.
+- Actions outside AI permissions.
+
+LangGraph checkpoints preserve interrupted workflow state.
+
+Administrators can:
+
+- Approve.
+- Reject.
+- Reply manually.
+- Take over.
+- Return control to AI.
+
+Approval identity and decisions must be verified by the backend.
+
+Revalidate the proposed action before resuming execution.
+
+Prevent duplicate approval and duplicate workflow execution.
+
+Administrator takeover must invalidate stale AI execution and prevent unauthorized result persistence.
+
+Already-started irreversible external actions require explicit reconciliation rather than an assumption that cancellation succeeded.
+
+## Audit Logging
+
+Record security-sensitive and business-critical actions:
+
+- Role changes.
+- Permission denials.
+- Ticket creation and transitions.
+- AI tool execution.
+- AI resolution outcomes.
+- Administrator intervention.
+- Escalations.
+- Approval and rejection.
+- Refund decisions.
+- Job transitions and retries.
+
+Distinguish customer, AI and administrator actors.
+
+`public.audit_logs.actor_type` records the actor class (`customer`, `admin`, `ai`, `system`, `legacy`) and is required on every row since Phase 6.9.3. `actor_id` references a human profile and stays null for `ai` and `system` actors. Rows written before the column existed are `legacy`; their human identity is not inferred from the profile's current role. A database check (`audit_logs_ai_system_actor_has_no_profile`) enforces the `ai`/`system` pairing.
+
+The backend role holds `INSERT` only on `public.audit_logs` (migration `20261126093000`); it cannot read audit records back. The writer never uses `RETURNING`, which would require `SELECT`.
+
+Ticket creation and meaningful ticket updates write one audit row in the same transaction as the mutation, so an audit failure rolls the ticket change back. A no-op PATCH writes nothing. The recorded metadata is limited to identifiers and lifecycle values (ticket id, changed field names, previous/new status or priority, assignment class); ticket subject, description, message content, credentials and other PII are never recorded. Actor identity is always supplied by the caller from trusted server-side state.
+
+This guarantee covers application mutation paths. A direct database update (migration, manual SQL, future worker) is not automatically audited; such a writer must call the same audit primitive itself.
+
+AI actors must not be represented as fabricated human user identities.
+
+Audit logs must not expose credentials or unnecessary sensitive data.
 
 ## Observability (Phase 6.8)
 
-All observability is in-process, dependency-free, and best-effort: a
-metrics failure can never change application behavior. Source of
-truth: `app/core/observability.py`.
+Retain the existing completed Phase 6.8 Observability section here, including:
 
-Logging and correlation
------------------------
+- Server-generated `X-Request-ID` response headers correlate with text
+  and JSON dependency-failure logs; incoming IDs are ignored.
+- Structured logging.
+- ProviderMetrics registry.
+- The original 16 metric series, plus `db_checkout_seconds` and
+  `db_statement_timeouts_total` (18 total).
+- Label vocabularies.
+- Measurement boundaries.
+- GET /admin/metrics.
+- Existing limitations.
 
-- `CorrelationMiddleware` assigns one server-generated `X-Request-ID`
-  per HTTP request and exposes it to every dependency and service
-  coroutine via a context variable (pure ASGI middleware, so one
-  task and a guaranteed `finally` reset).
-- `LOG_FORMAT` (default `text`) selects the logging surface. `json`
-  switches every record to structured JSON with an explicit
-  structured-field allowlist (request id, event, exception type and
-  stage, level, logger name, time). Application logs never carry query
-  text, retrieved or generated content, provider messages, URLs, or
-  key material — exception types and stages only.
+The existing implementation is per-process and has no cross-process aggregation.
 
-Metrics registry (`ProviderMetrics`)
-------------------------------------
+When the ticket worker is introduced, account for separate worker metrics and combined provider concurrency budgets.
 
-- Per-process, in-memory; recording is best-effort (validation and
-  runtime failures are swallowed into per-series `recording_failures`
-  counts — never raised, never persisted).
-- Label vocabularies are bounded at the schema: unknown series, wrong
-  label keys, missing labels, or out-of-vocabulary values are rejected
-  at recording time, so cardinality cannot grow.
-- `snapshot()` is fail-fast: an internal copy failure surfaces as an
-  error, never as an empty, misleading snapshot.
-- NO database persistence; NO cross-process aggregation.
+Do not represent per-process API metrics as global system metrics.
 
-The 16 registered metric series
--------------------------------
+## Backend Reliability (Phase 6.11)
 
-Counters (11):
+All reliability limits below are process-local. The API is deployed
+with exactly one Uvicorn worker (`--workers 1`); horizontal scaling
+would multiply every limit and is out of scope.
 
-- `provider_admissions_total`
-  `{operation, resource, admission_outcome}`
-- `provider_caller_outcomes_total` `{operation, caller_outcome}`
-- `provider_worker_outcomes_total`
-  `{operation, resource, worker_outcome}`
-- `provider_retry_calls_total` `{operation}`
-- `provider_retry_attempts_total` `{operation, kind}`
-  (only failed attempts that actually trigger a retry)
-- `provider_retry_success_total` `{operation, attempts}`
-  (only calls recovered after at least one retry)
-- `provider_retry_exhausted_total` `{operation, kind, attempts}`
-- `rag_requests_total` `{outcome}`
-- `ingestion_pipelines_total` `{ingestion_outcome}`
-- `ingestion_failure_stages_total` `{stage}`
-- `document_lifecycle_outcomes_total`
-  `{document_lifecycle_outcome}`
+### Bounded synchronous work
 
-Durations (5, seconds; cumulative bucket boundaries
-`0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0` plus a derived
-final `+Inf` bucket that always equals the count):
+PDF extraction/chunking and Supabase Auth verification previously ran
+inline on the event loop. Each now has a separate pool using the same
+`BoundedExecutor` implementation (`app/core/bounded_executor.py`):
 
-- `provider_admission_wait_seconds` `{operation, resource}`
-- `provider_call_seconds` `{operation, caller_outcome}`
-- `provider_worker_seconds` `{operation, resource, worker_outcome}`
-- `rag_request_seconds` `{outcome}`
-- `ingestion_pipeline_seconds` `{ingestion_outcome}`
+- at most `*_max_concurrency` operations run at once,
+- at most `*_max_waiting` callers may wait for a permit,
+- waiting is bounded by `*_admission_wait_seconds`,
+- a permit is held until the worker thread actually returns, so a
+  cancelled request cannot free a slot while its thread is still busy.
 
-Label vocabularies
-------------------
+Refusals are sanitized: auth → `503` with `Retry-After: 1`, ingestion →
+the existing `text_extraction` failure stage. Python threads cannot be
+force-cancelled. Shutdown rejects new work, wakes admission waiters,
+cancels queued submissions, and drains the auth, CPU and provider paths
+in parallel. The CPU and provider paths get five seconds of grace; auth
+gets its configured verification deadline. The auth transport closes
+only when the last verification has returned. Interpreter exit can
+still wait for running threads after the application grace ends.
 
-- `operation`: `query_embedding`, `rag_generation`,
-  `ingestion_embedding`, `unattributed`
-- `resource`: `embedding`, `generation`, `ingestion_gate`
-- `admission_outcome`: `acquired`, `saturated`, `caller_cancelled`,
-  `shutdown`, `unexpected` (both timed-out and pending-cap refusals
-  are `saturated`; shutdown is always distinct)
-- `caller_outcome` (coarse buckets only): `succeeded`,
-  `provider_failure`, `caller_cancelled`, `saturated`, `shutdown`,
-  `unexpected`
-- `worker_outcome`: `succeeded`, `timeout`, `rate_limited`,
-  `transient`, `fatal`, `unexpected`, `worker_aborted`, `shutdown`
-- retry `kind`/failure families: `timeout`, `rate_limited`,
-  `transient`, `fatal`; `attempts`: `1`, `2`, `3`, `4`, `5+`
-- `outcome` / `ingestion_outcome`: `succeeded`, `failed`,
-  `caller_cancelled`
-- `stage`: the seven `ingest_document` failure stages
-  (`storage_download`, `text_extraction`, `chunking`,
-  `embedding_validation`, `embedding_saturated`,
-  `embedding_generation`, `database_insertion`) — never a
-  cancellation lifecycle status
-- `document_lifecycle_outcome`: `ready`, `failed`, `conflict`,
-  `cancelled`, `unexpected`
+### Authentication
 
-Measurement boundaries
-----------------------
+Token verification uses one cached, process-wide Supabase client with
+an explicit `httpx` transport timeout (`AUTH_TRANSPORT_TIMEOUT_SECONDS`)
+and session persistence disabled, so the JWKS cache stays warm and
+concurrent JWTs cannot share request state. A coroutine deadline
+(`AUTH_VERIFICATION_TIMEOUT_SECONDS`) covers admission plus transport.
+`AuthInvalidJwtError` and credential 4xx responses map to `401`;
+retryable/transport/unavailable errors map to `503`; unexpected
+programming errors map to a sanitized `500` (never a credential
+failure). Server-side role resolution and fail-closed behavior are
+unchanged.
 
-- A provider call is measured across the WHOLE `run_bounded()` call
-  (admission + worker), from the caller's entry to the delivered
-  result or exception. Admission observations are per-permit: one
-  `provider_admissions_total` row AND one admission-wait duration per
-  resource the call needs, including instant refusals (wait ≈ 0) and
-  instant shutdown refusals.
-- A worker observation is taken in the worker task's done callback —
-  registered AFTER permit release and BEFORE completion settling —
-  so metrics never alter permit accounting, cancellation, or late
-  outcome semantics. Worker outcomes use the retry layer's outcome
-  vocabulary; a discarded result after a caller abort is
-  `worker_aborted`, and only a process shutdown maps to `shutdown`.
-  Worker metrics are attributed to the admission's PRIMARY resource
-  (the first resource of the call: `ingestion_gate` for ingestion
-  batches, `embedding` for query embeddings, `generation` for
-  generation calls).
-- A RAG request (`rag_requests_total`, `rag_request_seconds`) is the
-  WHOLE `answer_query()` envelope: one terminal outcome per request —
-  `succeeded` for a returned answer, `failed` for every
-  non-cancellation failure (sanitized HTTP errors included),
-  `caller_cancelled` for request cancellation.
-- An ingestion pipeline (`ingestion_pipelines_total`,
-  `ingestion_pipeline_seconds`) is the WHOLE `ingest_document()`
-  envelope; a failed pipeline also records its stage (unless the
-  exception carries no stage at all).
-- A document lifecycle row is a counter only (no duration), recorded
-  exactly once at each terminal point of
-  `_ingest_registered_document`: `ready`, `failed`, `conflict` (a
-  newer terminal status won), `unexpected` (status persistence
-  failed), or `cancelled` (never duplicated by the detached
-  cancellation marker).
+### Database
 
-Admin endpoint
---------------
+`app/db.py` configures the async pool with checkout, connect,
+statement, lifetime, idle and startup limits:
 
-- `GET /admin/metrics` — admin-only through the trusted
-  `require_role("admin")` dependency. Returns the aggregate snapshot
-  ONLY: bounded label values, counts, sums, extremes, and histogram
-  buckets. There are no user IDs, document IDs, request IDs,
-  queries/prompts, or provider error messages in the registry, so none
-  can appear in the response. Snapshot construction is fail-fast.
+- `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` (validated min ≤ max),
+- `DB_POOL_MAX_WAITING` (bounded waiters),
+- `DB_CONNECT_TIMEOUT_SECONDS`,
+- `DB_STATEMENT_TIMEOUT_MS` (10,000 ms),
+- `DB_POOL_MAX_LIFETIME_SECONDS` / `DB_POOL_MAX_IDLE_SECONDS`,
+- `DB_POOL_TIMEOUT_SECONDS` / `DB_POOL_OPEN_TIMEOUT_SECONDS`.
 
-Limitations
------------
+Pool exhaustion, closed pools, statement cancellation
+(`QueryCanceled`) and relevant `OperationalError`s return a sanitized
+`503` with `Retry-After`. The statement-timeout counter observes
+`QueryCanceled` leaving a pool connection context; PostgreSQL uses that
+same error class for explicit statement cancellation. Startup failure
+or cancellation closes partially opened resources. Document ingestion continues to record its
+failed lifecycle state under the existing upload response contract. No
+privileges are expanded.
 
-- Metrics are per-process only. The API is deployed with a single
-  Uvicorn worker; with multiple workers each keeps its own registry
-  and there is no aggregation, no exposition format conversion, and no
-  persistence.
-- Instrumentation targets the local Gemini provider flows (embedding
-  and generation). Live-provider behavior of the metrics under real
-  Gemini calls has not been exercised in CI; unit tests use fakes.
+### Provider calls
 
-## Docker
+The application retry policy is the single retry authority. The
+`google-genai` SDK's own retries are disabled at client construction
+(`SDK_RETRY_ATTEMPTS_DISABLED`); transport-level tests assert exactly
+one HTTP attempt per application attempt. Each attempt's transport
+timeout is capped at the remaining absolute deadline immediately before
+dispatch. RAG's 60-second pipeline budget includes database retrieval and
+response processing; a transport timeout is an inactivity limit, not a
+wall-clock guarantee. A caller whose wall deadline expires stops
+waiting, while the running thread retains its permit and cannot start a
+retry. Bounded ingestion uses one admission window plus a timeout and
+retry window per batch for its embedding stage. `store=False`, models,
+embedding dimensions and structured response validation are unchanged.
 
-Docker Compose runs:
+The startup budget check (`validate_provider_budget`) verifies that the
+configured attempt timeouts, retry windows and admission waits fit
+inside the RAG deadline. Runtime deadlines enforce the actual budget.
+Invalid request bodies return sanitized 422 responses; unexpected
+internal `TypeError` and `ValueError` failures return a sanitized 500.
+
+### Configuration defaults
+
+| Setting | Default |
+|---|---|
+| `AUTH_VERIFICATION_TIMEOUT_SECONDS` | 8 |
+| `AUTH_TRANSPORT_TIMEOUT_SECONDS` | 5 |
+| `AUTH_ADMISSION_WAIT_SECONDS` | 2 |
+| `AUTH_VERIFICATION_MAX_CONCURRENCY` | 4 |
+| `AUTH_MAX_WAITING` | 16 |
+| `INGESTION_CPU_MAX_CONCURRENCY` | 2 |
+| `INGESTION_CPU_MAX_WAITING` | 16 |
+| `INGESTION_CPU_ADMISSION_WAIT_SECONDS` | 30 |
+| `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE` | 1 / 10 |
+| `DB_POOL_MAX_WAITING` | 32 |
+| `DB_POOL_TIMEOUT_SECONDS` | 5 |
+| `DB_CONNECT_TIMEOUT_SECONDS` | 5 |
+| `DB_STATEMENT_TIMEOUT_MS` | 10,000 (10 s) |
+| `DB_POOL_MAX_LIFETIME_SECONDS` | 1800 |
+| `DB_POOL_MAX_IDLE_SECONDS` | 300 |
+| `DB_POOL_OPEN_TIMEOUT_SECONDS` | 10 |
+
+`AUTH_VERIFICATION_TIMEOUT_SECONDS` must be at least
+`AUTH_ADMISSION_WAIT_SECONDS + AUTH_TRANSPORT_TIMEOUT_SECONDS`; the
+settings validator enforces the invariant. Existing environment
+variable names are preserved. Auth gives short interactive bursts a
+two-second admission window; PDF work gets two workers and a longer
+window because extraction is burstier and more expensive. The database
+keeps one warm connection and caps checkout at ten connections and 32
+waiters by default. Setting `DB_POOL_MAX_WAITING=0` explicitly restores
+psycopg's unbounded waiting; `DB_STATEMENT_TIMEOUT_MS=0` omits the
+connection-level statement timeout override.
+
+### Local development
+
+The Dockerfile runs `uvicorn ... --workers 1` (no `--reload`). For a
+reloading local server, run it explicitly from the repository root:
+
+```powershell
+Set-Location .\services\api
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+## Document ingestion reliability (Phase 6.12)
+
+`POST /admin/documents` uploads the PDF to the private `documents` bucket,
+then inserts a `processing` document with a UUID attempt token and a lease
+deadline from the database clock. Both fields are nullable for legacy rows,
+must be both set or both cleared, and are cleared on every terminal transition.
+`DocumentOut` exposes neither field. The public `version` keeps its existing
+meaning.
+
+Download, extraction, chunking, and embedding run before the final write
+transaction. Finalization first acquires the document row lock, then checks
+the status, token, and `clock_timestamp()` in a separate statement. Renewal
+uses the same lock-then-check order: waiting across lease expiry never revives
+the claim. Once finalization has been admitted under the lock, it replaces
+the chunks, verifies the persisted count, contiguous indices, nonempty
+content and non-NULL embeddings, clears the claim, and commits `ready`
+atomically. A failed transaction preserves the prior chunk set. The
+10-second `statement_timeout` applies per statement, so a multi-statement
+transaction can take longer.
+
+The watchdog renews the claim during preparation. A DB error is retried on
+the next renewal tick; a confirmed loss stops new embedding batches. An
+already-running batch may finish. A lost claim fences writes even when that
+batch's result arrives later. Ingestion and lifecycle success metrics are
+recorded only after the finalization commit is acknowledged. If COMMIT
+raises and the outcome is unconfirmed, the request returns a sanitized
+500, records `ambiguous_commit`, and leaves the row alone.
+
+On startup and periodically, recovery claims bounded batches with
+`FOR UPDATE SKIP LOCKED` and marks expired attempts `failed(stale_recovery)`.
+It preserves chunks and Storage objects. Legacy claim-less `processing`
+rows are eligible based on `updated_at` and the legacy grace. Set
+`INGESTION_LEGACY_PROCESSING_POLICY=skip` to exclude those rows; a zero
+grace makes them eligible as soon as their age is positive. With recovery
+enabled, a healthy DB, and no lock contention or backlog, expiry is
+observed on startup or the next sweep (nominally within one interval plus
+sweep time). DB outages, locked rows, and a backlog can delay recovery;
+later ticks continue draining bounded batches. There is no dedicated
+recovery index; the batch limit caps rows updated, rather than the rows
+scanned.
+
+`DELETE /admin/documents/{id}` removes the row and its cascaded chunks
+first. After confirmed commit it returns **204**, even if best-effort
+Storage cleanup fails. An unconfirmed commit permits removal only if a
+fresh read confirms absence. A missing row returns **404** without
+another removal. If DELETE wins the lock, finalization loses its claim.
+If finalization wins, it can commit `ready` and the waiting DELETE still
+succeeds. Concurrent DELETEs yield one successful deletion and one 404.
+
+One cleanup manager owns all Storage removals. It deduplicates by path
+until the actual worker finishes. For an ambiguous upload it waits for
+the admitted worker to settle, checks the reference on a fresh connection,
+and removes idempotently only when absence is established. An unconfirmed
+registration commit can still become visible after a read, so cleanup
+preserves the object in that case. Cancellation transfers ownership to the
+manager without interrupting an in-progress thread. At shutdown, uploading
+and downloading stop admitting work first; owned cleanup can use its
+executor and the DB pool during the bounded drain. Unfinished operations
+are logged at grace expiry. Process termination can leave an orphan.
+
+### Configuration
+
+Defaults are provisional and per process where applicable. See
+[`services/api/.env.example`](../services/api/.env.example).
+
+| Settings | Defaults |
+|---|---|
+| `INGESTION_CLAIM_LEASE_SECONDS`, `INGESTION_LEASE_RENEWAL_INTERVAL_SECONDS` | 120 s, 40 s |
+| `INGESTION_RECOVERY_ENABLED`, `INGESTION_RECOVERY_INTERVAL_SECONDS` | `true`, 60 s |
+| `INGESTION_RECOVERY_BATCH_SIZE`, `INGESTION_RECOVERY_MAX_TICKS_PER_RUN` | 100, 5 |
+| `INGESTION_LEGACY_PROCESSING_POLICY`, `INGESTION_LEGACY_PROCESSING_GRACE_SECONDS` | `recover`, 360 s |
+| `STORAGE_IO_MAX_CONCURRENCY`, `STORAGE_IO_MAX_WAITING`, `STORAGE_IO_ADMISSION_WAIT_SECONDS` | 2, 8, 10 s |
+| `DOCUMENT_CLEANUP_MAX_CONCURRENCY`, `DOCUMENT_CLEANUP_MAX_OUTSTANDING`, `DOCUMENT_CLEANUP_SHUTDOWN_GRACE_SECONDS` | 2, 16, 5 s |
+
+### Identifying possible Storage orphans
+
+During ingestion/deletion downtime, after outstanding operations settle,
+compare Storage metadata against the document registry in a read-only
+transaction. Review these candidates with the operator before removing
+anything; the query can observe in-flight registrations if run while writes
+are active. Rows without objects from older deployments are a separate
+condition; this phase does not repair them.
+
+```sql
+BEGIN READ ONLY;
+SELECT o.name, o.created_at
+FROM storage.objects AS o
+WHERE o.bucket_id = 'documents'
+  AND NOT EXISTS (SELECT 1 FROM public.documents AS d WHERE d.storage_path = o.name)
+ORDER BY o.created_at, o.name;
+ROLLBACK;
+```
+
+## Testing
+
+Reuse the existing pytest test infrastructure, fixtures and provider mocks.
+
+Testing layers:
+
+### Unit Tests
+
+- Schema validation.
+- Authorization logic.
+- Business rules.
+- Ticket transitions.
+- Prompt construction.
+- Provider errors.
+- Tool validation.
+
+### Integration Tests
+
+Use real local Supabase and PostgreSQL for:
+
+- RLS and database privileges.
+- Privilege escalation prevention.
+- Unauthorized product modification.
+- Resource ownership isolation.
+- Ticket persistence.
+- Transactions.
+- Concurrent job claims.
+- Storage consistency.
+
+Use actual customer JWTs and the anon/publishable key when testing customer authorization.
+
+Do not test customer permissions using service-role credentials.
+
+### Reliability Tests
+
+- Cancellation.
+- Provider timeouts.
+- Bounded retries.
+- Worker crash recovery.
+- Concurrent execution.
+- Duplicate execution prevention.
+- Stale-worker rejection.
+- Administrator takeover.
+
+### AI Evaluation
+
+- RAG correctness and grounding.
+- Citation integrity.
+- Intent classification.
+- Tool selection.
+- Ticket resolution.
+- Clarification quality.
+- Escalation correctness.
+- Prompt-injection resistance.
+- Internal information isolation.
+
+Keep live Gemini evaluation separate from deterministic default pytest execution.
+
+## Security Remediation
+
+Confirmed critical security vulnerabilities must be resolved before introducing autonomous AI execution.
+
+Reuse the existing audit findings and regression test infrastructure.
+
+Prioritize:
+
+1. Customer privilege escalation.
+2. Unauthorized product modification.
+3. Missing RLS and excessive database privileges.
+4. Cross-customer resource isolation.
+5. Legacy support-agent authorization correction.
+6. RAG security and reliability.
+7. Document and commerce reliability.
+
+Do not assume a reported fix is verified until relevant tests have been executed.
+
+Preserve existing working functionality.
+
+## Docker and Deployment
+
+Current Docker Compose services:
 
 - web
 - api
 
+Future Phase 12 addition:
+
+- ticket worker
+
+The API and ticket worker use the same backend codebase with separate startup commands.
+
 Supabase local development is provided by the Supabase CLI.
 
-Do not introduce a second PostgreSQL container unless explicitly required.
+Do not introduce a second PostgreSQL container.
+
+Production components:
+
+- Next.js frontend.
+- FastAPI API service.
+- Continuously running ticket worker.
+- Supabase PostgreSQL, Auth and Storage.
+- Gemini providers.
+
+Provider concurrency limits are per-process.
+
+Configure an appropriate combined provider budget when adding the worker.
+
+## Architectural Constraints
+
+- One logical AI support agent.
+- No human support-agent role in the target architecture.
+- Human administrators supervise exceptional cases.
+- No unnecessary new infrastructure.
+- No unrestricted LLM database access.
+- No client-controlled authorization.
+- No fabricated tool results or resolutions.
+- No unauthorized financial actions.
+- No premature implementation of future phases.
+- No historical migration rewrites.
+- Security checks must ship with the functionality they protect.
+
+Follow docs/roadmap.md for implementation sequencing and AGENTS.md for engineering rules.

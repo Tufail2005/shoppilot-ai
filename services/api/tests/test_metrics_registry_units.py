@@ -741,7 +741,7 @@ class TestCallerDuration:
 class TestInventoryConsistency:
     """Every metric name, label, value, and boundary in one place."""
 
-    def test_complete_plan_v3_inventory_of_16_series(self):
+    def test_complete_inventory_of_21_series(self):
         import app.core.observability as obs
 
         assert set(obs._SERIES_SCHEMA) == {
@@ -768,8 +768,14 @@ class TestInventoryConsistency:
             "ingestion_failure_stages_total",
             # document-lifecycle family
             "document_lifecycle_outcomes_total",
+            "document_claim_events_total",
+            "document_stale_recovery_total",
+            "document_storage_cleanup_total",
+            # database family (Phase 6.11)
+            "db_checkout_seconds",
+            "db_statement_timeouts_total",
         }
-        assert len(obs._SERIES_SCHEMA) == 16
+        assert len(obs._SERIES_SCHEMA) == 21
 
         assert obs._DURATION_SERIES == frozenset(
             {
@@ -778,10 +784,10 @@ class TestInventoryConsistency:
                 "provider_worker_seconds",
                 "rag_request_seconds",
                 "ingestion_pipeline_seconds",
+                "db_checkout_seconds",
             }
         )
-        # The other 11 series are counters.
-        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 11
+        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 15
 
     def test_every_bounded_vocabulary_matches_the_contract(self):
         import app.core.observability as obs
@@ -842,11 +848,21 @@ class TestInventoryConsistency:
                 "embedding_saturated",
                 "embedding_generation",
                 "database_insertion",
+                "claim_lost",
+                "chunk_count_mismatch",
             }
         )
         assert obs._DOCUMENT_LIFECYCLE_OUTCOMES == frozenset(
-            {"ready", "failed", "conflict", "cancelled", "unexpected"}
+            {"ready", "failed", "conflict", "cancelled", "unexpected", "ambiguous_commit"}
         )
+        assert obs._CLAIM_EVENTS == {"renewed", "renew_failed", "lost"}
+        assert obs._STALE_RECOVERY_OUTCOMES == {"recovered", "sweep_failed"}
+        assert obs._CLEANUP_STAGES == {
+            "upload_registration", "upload_cancelled", "delete_requested", "delete_cancelled"
+        }
+        assert obs._CLEANUP_OUTCOMES == {
+            "removed", "skipped_referenced", "skipped_unverified", "capacity_exhausted", "failed"
+        }
 
     def test_every_series_accepts_one_observation_from_its_schema(self):
         """Schema constants, snapshot output, and recording agree."""

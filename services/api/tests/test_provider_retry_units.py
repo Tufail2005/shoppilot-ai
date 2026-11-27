@@ -9,6 +9,7 @@ so the retry loop is deterministic.
 
 import math
 import threading
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -266,6 +267,13 @@ class TestRetryAfter:
 
     def test_missing_response_has_no_hint(self):
         assert retry_after_seconds(RuntimeError("boom")) is None
+
+    def test_headers_without_a_response_are_honoured(self):
+        # The google-genai interactions errors expose ``headers``
+        # directly and have no ``response`` attribute.
+        exc = SimpleNamespace(headers={"retry-after": "3"})
+
+        assert retry_after_seconds(exc) == 3.0
 
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -1422,6 +1430,82 @@ class TestProviderOutcomeOf:
     def test_unknown_exception_families_map_to_unexpected(self):
         assert provider_outcome_of(KeyError("missing")) == "unexpected"
         assert provider_outcome_of(OSError("io")) == "unexpected"
+
+
+class TestAbsoluteDeadline:
+    def test_no_attempt_starts_at_the_deadline(self):
+        calls = []
+        clock = _Clock(start=5.0)
+
+        with pytest.raises(ProviderCallError) as raised:
+            call_with_retries(
+                lambda: calls.append(1),
+                policy=RetryPolicy(max_attempts=3),
+                deadline_at=5.0,
+                clock=clock,
+                sleep=lambda seconds: None,
+                rand=lambda: 0.5,
+            )
+
+        assert calls == []
+        assert raised.value.kind == KIND_TIMEOUT
+
+    def test_retry_is_refused_when_backoff_would_cross_the_deadline(self):
+        calls = []
+        clock = _Clock(start=0.0)
+        sleeps = []
+
+        def attempt():
+            calls.append(1)
+            raise _compat(compat_errors.InternalServerError, 500)
+
+        with pytest.raises(ProviderCallError) as raised:
+            call_with_retries(
+                attempt,
+                policy=RetryPolicy(
+                    max_attempts=5,
+                    initial_delay_seconds=10.0,
+                    retry_window_seconds=60.0,
+                ),
+                deadline_at=1.5,
+                clock=clock,
+                sleep=sleeps.append,
+                rand=lambda: 0.5,
+            )
+
+        assert len(calls) == 1
+        assert sleeps == []
+        assert raised.value.kind == KIND_TRANSIENT
+
+    def test_attempt_is_refused_when_the_deadline_passed_during_backoff(self):
+        calls = []
+        clock = _Clock(start=0.0)
+
+        def sleep(seconds):
+            # A sleep that overran the remaining budget.
+            clock.now = 2.0
+
+        def attempt():
+            calls.append(1)
+            raise _compat(compat_errors.InternalServerError, 500)
+
+        with pytest.raises(ProviderCallError) as raised:
+            call_with_retries(
+                attempt,
+                policy=RetryPolicy(
+                    max_attempts=5,
+                    initial_delay_seconds=1.0,
+                    retry_window_seconds=60.0,
+                ),
+                deadline_at=1.5,
+                clock=clock,
+                sleep=sleep,
+                rand=lambda: 0.5,
+            )
+
+        assert len(calls) == 1
+        assert raised.value.kind == KIND_TIMEOUT
+
 
     def test_aborted_calls_are_outside_the_retry_outcome_set(self):
         assert provider_outcome_of(ProviderCallAborted("cancelled")) == (

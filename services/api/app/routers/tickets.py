@@ -9,6 +9,7 @@ from app.db import get_db
 from app.schemas.tickets import (
     TicketCreateIn,
     TicketListOut,
+    TicketMessageListOut,
     TicketOut,
     TicketPatchIn,
 )
@@ -65,6 +66,7 @@ async def create_ticket(
                 cursor,
                 user_id=user_id,
                 subject=payload.subject,
+                description=payload.description,
                 order_id=payload.order_id,
             )
 
@@ -88,6 +90,34 @@ async def get_ticket(
             )
 
     return ticket
+
+
+@router.get("/{ticket_id}/messages", response_model=TicketMessageListOut)
+async def list_ticket_messages(
+    ticket_id: uuid.UUID,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            items, total = await tickets_service.list_ticket_messages(
+                cursor,
+                user_id=user_id,
+                ticket_id=ticket_id,
+                limit=limit,
+                offset=offset,
+            )
+
+    return TicketMessageListOut(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.patch("/{ticket_id}", response_model=TicketOut)

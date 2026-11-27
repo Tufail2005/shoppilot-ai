@@ -71,15 +71,24 @@ that never restate path-like or vector values.
 import asyncio
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Sequence
+from functools import partial
 
 from psycopg_pool import AsyncConnectionPool
 from storage3 import SyncStorageClient
 
+from app.core.bounded_executor import (
+    BoundedExecutor,
+    BoundedExecutorBusy,
+    BoundedExecutorClosed,
+)
+from app.core.config import settings
 from app.core.observability import provider_metrics as _provider_metrics
 from app.core.provider_concurrency import (
+    SHUTDOWN_GRACE_SECONDS,
     ADMISSION_DEADLINE_MARGIN_SECONDS,
     ProviderBusyError,
     ProviderLimiters,
@@ -89,13 +98,58 @@ from app.repositories import documents as documents_repository
 from app.services.chunking import DEFAULT_CHUNK_SIZE, DEFAULT_OVERLAP, chunk_text
 from app.services.documents import PDFExtractionError, extract_text
 from app.services.embeddings import EMBEDDING_DIMENSIONS, EmbeddingProvider
-from app.storage import DOCUMENTS_BUCKET
+from app.storage import DOCUMENTS_BUCKET, get_upload_executor
 
 
 logger = logging.getLogger(__name__)
 
 
 EMBEDDING_BATCH_SIZE = 16
+
+
+# Phase 6.11: PDF extraction and chunking are synchronous CPU work. They
+# run on a bounded executor so they never block the event loop and a
+# burst of uploads cannot queue unbounded work. Threads are not
+# cancellable: a cancelled request abandons the result, and
+# ``ingestion_cpu_max_concurrency`` is the hard cap on outstanding work.
+_cpu_executor_lock = threading.Lock()
+_cpu_executor: BoundedExecutor | None = None
+
+
+def get_cpu_executor() -> BoundedExecutor:
+    global _cpu_executor
+
+    if _cpu_executor is None:
+        with _cpu_executor_lock:
+            if _cpu_executor is None:
+                _cpu_executor = BoundedExecutor(
+                    name="ingestion-cpu",
+                    max_workers=settings.ingestion_cpu_max_concurrency,
+                    max_waiting=settings.ingestion_cpu_max_waiting,
+                    admission_timeout_seconds=(
+                        settings.ingestion_cpu_admission_wait_seconds
+                    ),
+                )
+
+    return _cpu_executor
+
+
+def start_cpu_executor() -> None:
+    global _cpu_executor
+    if _cpu_executor is not None and _cpu_executor.closed:
+        if _cpu_executor.active:
+            raise RuntimeError("Previous ingestion executor is still draining")
+        _cpu_executor = None
+    get_cpu_executor()
+
+
+async def close_cpu_executor() -> None:
+    """Drain and close the CPU executor (shutdown only).
+
+    The closed instance is kept so late work is refused rather than
+    silently restarting a pool during teardown.
+    """
+    await get_cpu_executor().aclose(timeout=SHUTDOWN_GRACE_SECONDS)
 
 
 class IngestionError(Exception):
@@ -205,6 +259,49 @@ def _chunked(
     return chunks
 
 
+def _extract_and_chunk(
+    pdf_bytes: bytes,
+    document_id: uuid.UUID,
+    *,
+    chunk_size: int,
+    overlap: int,
+) -> list[str]:
+    """Synchronous extraction + chunking, run off the event loop."""
+    text = _extracted_text(pdf_bytes, document_id)
+    return _chunked(text, document_id, chunk_size=chunk_size, overlap=overlap)
+
+
+async def _extract_and_chunk_bounded(
+    pdf_bytes: bytes,
+    document_id: uuid.UUID,
+    *,
+    chunk_size: int,
+    overlap: int,
+) -> list[str]:
+    """Run extraction + chunking under bounded CPU admission.
+
+    A refusal is reported through the existing ``text_extraction`` stage
+    so the document lifecycle and HTTP contract are unchanged.
+    """
+    work = partial(
+        _extract_and_chunk,
+        pdf_bytes,
+        document_id,
+        chunk_size=chunk_size,
+        overlap=overlap,
+    )
+
+    try:
+        return await get_cpu_executor().run(work)
+    except (BoundedExecutorBusy, BoundedExecutorClosed) as exc:
+        _log_failure("text_extraction", document_id, exc)
+
+        raise IngestionError(
+            "Text extraction capacity is exhausted",
+            stage="text_extraction",
+        ) from exc
+
+
 def _validated_vector(vector: Sequence[float]) -> list[float]:
     """Validate one embedding vector before it reaches SQL.
 
@@ -287,12 +384,38 @@ def _aligned_chunks(
     return rows
 
 
+def _abort_if_claim_lost(
+    abort_event,
+    document_id: uuid.UUID | None,
+) -> None:
+    """Stop dispatching new work once the ingestion claim is gone.
+
+    Called immediately before every provider batch. A synchronous batch
+    that is already running is never interrupted (threads are not
+    cancellable); its result is discarded by the caller. Only *new*
+    dispatch is stopped.
+    """
+    if abort_event is None or not abort_event.is_set():
+        return
+
+    exc = IngestionError(
+        "The ingestion attempt no longer owns the document",
+        stage="claim_lost",
+    )
+    _log_failure("claim_lost", document_id, exc)
+
+    raise exc
+
+
 def _embed_batches(
     embedding_provider: EmbeddingProvider,
     chunks: list[str],
     batch_size: int,
+    abort_event=None,
+    document_id: uuid.UUID | None = None,
     *,
     cancel_event=None,
+    deadline_at: float | None = None,
 ) -> list[list[float]]:
     """Embed every chunk batch from inside ONE worker call.
 
@@ -302,16 +425,25 @@ def _embed_batches(
     exactly once per document and held for the whole embedding stage.
     Batches stay strictly sequential — never concurrent — and the
     provider's own bounded retry policy applies inside each call.
+
+    Phase 6.11: the absolute deadline is forwarded so each batch caps
+    its attempt's transport timeout at the remaining budget.
+
+    Phase 6.12: `abort_event` is checked before every batch, so a lost
+    claim stops further provider dispatch without cancelling a batch
+    that is already running.
     """
 
     vectors: list[list[float]] = []
 
     for start in range(0, len(chunks), batch_size):
+        _abort_if_claim_lost(abort_event, document_id)
         batch = chunks[start:start + batch_size]
         vectors.extend(
             embedding_provider.embed_documents(
                 batch,
                 cancel_event=cancel_event,
+                deadline_at=deadline_at,
             )
         )
 
@@ -326,6 +458,7 @@ async def _embedded(
     batch_size: int,
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
+    abort_event=None,
 ) -> list[list[float]]:
     """Embed chunks in bounded, strictly sequential batches.
 
@@ -347,6 +480,17 @@ async def _embedded(
     """
 
     if limiters is not None:
+        if deadline_at is None:
+            batches = math.ceil(len(chunks) / batch_size)
+            batch_budget = (
+                settings.gemini_embedding_timeout_seconds
+                + settings.gemini_retry_window_seconds
+            )
+            deadline_at = (
+                asyncio.get_running_loop().time()
+                + limiters.ingestion_wait_seconds
+                + batches * batch_budget
+            )
         try:
             return await run_bounded(
                 ("ingestion_gate", "embedding"),
@@ -355,6 +499,8 @@ async def _embedded(
                 embedding_provider,
                 chunks,
                 batch_size,
+                abort_event,
+                document_id,
                 deadline_at=deadline_at,
                 margin=ADMISSION_DEADLINE_MARGIN_SECONDS,
                 operation="ingestion_embedding",
@@ -368,6 +514,8 @@ async def _embedded(
                 "Embedding capacity is temporarily unavailable",
                 stage="embedding_saturated",
             ) from exc
+        except IngestionError:
+            raise
         except Exception as exc:
             # Same normalization as the unlimited path below, so the
             # recorded failure stage does not depend on admission.
@@ -381,6 +529,7 @@ async def _embedded(
     vectors: list[list[float]] = []
 
     for start in range(0, len(chunks), batch_size):
+        _abort_if_claim_lost(abort_event, document_id)
         batch = chunks[start:start + batch_size]
 
         try:
@@ -448,6 +597,10 @@ def _record_failure_stage(exc: BaseException) -> None:
         pass
 
 
+class IngestionCommitUnconfirmed(IngestionError):
+    """Finalization reached COMMIT but its acknowledgment was lost."""
+
+
 async def ingest_document(
     pool: AsyncConnectionPool,
     storage: SyncStorageClient,
@@ -455,33 +608,42 @@ async def ingest_document(
     *,
     document_id: uuid.UUID,
     storage_path: str,
+    ingestion_attempt: uuid.UUID,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     overlap: int = DEFAULT_OVERLAP,
     batch_size: int = EMBEDDING_BATCH_SIZE,
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
-) -> int:
+    abort_event=None,
+) -> dict:
     """Ingest one uploaded document (Phase 6.8: pipeline observed).
 
     Thin metrics boundary around :func:`_ingest_document`: exactly one
     terminal pipeline outcome and duration per document, plus the
     failure stage of a failed pipeline. Recording is best-effort and
     never changes pipeline order, transaction semantics, or errors.
+
+    Phase 6.12: ``succeeded`` is recorded only after the atomic
+    finalization transaction has committed. A pipeline that prepares
+    chunks but loses its claim is ``failed(claim_lost)``, never a
+    success.
     """
     started = now_seconds()
 
     try:
-        inserted = await _ingest_document(
+        document = await _ingest_document(
             pool,
             storage,
             embedding_provider,
             document_id=document_id,
             storage_path=storage_path,
+            ingestion_attempt=ingestion_attempt,
             chunk_size=chunk_size,
             overlap=overlap,
             batch_size=batch_size,
             limiters=limiters,
             deadline_at=deadline_at,
+            abort_event=abort_event,
         )
     except asyncio.CancelledError:
         _record_pipeline("caller_cancelled", started)
@@ -493,7 +655,7 @@ async def ingest_document(
 
     _record_pipeline("succeeded", started)
 
-    return inserted
+    return document
 
 
 async def _ingest_document(
@@ -503,12 +665,14 @@ async def _ingest_document(
     *,
     document_id: uuid.UUID,
     storage_path: str,
+    ingestion_attempt: uuid.UUID,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     overlap: int = DEFAULT_OVERLAP,
     batch_size: int = EMBEDDING_BATCH_SIZE,
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
-) -> int:
+    abort_event=None,
+) -> dict:
     """Ingest one uploaded document into ``document_chunks``.
 
     Downloads the PDF the caller uploaded for `document_id` from the
@@ -517,17 +681,24 @@ async def _ingest_document(
     chunks its text, embeds every chunk through the supplied
     ``EmbeddingProvider`` in bounded sequential batches, validates the
     complete embedding set (one 768-value vector per chunk, aligned
-    and finite), and replaces the document's chunk rows inside one
-    database transaction.
+    and finite), and then performs the ATOMIC finalization:
 
-    All dependencies are explicit parameters, mirroring the existing
-    service conventions, so Storage, the provider, and the pool can be
-    faked in tests. The document must already exist (the upload route
-    creates it with ``status = 'processing'``); this phase does not
-    change that status — Phase 5.7 owns status transitions and the
-    route integration.
+        lock the document row
+            -> re-check status + attempt + unexpired lease (DB clock)
+            -> replace the chunk set
+            -> verify the persisted count and embedding invariants
+            -> set status='ready' and clear the claim
+            -> commit
 
-    Returns the number of chunk rows inserted.
+    All of that is one transaction: there is no crash window between
+    "chunks committed" and "ready committed". Nothing above the final
+    transaction holds a database lock across a Storage or Gemini call.
+
+    `ingestion_attempt` is the claim token written when the document row
+    was created. It is the fence: a stale attempt cannot write chunks and
+    cannot make a document `ready`.
+
+    Returns the finalized `ready` document row.
 
     Phase 6.7: when `limiters` is supplied, the whole embedding stage
     runs under one combined provider admission (``ingestion_gate`` then
@@ -535,10 +706,15 @@ async def _ingest_document(
     refusal is normalized to ``IngestionError(stage="embedding_saturated")``.
     ``limiters=None`` keeps the previous direct-provider behavior.
 
+    Phase 6.12: `abort_event` is a ``threading.Event`` set by the lease
+    watchdog when the claim is lost. Already-running provider batches
+    settle; no new batch is dispatched.
+
     Raises ``IngestionError`` when any stage fails; the original
     exception is always chained for debugging. Raises ``ValueError``
-    for an invalid `batch_size`. If the database insert fails, the
-    transaction rolls back and no partial chunk set is left behind.
+    for an invalid `batch_size`. Any failure inside the finalization
+    transaction rolls back the chunk replacement AND the status change
+    together.
     """
 
     document_id = uuid.UUID(str(document_id))
@@ -549,9 +725,23 @@ async def _ingest_document(
     # Storage download and extraction/chunking happen before any
     # embedding call: nothing is sent to the provider unless the
     # document is verifiably usable.
-    pdf_bytes = await asyncio.to_thread(_download_pdf, storage, storage_path, document_id)
-    text = _extracted_text(pdf_bytes, document_id)
-    chunks = _chunked(text, document_id, chunk_size=chunk_size, overlap=overlap)
+    try:
+        pdf_bytes = await get_upload_executor().run(
+            _download_pdf, storage, storage_path, document_id
+        )
+    except (BoundedExecutorBusy, BoundedExecutorClosed) as exc:
+        _log_failure("storage_download", document_id, exc)
+        raise IngestionError(
+            "The uploaded document could not be downloaded from Storage",
+            stage="storage_download",
+        ) from exc
+    _abort_if_claim_lost(abort_event, document_id)
+    chunks = await _extract_and_chunk_bounded(
+        pdf_bytes,
+        document_id,
+        chunk_size=chunk_size,
+        overlap=overlap,
+    )
     vectors = await _embedded(
         embedding_provider,
         chunks,
@@ -559,19 +749,43 @@ async def _ingest_document(
         batch_size=batch_size,
         limiters=limiters,
         deadline_at=deadline_at,
+        abort_event=abort_event,
     )
     chunk_rows = _aligned_chunks(chunks, vectors)
+    _abort_if_claim_lost(abort_event, document_id)
 
     try:
         async with pool.connection() as conn:
             async with conn.cursor() as cursor:
-                inserted = await documents_repository.insert_document_chunks(
+                document = await documents_repository.finalize_document_ingestion(
                     cursor,
                     document_id=document_id,
+                    ingestion_attempt=ingestion_attempt,
                     chunks=chunk_rows,
                 )
 
-            await conn.commit()
+            try:
+                await conn.commit()
+            except Exception as exc:
+                raise IngestionCommitUnconfirmed(
+                    "Document finalization could not be confirmed",
+                    stage="database_insertion",
+                ) from exc
+    except IngestionCommitUnconfirmed as exc:
+        _log_failure("database_insertion", document_id, exc)
+        raise
+    except documents_repository.DocumentClaimLost as exc:
+        _log_failure("claim_lost", document_id, exc)
+        raise IngestionError(
+            "The ingestion attempt no longer owns the document",
+            stage="claim_lost",
+        ) from exc
+    except documents_repository.DocumentChunkCountMismatch as exc:
+        _log_failure("chunk_count_mismatch", document_id, exc)
+        raise IngestionError(
+            "The persisted document chunks could not be verified",
+            stage="chunk_count_mismatch",
+        ) from exc
     except Exception as exc:
         _log_failure("database_insertion", document_id, exc)
         raise IngestionError(
@@ -582,7 +796,7 @@ async def _ingest_document(
     logger.info(
         "Document %s ingested: %d chunk(s) stored.",
         document_id,
-        inserted,
+        len(chunk_rows),
     )
 
-    return inserted
+    return document

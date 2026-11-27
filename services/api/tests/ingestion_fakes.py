@@ -103,7 +103,7 @@ class FakeEmbeddingProvider:
         self._invocations = 0
 
     def embed_documents(
-        self, texts: Sequence[str], *, cancel_event=None
+        self, texts: Sequence[str], *, cancel_event=None, deadline_at=None
     ) -> list[list[float]]:
         batch_index = self._invocations
         self._invocations += 1
@@ -151,6 +151,6 @@ class FakeEmbeddingProvider:
         return [encoded] + [self.offset] * (self.dimensions - 1)
 
     def embed_query(
-        self, texts: Sequence[str], *, cancel_event=None
+        self, texts: Sequence[str], *, cancel_event=None, deadline_at=None
     ) -> list[list[float]]:
         raise AssertionError("ingestion must only call embed_documents")

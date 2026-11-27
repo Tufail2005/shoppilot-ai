@@ -11,6 +11,19 @@ _ORDER_COLUMNS = """
     created_at
 """
 
+# `oi.price` is the historical purchase price. `p.name`/`p.sku` are the
+# current product attributes: no product snapshot is stored, so a later
+# product rename is reflected here while the paid price is not.
+_ORDER_ITEM_COLUMNS = """
+    oi.id,
+    oi.product_id,
+    p.name AS product_name,
+    p.sku AS product_sku,
+    oi.quantity,
+    oi.price,
+    oi.price * oi.quantity AS line_total
+"""
+
 
 async def list_orders(
     cursor: AsyncCursor,
@@ -74,7 +87,7 @@ async def get_order(
     Fetch a single order by ID with optional customer_id filtering.
     
     If customer_id is provided, the order must belong to that customer.
-    If customer_id is None, any order matching the ID is returned (admin/support_agent).
+    If customer_id is None, any order matching the ID is returned (admin).
     """
     params: list = [order_id]
     where_sql = "WHERE id = %s"
@@ -97,3 +110,41 @@ async def get_order(
 
     column_names = [column.name for column in cursor.description]
     return dict(zip(column_names, row, strict=True))
+
+
+async def list_order_items(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+) -> list[dict]:
+    """Return one order's line items in deterministic order.
+
+    Callers MUST authorize the order before calling this: the query is
+    scoped by order id only, which is the identity the ownership check
+    already approved. One statement for the whole page of items; the
+    number of item rows never changes the number of queries.
+
+    `price` is the historical purchase price from order_items, not the
+    current products.price. `product_name` and `product_sku` are read
+    from the current products row; products cannot disappear because the
+    foreign key is ON DELETE RESTRICT.
+    """
+
+    await cursor.execute(
+        f"""
+        SELECT {_ORDER_ITEM_COLUMNS}
+        FROM public.order_items oi
+        JOIN public.products p ON p.id = oi.product_id
+        WHERE oi.order_id = %s
+        ORDER BY oi.created_at, oi.id
+        """,
+        [order_id],
+    )
+
+    rows = await cursor.fetchall()
+    column_names = [column.name for column in cursor.description]
+
+    return [
+        dict(zip(column_names, row, strict=True))
+        for row in rows
+    ]

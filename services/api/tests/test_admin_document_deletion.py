@@ -10,14 +10,11 @@ Contract (from the approved plan):
 
 - admin-only authorization (destructive, irreversible; the documents
   table has no creator column to scope an agent's deletion right);
-- 204 only after the DB commit and a removal without exception;
+- 204 after confirmed DB commit, even when Storage cleanup fails;
 - 404 for unknown ids — determined by the DELETE ... RETURNING inside
   the transaction, never accompanied by a Storage call;
 - 422 for a non-UUID document id (FastAPI path validation);
-- storage removal failure → sanitized 503, pending row delete rolled
-  back, nothing claimed as deleted (the outcome is potentially
-  uncertain on the remote side — the documented row-without-object
-  state that a retry heals);
+- Storage removal failure can leave an unreferenced object;
 - database failure → sanitized 500; no Storage removal has happened;
 - every status (`processing`/`ready`/`failed`) is deletable; chunks
   disappear through the database's ON DELETE CASCADE, never through a
@@ -51,7 +48,6 @@ _DATABASE_URL = os.environ.get("DATABASE_URL", "")
 _DELETE_URL_TEMPLATE = "/admin/documents/{document_id}"
 
 _DETAIL_404 = {"detail": "Document not found"}
-_DETAIL_503 = {"detail": "Document storage is temporarily unavailable"}
 _DETAIL_500 = {"detail": "Document could not be deleted"}
 
 
@@ -110,12 +106,13 @@ class TestAuthorization:
         assert state.uploads == []
         assert state.removes == []
 
-    def test_support_agent_role_returns_403(self, agent_client: TestClient):
+    def test_demoted_agent_role_returns_403(
+        self, demoted_agent_client: TestClient
+    ):
         state = FakeStorageState()
         _install_fake_storage(state)
 
-        # Agents may upload but must not delete documents.
-        response = _delete_document_url(agent_client, str(uuid.uuid4()))
+        response = _delete_document_url(demoted_agent_client, str(uuid.uuid4()))
 
         assert response.status_code == 403
         assert state.removes == []
@@ -297,21 +294,19 @@ class TestDeletionAcrossStatuses:
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        async def failing_mark_ready(cursor, *, document_id):
-            raise RuntimeError("simulated status write failure")
+        async def conflicting_mark_ready(cursor, *, document_id, ingestion_attempt):
+            return None
 
         monkeypatch.setattr(
             documents_repository,
-            "mark_document_ready",
-            failing_mark_ready,
+            "_mark_document_ready",
+            conflicting_mark_ready,
         )
 
         state = FakeStorageState()
         _install_fake_storage(state)
 
-        # The ready write fails, so the upload returns a sanitized 500
-        # and the document stays `processing` (the documented Phase 5.7
-        # behavior — used here as the setup for deletion).
+        # A finalization conflict rolls back and leaves the row processing.
         response = admin_client.post(
             "/admin/documents",
             files={"file": ("stuck.pdf", _INGESTABLE_PDF, "application/pdf")},
@@ -333,7 +328,7 @@ class TestDeletionAcrossStatuses:
 
 
 class TestStorageFailurePolicy:
-    def test_removal_failure_rolls_back_and_returns_sanitized_503(
+    def test_removal_failure_keeps_confirmed_deletion_and_returns_204(
         self,
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
@@ -343,7 +338,7 @@ class TestStorageFailurePolicy:
 
         document_id = _upload_document(admin_client, state)
         internal_path = state.uploads[0]["path"]
-        chunks_before = _count_chunks(document_id)
+        assert _count_chunks(document_id) > 0
 
         def failing_remove(self, paths):
             raise RuntimeError("simulated storage outage during deletion")
@@ -355,30 +350,26 @@ class TestStorageFailurePolicy:
 
         response = _delete_document_url(admin_client, document_id)
         try:
-            assert response.status_code == 503
-            assert response.json() == _DETAIL_503
+            assert response.status_code == 204
+            assert response.content == b""
             # Uncontrolled error text and internal paths never surface.
             assert "simulated" not in response.text
             assert internal_path not in response.text
             assert "uploads/" not in response.text
 
-            # The row delete was rolled back: the pending DELETE is
-            # gone, document and chunks are intact, and the object is
-            # still in the fake bucket (no removal was recorded).
-            _assert_row_untouched(document_id, "ready")
-            _assert_chunks(document_id, chunks_before)
+            assert _fetch_document(document_id) is None
+            assert _count_chunks(document_id) == 0
+            assert state.uploads[0]["path"] == internal_path
+            assert state.removes == []
             assert state.removes == []
         finally:
             _delete_document(document_id)
 
-    def test_retry_after_uncertain_removal_outcome_heals(
+    def test_retry_after_cleanup_failure_is_404_without_another_removal(
         self,
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        """Second attempt returns 204 — the row-without-object state
-        heals, exercising the verified real-API behavior that
-        removing a nonexistent object is a success."""
         state = FakeStorageState()
         _install_fake_storage(state)
 
@@ -394,24 +385,16 @@ class TestStorageFailurePolicy:
         )
         first = _delete_document_url(admin_client, document_id)
 
-        # Retry only after the intermediate state is pinned: the row
-        # delete was rolled back and the document is fully intact.
-        assert first.status_code == 503
-        assert first.json() == _DETAIL_503
-        _assert_row_untouched(document_id, "ready")
-        assert _count_chunks(document_id) > 0
-
-        # Recovery: the next removal succeeds. (On the real service
-        # this covers both cases: the object still exists, or the
-        # object was already remotely removed despite the error.)
+        assert first.status_code == 204
+        assert _count_chunks(document_id) == 0
         monkeypatch.undo()
         second = _delete_document_url(admin_client, document_id)
 
         try:
-            assert second.status_code == 204
-            assert second.content == b""
+            assert second.status_code == 404
             assert _fetch_document(document_id) is None
-            assert state.removes == [internal_path]
+            assert state.removes == []
+            assert state.uploads[0]["path"] == internal_path
         finally:
             _delete_document(document_id)
 
@@ -509,7 +492,7 @@ class TestSanitizedLogsAndResponses:
         response = _delete_document_url(admin_client, document_id)
 
         try:
-            assert response.status_code == 503
+            assert response.status_code == 204
 
             messages = self._app_log_messages(caplog)
 
@@ -523,7 +506,7 @@ class TestSanitizedLogsAndResponses:
             assert "simulated" not in messages
 
             # Stage and exception type are logged instead.
-            assert "storage_removal" in messages
+            assert "Storage cleanup removal failed" in messages
             assert "RuntimeError" in messages
         finally:
             _delete_document(document_id)

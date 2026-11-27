@@ -14,6 +14,7 @@ import asyncio
 import inspect
 
 import pytest
+from psycopg import DatabaseError
 
 from app.repositories import retrieval as retrieval_repository
 from app.services import retrieval as retrieval_service
@@ -43,7 +44,7 @@ class StubEmbeddingProvider:
         self.fail = fail
         self.calls: list[list[str]] = []
 
-    def embed_query(self, texts, *, cancel_event=None) -> list[list[float]]:
+    def embed_query(self, texts, *, cancel_event=None, deadline_at=None) -> list[list[float]]:
         self.calls.append(list(texts))
 
         if self.fail:
@@ -54,7 +55,7 @@ class StubEmbeddingProvider:
 
         return [list(self.vector) for _ in texts]
 
-    def embed_documents(self, texts, *, cancel_event=None):
+    def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
         raise AssertionError("retrieval must only call embed_query")
 
 
@@ -79,7 +80,7 @@ class RecordingCursor:
         self.statements.append((sql, params))
 
         if self._fail:
-            raise RuntimeError("simulated database failure")
+            raise DatabaseError("simulated database failure")
 
     async def fetchall(self) -> list[tuple]:
         return list(self._rows)
@@ -150,7 +151,18 @@ class TestVisibilityRoleMapping:
         sql, params = cursor.statements[0]
         assert params[1] == ["public"]
 
-    @pytest.mark.parametrize("role", ["support_agent", "admin"])
+    def test_ai_actor_maps_to_public_only(self):
+        # Phase 6.9.4: customer-facing AI reads public knowledge only.
+        provider = StubEmbeddingProvider()
+        cursor = RecordingCursor(rows=[_fake_row()])
+
+        result = _retrieve(cursor, provider, role="ai")
+
+        assert result
+        sql, params = cursor.statements[0]
+        assert params[1] == ["public"]
+
+    @pytest.mark.parametrize("role", ["admin"])
     def test_staff_roles_map_to_public_and_internal(self, role):
         provider = StubEmbeddingProvider()
         cursor = RecordingCursor(rows=[_fake_row()])
@@ -162,7 +174,8 @@ class TestVisibilityRoleMapping:
         assert set(params[1]) == {"public", "internal"}
 
     @pytest.mark.parametrize(
-        "bad_role", ["", "Customer", "supportagent", "internal", None, 7, " customer"]
+        "bad_role",
+        ["", "Customer", "supportagent", "support_agent", "internal", None, 7, " customer"],
     )
     def test_unsupported_roles_fail_closed_before_any_call(self, bad_role):
         provider = StubEmbeddingProvider()
@@ -213,7 +226,7 @@ class TestSqlContract:
         _retrieve(cursor, provider, role="admin")
 
         sql, _ = cursor.statements[0]
-        assert sql.count("<=>") >= 2
+        assert "c.embedding <=>" in sql
         assert "ORDER BY" in sql
         assert "d.id" in sql and "c.chunk_index" in sql
 
@@ -226,10 +239,12 @@ class TestSqlContract:
         sql, params = cursor.statements[0]
         expected = _expected_literal(_VECTOR)
 
-        # The embedding literal is bound twice (distance projection and
-        # ordering) as the same parameter value.
+        # The vector and cutoff are bound parameters.
         assert params[0] == expected
-        assert params[2] == expected
+        assert params[2] == 1.0
+        assert "distance < %s" in sql
+        assert "distance >= 0" in sql
+        assert "eligible AS MATERIALIZED" in sql
         assert params[0].count(",") == EMBEDDING_DIMENSIONS - 1
         assert params[0].startswith("[") and params[0].endswith("]")
 
@@ -269,6 +284,7 @@ class TestEmbeddingValidation:
         "bad_vector",
         [
             _VECTOR[:-1],  # 767 values
+            [0.0] * EMBEDDING_DIMENSIONS,
             _VECTOR + [0.0],  # 769 values
             [True] + [0.0] * (EMBEDDING_DIMENSIONS - 1),
             ["0.5"] + [0.0] * (EMBEDDING_DIMENSIONS - 1),
@@ -315,7 +331,7 @@ class TestResultsAndFailures:
             _retrieve(cursor, provider, role="admin")
 
         assert excinfo.value.stage == "database_query"
-        assert isinstance(excinfo.value.__cause__, RuntimeError)
+        assert isinstance(excinfo.value.__cause__, DatabaseError)
 
 
 def test_repository_exposes_the_same_sql_contract():

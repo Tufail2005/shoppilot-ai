@@ -19,7 +19,7 @@ async def assert_can_access_order(
     Return the order when the authenticated user is authorized.
 
     Customers can access their own orders.
-    Support agents and admins can access all orders.
+    Admins can access all orders.
 
     Raises:
         HTTPException 403: User profile is missing or role is unauthorized.
@@ -38,7 +38,7 @@ async def assert_can_access_order(
 
     if role == "customer":
         customer_id = user_id
-    elif role in ("support_agent", "admin"):
+    elif role == "admin":
         customer_id = None
     else:
         raise HTTPException(

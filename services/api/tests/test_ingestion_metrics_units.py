@@ -32,6 +32,7 @@ from tests.test_ingestion_units import (
     FakePool,
     _make_storage,
     _run_ingest,
+    insertion_calls,
 )
 
 
@@ -41,27 +42,6 @@ def metrics(monkeypatch):
     registry = ProviderMetrics()
     monkeypatch.setattr(ingestion, "_provider_metrics", registry)
     return registry
-
-
-@pytest.fixture
-def insertion_calls(monkeypatch):
-    """The chunk repository recorder (same pattern as the Phase 5.6 suite)."""
-    calls = []
-
-    async def fake_insert(cursor, *, document_id, chunks):
-        calls.append(
-            {
-                "cursor": cursor,
-                "document_id": document_id,
-                "chunks": list(chunks),
-            }
-        )
-        return len(chunks)
-
-    monkeypatch.setattr(
-        documents_repository, "insert_document_chunks", fake_insert
-    )
-    return calls
 
 
 def _count(registry, series, **labels):
@@ -180,6 +160,7 @@ class TestIngestionPipelineMetrics:
                         provider,
                         document_id=_DOCUMENT_ID,
                         storage_path=_STORAGE_PATH,
+                        ingestion_attempt=_DOCUMENT_ID,
                         batch_size=_BATCH_SIZE,
                         limiters=limiters,
                     )
@@ -215,10 +196,10 @@ class TestIngestionPipelineMetrics:
         class _CancelledEmbeddingProvider:
             """``embed_documents`` raises simulated cancellation."""
 
-            def embed_documents(self, texts, *, cancel_event=None):
+            def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
                 raise asyncio.CancelledError()
 
-            def embed_query(self, texts, *, cancel_event=None):
+            def embed_query(self, texts, *, cancel_event=None, deadline_at=None):
                 raise AssertionError(
                     "ingestion must only call embed_documents"
                 )

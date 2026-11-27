@@ -16,7 +16,13 @@ from google.genai import errors as legacy_errors
 from google.genai import types
 from pydantic import SecretStr
 
+from app.core.embedding_input import (
+    DOCUMENT_EMBEDDING_PREFIX,
+    MAX_FORMATTED_EMBEDDING_BYTES,
+    QUERY_EMBEDDING_PREFIX,
+)
 from app.core.provider_retry import ProviderCallAborted, RetryPolicy
+from app.schemas.rag import MAX_QUERY_BYTES
 from app.services import embeddings as embeddings_module
 from app.services.embeddings import (
     EMBEDDING_DIMENSIONS,
@@ -94,6 +100,27 @@ def _request_texts(request) -> list[str]:
 
 
 class TestEmbedContractBasics:
+    @pytest.mark.parametrize(
+        "method,prefix",
+        [
+            ("embed_documents", DOCUMENT_EMBEDDING_PREFIX),
+            ("embed_query", QUERY_EMBEDDING_PREFIX),
+        ],
+    )
+    def test_formatted_byte_budget_includes_prefix_and_checks_entire_batch(self, method, prefix):
+        api = FakeModelsApi()
+        embed = getattr(_make_provider(api), method)
+        budget = MAX_FORMATTED_EMBEDDING_BYTES - len(prefix)
+        limit = "\u00e9" * (budget // 2) + "x" * (budget % 2)
+        with pytest.raises(ValueError, match="UTF-8 byte limit"):
+            embed([limit, limit + "x"])
+        assert api.requests == []
+        assert len(embed([limit])) == 1
+        assert len(_request_texts(api.requests[0])[0].encode("utf-8")) == MAX_FORMATTED_EMBEDDING_BYTES
+
+    def test_http_query_budget_leaves_room_for_the_embedding_prefix(self):
+        assert MAX_QUERY_BYTES + len(QUERY_EMBEDDING_PREFIX) <= MAX_FORMATTED_EMBEDDING_BYTES
+
     def test_empty_input_returns_empty_list_without_api_call(self):
         api = FakeModelsApi()
 
@@ -446,7 +473,7 @@ class TestProviderFactory:
 
         created = {}
 
-        def fake_client_factory(*, api_key):
+        def fake_client_factory(*, api_key, **kwargs):
             created["api_key"] = api_key
             return SimpleNamespace(models="fake-models")
 
@@ -465,7 +492,7 @@ class TestProviderFactory:
 
         api = FakeModelsApi()
 
-        def fake_client_factory(*, api_key):
+        def fake_client_factory(*, api_key, **kwargs):
             return SimpleNamespace(models=api)
 
         monkeypatch.setattr(
@@ -503,7 +530,7 @@ class TestProviderFactory:
         monkeypatch.setattr(
             genai,
             "Client",
-            lambda *, api_key: SimpleNamespace(models=FakeModelsApi()),
+            lambda *, api_key, **kwargs: SimpleNamespace(models=FakeModelsApi()),
         )
 
         create_gemini_provider()

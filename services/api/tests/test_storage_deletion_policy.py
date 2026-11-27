@@ -48,7 +48,7 @@ from tests.test_admin_documents import (
 )
 
 
-LOCAL_SUPABASE_URL = "http://127.0.0.1:54321"
+from tests.conftest import LOCAL_SUPABASE_URL
 
 # Standard documented Supabase CLI local service_role key (demo JWT
 # signed with the CLI's fixed demo secret, printed by every local
@@ -64,19 +64,14 @@ _PROBE_PREFIX = "probe/_phase_5_8_"
 
 
 def _local_bucket():
-    """A Storage bucket proxy for the real local stack, or pytest.skip.
-
-    The skip keeps suites green on machines without ``supabase start``
-    running; the probes are otherwise real network operations against
-    the local Storage service.
-    """
+    """A Storage bucket proxy for the required real local stack."""
     bucket = create_client(LOCAL_SUPABASE_URL, _LOCAL_SERVICE_ROLE_KEY)
     bucket = bucket.storage.from_(DOCUMENTS_BUCKET)
 
     try:
         bucket.list("probe/_reachability_check")
     except Exception as exc:
-        pytest.skip(
+        pytest.fail(
             "Local Supabase Storage is not reachable: start it with "
             f"`supabase start` (checked via Storage API: {type(exc).__name__})"
         )

@@ -75,6 +75,18 @@ class FakeCursor:
             (sql, list(params) if params is not None else None)
         )
         self._fail_if_armed()
+        if "FOR UPDATE" in sql or "SELECT 1" in sql:
+            self._row = (1,)
+        elif "count(*)" in sql:
+            self._row = (self.rowcount, 0, 0, 0, self.rowcount - 1)
+        elif "status = 'ready'," in sql:
+            from tests.test_document_status_units import RecordingCursor, _FAKE_UPDATED_ROW
+
+            self._row = _FAKE_UPDATED_ROW
+            self.description = RecordingCursor(row=None).description
+
+    async def fetchone(self):
+        return self._row
 
     async def executemany(self, sql: str, rows: list) -> None:
         self._statement_counter += 1
@@ -151,6 +163,7 @@ def insertion_calls(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
                 "chunks": list(chunks),
             }
         )
+        cursor._rowcount = len(chunks)
         return len(chunks)
 
     monkeypatch.setattr(
@@ -184,19 +197,37 @@ def _run_ingest(
     elif batch_size is not None:
         kwargs["batch_size"] = batch_size
 
-    return asyncio.run(
+    document = asyncio.run(
         ingest_document(
             FakePool(connection),
             storage,
             provider,
             document_id=_DOCUMENT_ID,
+            ingestion_attempt=_DOCUMENT_ID,
             storage_path=_STORAGE_PATH,
             **kwargs,
         )
     )
+    assert document["status"] == "ready"
+    return connection.cursor().rowcount
 
 
 class TestSuccessfulIngestion:
+    def test_split_unbroken_text_keeps_each_embedding_aligned_with_its_chunk(
+        self, insertion_calls
+    ):
+        text = "before " + "z" * 10001 + " after"
+        storage, _ = _make_storage(_build_pdf([text]))
+        provider = FakeEmbeddingProvider()
+        connection = FakeConnection()
+        expected = chunk_text(text, overlap=0)
+        assert _run_ingest(storage, provider, connection, overlap=0) == len(expected) > 2
+        [call] = insertion_calls
+        assert call["chunks"] == [
+            (index, content, _fake_embedding(index // 2, index % 2))
+            for index, content in enumerate(expected)
+        ]
+
     def test_stores_one_embedding_per_chunk_in_document_order(
         self,
         insertion_calls,
@@ -212,8 +243,7 @@ class TestSuccessfulIngestion:
 
         # The PDF was downloaded exactly once at the internal path.
         assert state.downloads == [_STORAGE_PATH]
-        # The repository was faked, so the service issued no SQL itself.
-        assert connection.cursor().statements == []
+        assert "FOR UPDATE" in connection.cursor().statements[0][0]
 
         [call] = insertion_calls
         assert call["document_id"] == _DOCUMENT_ID
@@ -572,6 +602,7 @@ class TestLoggingHygiene:
                     provider,
                     document_id=_DOCUMENT_ID,
                     storage_path=hostile_path,
+                    ingestion_attempt=_DOCUMENT_ID,
                 )
             )
 
@@ -590,6 +621,7 @@ class TestLoggingHygiene:
                     provider,
                     document_id=_DOCUMENT_ID,
                     storage_path=hostile_path,
+                    ingestion_attempt=_DOCUMENT_ID,
                 )
             )
 

@@ -8,9 +8,13 @@ _TICKET_COLUMNS = """
     customer_id,
     order_id,
     subject,
+    description,
     status,
     priority,
-    assigned_to
+    assigned_to_type,
+    assigned_admin_id,
+    created_at,
+    updated_at
 """
 
 
@@ -95,12 +99,45 @@ async def get_ticket(
     return dict(zip(column_names, row, strict=True))
 
 
+async def get_ticket_for_update(
+    cursor: AsyncCursor,
+    *,
+    ticket_id: uuid.UUID,
+) -> dict | None:
+    """Read a ticket and hold its row lock until the transaction ends.
+
+    The service uses this to compare requested values against current
+    state and to serialize concurrent mutations. The status transition
+    matrix is still enforced by the database trigger.
+    """
+
+    await cursor.execute(
+        f"""
+        SELECT {_TICKET_COLUMNS}
+        FROM public.tickets
+        WHERE id = %s
+        FOR UPDATE
+        """,
+        [ticket_id],
+    )
+
+    row = await cursor.fetchone()
+
+    if row is None:
+        return None
+
+    column_names = [column.name for column in cursor.description]
+
+    return dict(zip(column_names, row, strict=True))
+
+
 async def create_ticket(
     cursor: AsyncCursor,
     *,
     customer_id: uuid.UUID,
     order_id: uuid.UUID | None,
     subject: str,
+    description: str | None,
 ) -> dict:
     await cursor.execute(
         f"""
@@ -108,13 +145,14 @@ async def create_ticket(
             customer_id,
             order_id,
             subject,
+            description,
             status,
             priority
         )
-        VALUES (%s, %s, %s, 'open', 'medium')
+        VALUES (%s, %s, %s, %s, 'open', 'medium')
         RETURNING {_TICKET_COLUMNS}
         """,
-        [customer_id, order_id, subject],
+        [customer_id, order_id, subject, description],
     )
 
     row = await cursor.fetchone()
@@ -137,7 +175,6 @@ async def update_ticket(
     allowed_columns = {
         "status": "status",
         "priority": "priority",
-        "assigned_to": "assigned_to",
     }
 
     if not updates:

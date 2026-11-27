@@ -9,14 +9,14 @@ Deliberately out of scope for Phase 6.4 (owned by later phases):
 
 - conversation persistence, message history, and memory (Phases 7/9),
 - SSE streaming (Phase 7.5), LangGraph, and agent tools (Phases 9/10),
-- prompt-injection filtering and output guardrails (Phase 14),
-- similarity thresholds and relevance calibration (Phase 15).
+- broader agent output guardrails (Phase 14),
+- corpus-wide relevance calibration (Phase 15).
 
 Reuse
 -----
 
 The pipeline itself is never duplicated: :func:`answer_query` calls
-:func:`app.services.generation.generate_rag_answer` unchanged — the
+:func:`app.services.generation.generate_rag_answer` — the
 single seam that already orchestrates retrieval, prompt construction,
 generation, and citation validation. This module adds only three
 things:
@@ -31,7 +31,7 @@ Authorization
 -------------
 
 The role is supplied by the router's ``rag_access`` dependency
-(``require_role("customer", "support_agent", "admin")``), which resolves
+(``require_role("customer", "admin")``), which resolves
 it server-side from ``public.profiles`` — never from the request. The
 request schema accepts nothing but ``query`` (``extra="forbid"``), and
 the Phase 6.1 fail-closed role map means an unexpected role value still
@@ -50,10 +50,7 @@ Phase 6.3 without any model call — from responding successfully. A
 configuration problem surfaces as a sanitized 503 only when a real
 answer must actually be generated.
 
-The embedding provider, by contrast, is validated eagerly by its
-dependency (the established Phase 5.7 configuration precedent): the
-query cannot even be embedded without a usable configuration, so the
-endpoint reports that immediately as a sanitized 503.
+The query embedding client is constructed on the first validated embedding call.
 
 Error mapping
 -------------
@@ -70,8 +67,7 @@ messages:
 - ``GenerationError`` (``configuration`` stage)       -> 503 (generation not configured)
 - ``GenerationError`` (all other stages)              -> 503 (generation temporarily unavailable)
 - overall request deadline expired                    -> 504 (request exceeded its time limit)
-- ``TypeError`` / ``ValueError`` from query or prompt
-  validation (unreachable after Pydantic; kept narrow) -> 422 (invalid query)
+- request body validation                             -> 422 at the router
 - unexpected exceptions                               -> 500 (generic detail)
 
 Provider concurrency and rate limiting (Phase 6.7)
@@ -117,13 +113,17 @@ from fastapi import HTTPException, status
 from psycopg_pool import AsyncConnectionPool
 
 from app.core.config import get_settings
+from app.core.observability import log_dependency_failure
 from app.core.observability import provider_metrics as _provider_metrics
 from app.core.provider_concurrency import (
+    ProviderDeadlineExceeded,
     ProviderBusyError,
     ProviderLimiters,
+    ProviderShutdownError,
 )
-from app.core.provider_retry import clamp_retry_after
+from app.core.provider_retry import clamp_retry_after, provider_failure_kind
 from app.core.provider_timeouts import validate_timeout_seconds
+from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.services.embeddings import (
     EmbeddingError,
     EmbeddingProvider,
@@ -150,7 +150,6 @@ DETAIL_KB_UNAVAILABLE = "The knowledge base is temporarily unavailable"
 DETAIL_KB_NOT_CONFIGURED = "The knowledge base is not configured"
 DETAIL_GENERATION_UNAVAILABLE = "The answer could not be generated"
 DETAIL_GENERATION_NOT_CONFIGURED = "RAG answer generation is not configured"
-DETAIL_INVALID_QUERY = "Invalid query"
 # Phase 6.6: returned (HTTP 504) only when the overall RAG request
 # deadline actually expires.
 DETAIL_REQUEST_TIMEOUT = "The RAG request exceeded its time limit."
@@ -222,37 +221,50 @@ class LazyGenerationProvider:
     def __init__(self) -> None:
         self._provider: GenerationProvider | None = None
 
-    def generate(self, prompt, *, cancel_event=None) -> str:
+    def generate(
+        self,
+        prompt,
+        *,
+        cancel_event=None,
+        deadline_at: float | None = None,
+    ) -> str:
         if self._provider is None:
             self._provider = create_gemini_generation_provider()
 
-        return self._provider.generate(prompt, cancel_event=cancel_event)
-
-
-def get_query_embedding_provider() -> EmbeddingProvider:
-    """FastAPI dependency resolving the embedding provider per request.
-
-    Configuration is resolved and validated here — before any retrieval
-    runs — following the Phase 5.7 precedent of failing fast on an
-    unusable configuration. The endpoint answers nothing without query
-    embeddings, so a missing ``GEMINI_API_KEY`` surfaces immediately as
-    a sanitized 503 instead of a cryptic failure later in the pipeline.
-
-    The factory is the existing Phase 5.5 one; the RAG-specific detail
-    wording differs from the ingestion dependency on purpose.
-    """
-    try:
-        return create_gemini_provider()
-    except EmbeddingError as exc:
-        logger.error(
-            "Query embedding provider configuration is unusable: %s",
-            type(exc).__name__,
+        return self._provider.generate(
+            prompt,
+            cancel_event=cancel_event,
+            deadline_at=deadline_at,
         )
 
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=DETAIL_KB_NOT_CONFIGURED,
-        ) from exc
+
+class LazyQueryEmbeddingProvider:
+    """Defer Gemini client configuration until the query passes admission."""
+
+    def embed_query(
+        self,
+        texts,
+        *,
+        cancel_event=None,
+        deadline_at: float | None = None,
+    ):
+        try:
+            provider = create_gemini_provider()
+        except EmbeddingError as exc:
+            log_dependency_failure(logger, "provider_configuration", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=DETAIL_KB_NOT_CONFIGURED,
+            ) from exc
+        return provider.embed_query(
+            texts,
+            cancel_event=cancel_event,
+            deadline_at=deadline_at,
+        )
+
+
+def get_query_embedding_provider() -> LazyQueryEmbeddingProvider:
+    return LazyQueryEmbeddingProvider()
 
 
 def get_generation_provider() -> GenerationProvider:
@@ -358,7 +370,7 @@ async def _answer_query(
 
     try:
         async with asyncio.timeout_at(deadline_at) as deadline:
-            return await generate_rag_answer(
+            result = await generate_rag_answer(
                 pool,
                 embedding_provider,
                 generation_provider,
@@ -367,14 +379,13 @@ async def _answer_query(
                 limiters=limiters,
                 deadline_at=deadline_at,
             )
-    except HTTPException:
+            if asyncio.get_running_loop().time() >= deadline_at:
+                raise HTTPException(status_code=504, detail=DETAIL_REQUEST_TIMEOUT)
+            return result
+    except (HTTPException, *DATABASE_UNAVAILABLE_ERRORS):
         raise
     except EmbeddingError as exc:
-        logger.error(
-            "RAG query embedding failed: %s (%s)",
-            exc.stage,
-            type(exc).__name__,
-        )
+        log_dependency_failure(logger, provider_failure_kind(exc), exc)
 
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -393,10 +404,10 @@ async def _answer_query(
                 detail=DETAIL_FORBIDDEN,
             ) from exc
 
-        logger.error(
-            "RAG retrieval failed: %s (%s)",
-            exc.stage,
-            type(exc).__name__,
+        log_dependency_failure(
+            logger,
+            "provider_invalid_embedding" if exc.stage == "embedding_validation" else "retrieval_failure",
+            exc,
         )
 
         raise HTTPException(
@@ -405,21 +416,14 @@ async def _answer_query(
         ) from exc
     except GenerationError as exc:
         if exc.stage == _GENERATION_CONFIGURATION_STAGE:
-            logger.error(
-                "RAG generation configuration is unusable: %s",
-                type(exc).__name__,
-            )
+            log_dependency_failure(logger, "provider_configuration", exc)
 
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=DETAIL_GENERATION_NOT_CONFIGURED,
             ) from exc
 
-        logger.error(
-            "RAG generation failed: %s (%s)",
-            exc.stage,
-            type(exc).__name__,
-        )
+        log_dependency_failure(logger, provider_failure_kind(exc), exc)
 
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -432,7 +436,9 @@ async def _answer_query(
         # the pipeline, so ``expired()`` decides. Only genuine deadline
         # expiry is the sanitized 504; anything else is unexpected and
         # keeps the generic 500 behavior.
-        if deadline is not None and deadline.expired():
+        if isinstance(exc, ProviderDeadlineExceeded) or (
+            deadline is not None and deadline.expired()
+        ):
             logger.error(
                 "RAG request exceeded its time limit: %s",
                 type(exc).__name__,
@@ -458,28 +464,16 @@ async def _answer_query(
         # ``ProviderShutdownError`` subclasses ``ProviderBusyError``, and
         # both are transient, so the operator-facing response is the same
         # sanitized 503 with a fixed retry hint.
-        logger.error(
-            "RAG request refused by provider admission: %s",
-            type(exc).__name__,
+        log_dependency_failure(
+            logger,
+            "provider_shutdown" if isinstance(exc, ProviderShutdownError) else "provider_capacity",
+            exc,
         )
 
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=DETAIL_CAPACITY,
             headers={"Retry-After": str(CAPACITY_RETRY_AFTER_SECONDS)},
-        ) from exc
-    except (TypeError, ValueError) as exc:
-        # Query or prompt validation leaked past the request schema:
-        # a client input problem, not an outage. Kept deliberately
-        # narrow so provider-internal errors still fail as 5xx.
-        logger.error(
-            "RAG query or prompt validation failed: %s",
-            type(exc).__name__,
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=DETAIL_INVALID_QUERY,
         ) from exc
     except Exception as exc:
         logger.error(

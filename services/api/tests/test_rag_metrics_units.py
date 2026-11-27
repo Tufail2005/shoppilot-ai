@@ -78,8 +78,8 @@ def _pool(rows=None) -> FakePool:
     return FakePool(RecordingCursor(rows=rows if rows is not None else []))
 
 
-def _answer_ok(*, answer="Grounded answer. [1]") -> StubGenerationProvider:
-    return StubGenerationProvider(answer=answer)
+def _answer_ok() -> StubGenerationProvider:
+    return StubGenerationProvider()
 
 
 def _run_query(pool, embedding=None, generation=None):
@@ -165,7 +165,7 @@ class TestRagRequestMetrics:
         started = threading.Event()
 
         class _BlockingGeneration:
-            def generate(self, prompt, *, cancel_event=None):
+            def generate(self, prompt, *, cancel_event=None, deadline_at=None):
                 started.set()
                 release.wait(5.0)
                 return "late answer"

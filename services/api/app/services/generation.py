@@ -1,104 +1,17 @@
-"""Answer generation and citation validation for the Phase 6.3 RAG service.
-
-Phase 6.3 of the roadmap: turn an existing Phase 6.2 :class:`~app.services.rag_prompt.RagPrompt`
-into the grounded answer plus the numbered citation list, using the same
-Google GenAI SDK that the Phase 5.5 embedding provider already uses.
-
-Deliberately out of scope for Phase 6.3 (owned by later phases):
-
-- ``POST /rag/query`` and any HTTP router (Phase 6.4),
-- conversation history, memory, or any persistence (Phases 7/9),
-- SSE streaming (Phase 7.5), LangGraph, and agent tools (Phases 9/10),
-- prompt-injection filtering and comprehensive output guardrails
-  (Phase 14), including strict citation-text enforcement — see the
-  "Invalid citation behavior" section below,
-- similarity thresholds and relevance calibration (Phase 15).
-
-Stateless generation
---------------------
-
-Every generation call passes ``store=False`` to the Interactions API
-(re-verified against the installed ``google-genai`` SDK, version >=2.33),
-so the conversation state never lives server-side at the provider: no
-Phase 6.3 request depends on, creates, or implies a stored conversation.
-A Phase 6.3 answer is produced solely from the one built prompt. A
-conversation/memory layer is deliberately NOT added here (Phase 7/9).
-
-Response contract (Interactions API, not ``generate_content``)
---------------------------------------------------------------
-
-The adapter calls ``client.interactions.create(...)`` and treats the
-whole response as untrusted, mirroring the embedding provider's
-validation posture:
-
-- the interaction must have status ``"completed"``; the
-  ``failed | cancelled | incomplete | budget_exceeded | requires_action
-  | in_progress | queued`` cases all fail the generation, and
-- the aggregated ``output_text`` convenience value must be a non-empty,
-  non-whitespace string.
-
-A missing, non-completed, or empty response raises
-:class:`GenerationError`. Nothing is returned masquerading as success:
-an empty or blocked model response never becomes an empty or fabricated
-answer.
-
-Invalid citation behavior (explicitly chosen safe behavior)
-----------------------------------------------------------
-
-``validate_citations`` recognizes only the Phase 6.2 numbered citation
-syntax — single markers (``[1]``, ``[2]``, ...) and bracketed number
-lists (``[1, 2]``) — and maps each number exclusively to the sources
-present in the prompt's ``sources`` tuple. A reference the model
-invents — out of range (``[7]`` when five sources exist), zero
-(``[0]``), or beyond the retrieved set — is EXCLUDED from the returned
-citation list: an unknown reference can never produce a citation object
-for a chunk that was not retrieved. The same invented markers are also
-removed from the answer text (all other text is preserved unchanged),
-so the returned answer and citation list are consistent by
-construction: every ``[n]`` marker left in ``answer`` corresponds to
-exactly one returned citation object, and vice versa. This is the
-structural citation-text guarantee; the prose itself is otherwise NOT
-policed, and Phase 14.7 still owns broader output validation.
-
-Also note the explicit distinction recorded here: a citation list built
-from ``[n]`` markers proves only that the model USED the numbering
-syntax, never that a cited claim is factually supported by the cited
-chunk. Grounding quality is Phase 15 evaluation territory.
-
-Empty retrieval
----------------
-
-The :func:`generate_rag_answer` orchestrator short-circuits BEFORE any
-generation call when retrieval returns no chunks: the answer is exactly
-``INSUFFICIENT_EVIDENCE_MESSAGE`` and the citation list is empty. No
-similarity threshold is applied (Phase 15 owns calibration).
-
-Other conventions
------------------
-
-- Keep prompt construction in ``app/services/rag_prompt.py`` and chunk
-  retrieval in ``app/services/retrieval.py``; this module consumes the
-  structured :class:`~app.services.rag_prompt.RagPrompt` (it never
-  re-numbers sources or rebuilds prompt text).
-- Sync adapter like the other Phase 5/6 services; the orchestrator
-  offloads the network call with ``asyncio.to_thread`` so the FastAPI
-  event loop is never blocked.
-- The client is injectable and created lazily by the module factory;
-  importing this module never creates a client or requires
-  credentials.
-- This module never logs the API key, the query, source content, or
-  generated model text — exception types, stages, and counts only.
-"""
+"""Gemini generation with bounded structured output and validated RAG citations."""
 
 import asyncio
 import logging
 import re
+import time
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
 from app.services import retrieval as retrieval_service
 from app.services.embeddings import EmbeddingProvider
+from app.services.rag_output import MAX_OUTPUT_TOKENS, RESPONSE_FORMAT, parse_model_answer
 from app.services.rag_prompt import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     RagPrompt,
@@ -114,6 +27,7 @@ from app.core.provider_concurrency import (
 from app.core.provider_retry import (
     KIND_RATE_LIMITED,
     KIND_TIMEOUT,
+    SDK_RETRY_ATTEMPTS_DISABLED,
     ProviderCallAborted,
     ProviderCallError,
     RetryPolicy,
@@ -165,9 +79,19 @@ class GenerationProvider(Protocol):
     admission layer passes a ``threading.Event`` that is set at shutdown
     so a worker observes cancellation before issuing a new provider
     request. ``None`` keeps plain direct-provider behavior.
+
+    ``deadline_at`` (Phase 6.11) is the absolute monotonic whole-request
+    deadline. Adapters cap each attempt's transport timeout at the
+    remaining budget and never start an attempt after it expires.
     """
 
-    def generate(self, prompt: RagPrompt, *, cancel_event=None) -> str:
+    def generate(
+        self,
+        prompt: RagPrompt,
+        *,
+        cancel_event=None,
+        deadline_at: float | None = None,
+    ) -> str:
         """Generate the answer text for one fully built prompt."""
         ...
 
@@ -208,7 +132,27 @@ class GeminiGenerationProvider:
             RetryPolicy(max_attempts=1) if retry_policy is None else retry_policy
         )
 
-    def generate(self, prompt: RagPrompt, *, cancel_event=None) -> str:
+    def _attempt_timeout(self, deadline_at: float | None) -> float | None:
+        """Cap the per-attempt transport timeout at the remaining budget."""
+        if deadline_at is None:
+            return self._timeout_seconds
+
+        remaining = deadline_at - time.monotonic()
+
+        if remaining <= 0:
+            raise ProviderCallError(KIND_TIMEOUT, attempts=0)
+
+        return remaining if self._timeout_seconds is None else min(
+            self._timeout_seconds, remaining
+        )
+
+    def generate(
+        self,
+        prompt: RagPrompt,
+        *,
+        cancel_event=None,
+        deadline_at: float | None = None,
+    ) -> str:
         """Generate one answer from the Phase 6.2 prompt, statelessly."""
         if not isinstance(prompt, RagPrompt):
             raise TypeError(
@@ -235,19 +179,27 @@ class GeminiGenerationProvider:
             "input": contents,
             "system_instruction": prompt.system_instruction,
             "store": False,
+            "response_format": RESPONSE_FORMAT,
+            "generation_config": {"max_output_tokens": MAX_OUTPUT_TOKENS},
         }
 
-        # Phase 6.6: apply the configured per-request HTTP timeout only
-        # when one is set. The keyword is omitted otherwise so the SDK
-        # (or an injected test client) keeps its own default.
-        if self._timeout_seconds is not None:
-            request_kwargs["timeout"] = self._timeout_seconds
+        def _attempt():
+            # Phase 6.11: recompute the remaining budget immediately
+            # before each attempt so a retry can never exceed it.
+            kwargs = dict(request_kwargs)
+            timeout = self._attempt_timeout(deadline_at)
+
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+
+            return self._client.interactions.create(**kwargs)
 
         try:
             response = call_with_retries(
-                lambda: self._client.interactions.create(**request_kwargs),
+                _attempt,
                 policy=self._retry_policy,
                 cancel_event=cancel_event,
+                deadline_at=deadline_at,
                 operation="rag_generation",
             )
         except ProviderCallAborted:
@@ -349,121 +301,64 @@ class Citation:
     chunk_index: object
 
 
-def _validated_answer_text(text: object) -> str:
-    if not isinstance(text, str):
-        raise TypeError("The generated answer must be a string.")
-
-    return text
-
-
-def _validated_sources(sources: object) -> tuple[SourceReference, ...]:
-    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
-        raise TypeError("The prompt sources must be a sequence of SourceReferences.")
-
-    for source in sources:
-        if not isinstance(source, SourceReference):
-            raise TypeError(
-                "Each prompt source must be a SourceReference."
-            )
-
-    return tuple(sources)
-
-
-_CITATION_PATTERN = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+# Normalize width variants before detecting numeric or explicitly named
+# citation markup. The renderer alone supplies numbered markers.
+_CITATION_MARKUP = re.compile(
+    r"\[\s*(?:\^|(?:source|citation)\s*[:#-]?\s*)?\d"
+    r"|\[[^\[\]\n]*\d[^\[\]\n]*\]|<\s*/?\s*(?:cite|source)\b",
+    re.IGNORECASE,
+)
 
 
 def validate_citations(
-    answer_text: str,
+    output_text: str,
     sources: Sequence[SourceReference],
 ) -> tuple[str, tuple[Citation, ...]]:
-    """Map ``[n]`` citations in `answer_text` to the retrieved sources.
+    """Validate each quote and render citations from the request-local allowlist."""
+    try:
+        model_answer = parse_model_answer(output_text)
+    except (ValueError, RecursionError):
+        raise GenerationError(
+            "The generation response does not match the RAG response schema",
+            stage="invalid_output",
+        ) from None
 
-    Recognizes the Phase 6.2 numbered citation syntax — single markers
-    (``[1]``) and bracketed number lists (``[1, 2]``) — and resolves
-    every number against `sources`, the authoritative number-to-chunk
-    mapping built by ``build_rag_prompt``. Returns the cleaned answer
-    text paired with the validated citations so the response contract
-    holds by construction:
+    if model_answer.outcome == "abstain":
+        return INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
-        set(markers in the cleaned answer) == set(citation numbers)
+    allowed = {source.number: source for source in sources}
+    citations: dict[int, Citation] = {}
+    lines = []
+    for claim in model_answer.claims:
+        if _CITATION_MARKUP.search(unicodedata.normalize("NFKC", claim.text)):
+            return INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
-    Rules:
+        claim_numbers: dict[int, None] = {}
+        for item in claim.support:
+            source = allowed.get(item.source_number)
+            quote = item.quote.strip()
+            if (
+                source is None
+                or sum(char.isalnum() for char in quote) < 3
+                or quote.casefold() in {"none", "unknown", "placeholder"}
+                or item.quote not in source.content
+            ):
+                return INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
-    - only sources actually present in `sources` can produce a
-      citation; every ``SourceReference`` field is copied unchanged,
-    - repeated citations are deduplicated, keeping the
-      FIRST-APPEARANCE order of the scan, while repeated valid markers
-      remain in the text,
-    - numbers that do not map to a retrieved source (``0``, beyond the
-      retrieved count, or invented by the model) are removed from the
-      answer text AND excluded from the citation list, so an invented
-      reference can never leave a dangling marker or produce a citation
-      object for a chunk that was not retrieved, and
-    - all other text is preserved unchanged (Phase 14.7 still owns
-      broader output validation; Phase 15 owns grounding quality).
-
-    The function is pure and offline.
-    """
-    text = _validated_answer_text(answer_text)
-    validated_sources = _validated_sources(sources)
-
-    by_number = {source.number: source for source in validated_sources}
-
-    citations: list[Citation] = []
-    seen: set[int] = set()
-    cleaned: list[str] = []
-    last_end = 0
-
-    for match in _CITATION_PATTERN.finditer(text):
-        numbers = [int(part) for part in match.group(1).split(",")]
-
-        for number in numbers:
-            if number in seen:
-                continue
-
-            source = by_number.get(number)
-
-            if source is None:
-                # Unknown reference: excluded, never fabricated.
-                continue
-
-            seen.add(number)
-            citations.append(
-                Citation(
+            claim_numbers[source.number] = None
+            if source.number not in citations:
+                citations[source.number] = Citation(
                     number=source.number,
                     chunk_id=source.chunk_id,
                     document_id=source.document_id,
                     document_title=source.document_title,
                     chunk_index=source.chunk_index,
                 )
-            )
 
-        # Valid markers stay in the text with their original numbers;
-        # only numbers with no matching retrieved source are removed.
-        retained = [str(number) for number in numbers if number in by_number]
-        segment = text[last_end:match.start()]
+        markers = ", ".join(str(number) for number in claim_numbers)
+        lines.append(f"{claim.text.strip()} [{markers}]")
 
-        if retained:
-            cleaned.append(segment)
-            cleaned.append("[" + ", ".join(retained) + "]")
-        else:
-            # A removed marker can leave a doubled space between the
-            # surrounding words: drop one when whitespace abuts the
-            # removed span on both sides.
-            if (
-                segment
-                and segment[-1].isspace()
-                and match.end() < len(text)
-                and text[match.end()].isspace()
-            ):
-                segment = segment[:-1]
-            cleaned.append(segment)
-
-        last_end = match.end()
-
-    cleaned.append(text[last_end:])
-
-    return "".join(cleaned), tuple(citations)
+    return "\n".join(lines), tuple(citations.values())
 
 
 @dataclass(frozen=True)
@@ -489,33 +384,7 @@ async def generate_rag_answer(
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
 ) -> RagAnswer:
-    """Generate a grounded answer with citations for one user question.
-
-    Orchestrates the existing Phase 6.1 retrieval, Phase 6.2 prompt
-    construction, and this module's generation + citation validation —
-    the single reusable seam Phase 6.4's route will call. Empty
-    retrieval NEVER calls the model: the answer is exactly
-    ``INSUFFICIENT_EVIDENCE_MESSAGE`` with no citations.
-
-    The returned ``answer`` is the generated text as cleaned by
-    ``validate_citations``: invented ``[n]`` markers are removed there,
-    so every marker that remains matches exactly one returned citation.
-
-    `user_role` must come from trusted server-side profile data (the
-    Phase 3 ``require_role`` dependency), never from the request; it is
-    consumed by the Phase 6.1 role map.
-
-    Error mapping: ``EmbeddingError``, ``RetrievalError``,
-    ``GenerationError``, and the prompt builder's ``TypeError``/
-    ``ValueError`` propagate unchanged for Phase 6.4 to sanitize;
-    provider/database failure text is never echoed to callers.
-
-    Phase 6.7: when `limiters` is supplied, both provider calls
-    (retrieval embedding and generation) pass through provider admission
-    control, using `deadline_at` to keep the bounded waits ahead of the
-    outer RAG deadline. ``limiters=None`` keeps the exact Phase 6.5
-    direct-provider behavior.
-    """
+    """Retrieve authorized evidence, then generate and validate one answer."""
     chunks = await retrieval_service.retrieve(
         pool,
         embedding_provider,
@@ -528,10 +397,8 @@ async def generate_rag_answer(
     prompt = build_rag_prompt(query, chunks)
 
     if not prompt.sources:
-        # Empty retrieval: decide without the model. Low relevance is a
-        # known Phase 15 calibration concern, not a threshold.
         logger.info(
-            "RAG retrieval returned no chunks; generation skipped."
+            "RAG context has no usable evidence; generation skipped."
         )
 
         return RagAnswer(
@@ -557,9 +424,6 @@ async def generate_rag_answer(
             operation="rag_generation",
         )
 
-    # Citations are validated against the prompt sources and the answer
-    # text is cleaned of invented ``[n]`` markers, so the response can
-    # never carry a dangling citation reference.
     answer_text, citations = validate_citations(answer_text, prompt.sources)
 
     logger.info(
@@ -614,9 +478,22 @@ def create_gemini_generation_provider() -> GeminiGenerationProvider:
     # Deferred import: constructing the client is the only thing that
     # requires the key to be usable.
     from google import genai
+    from google.genai import types
 
     try:
-        client = genai.Client(api_key=key)
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(
+                # Phase 6.11: disable the SDK's own retries. See
+                # SDK_RETRY_ATTEMPTS_DISABLED: a negative value is the
+                # only one that yields exactly one attempt on both SDK
+                # retry layers, so the application retry policy is the
+                # single retry authority.
+                retry_options=types.HttpRetryOptions(
+                    attempts=SDK_RETRY_ATTEMPTS_DISABLED
+                ),
+            ),
+        )
     except Exception as exc:
         raise GenerationError(
             "Gemini client could not be created with the configured "

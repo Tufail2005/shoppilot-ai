@@ -12,7 +12,7 @@ call sites, and the admin metrics endpoint. The in-process metrics
 registry (:class:`ProviderMetrics`) is defined here — recording is
 infrastructure, not instrumentation — but nothing records into it yet.
 
-Correlation design (Plan v3 §4)
+Correlation design 
 ------------------------------
 
 One server-generated request ID is assigned per HTTP request by
@@ -28,7 +28,7 @@ records. Later instrumentation will additionally capture the request
 ID explicitly at ``run_bounded`` entry (Plan v3 §6) and not rely on
 ambient contextvars inside done callbacks.
 
-Logging modes (Plan v3 §4.1, corrections C4)
+Logging modes 
 --------------------------------------------
 
 - ``"text"`` (default): no handler is installed at all — output is
@@ -96,8 +96,7 @@ def new_request_id() -> str:
     """Return one opaque, server-generated request correlation ID.
 
     The ID is derived from ``uuid4`` and carries no user data: it is
-    correlation metadata only, never a metric label, and never echoed
-    into responses by this phase.
+    correlation metadata only, never a metric label.
     """
     return uuid.uuid4().hex
 
@@ -109,6 +108,22 @@ def current_request_id() -> str | None:
     reset its token — the value cannot leak to the next request.
     """
     return _REQUEST_ID.get()
+
+
+DEPENDENCY_FAILURE_MESSAGE = "Dependency failure: kind=%s request_id=%s error_type=%s"
+
+
+def log_dependency_failure(
+    logger: logging.Logger, kind: str, exc: Exception | None = None
+) -> None:
+    """Correlate a fixed failure category in both text and JSON logs."""
+    request_id = current_request_id()
+    error_type = type(exc).__name__ if exc is not None else None
+    logger.error(
+        DEPENDENCY_FAILURE_MESSAGE,
+        kind, request_id, error_type,
+        extra={"request_id": request_id, "obs": {"kind": kind, "error_type": error_type}},
+    )
 
 
 class CorrelationMiddleware:
@@ -128,9 +143,21 @@ class CorrelationMiddleware:
             await self.app(scope, receive, send)
             return
 
-        token = _REQUEST_ID.set(new_request_id())
+        request_id = new_request_id()
+        token = _REQUEST_ID.set(request_id)
+
+        async def send_correlated(message):
+            if message["type"] == "http.response.start":
+                headers = [
+                    (name, value) for name, value in message.get("headers", [])
+                    if name.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", request_id.encode("ascii")))
+                message = {**message, "headers": headers}
+            await send(message)
+
         try:
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_correlated)
         finally:
             _REQUEST_ID.reset(token)
 
@@ -513,8 +540,9 @@ _ATTEMPTS_LABELS = frozenset({"1", "2", "3", "4", "5+"})
 _RAG_OUTCOMES = frozenset({"succeeded", "failed", "caller_cancelled"})
 _INGESTION_OUTCOMES = frozenset({"succeeded", "failed", "caller_cancelled"})
 
-# documents.py's seven ingest_document-owned stage slugs (not
+# documents.py's ingest_document-owned stage slugs (not
 # request_cancelled: that is a documents-layer DB status, correction C3).
+# Phase 6.12 adds the two claim/finalization stages.
 _INGESTION_STAGE_LABELS = frozenset(
     {
         "storage_download",
@@ -524,17 +552,36 @@ _INGESTION_STAGE_LABELS = frozenset(
         "embedding_saturated",
         "embedding_generation",
         "database_insertion",
+        "claim_lost",
+        "chunk_count_mismatch",
     }
 )
 
 _DOCUMENT_LIFECYCLE_OUTCOMES = frozenset(
-    {"ready", "failed", "conflict", "cancelled", "unexpected"}
+    {"ready", "failed", "conflict", "cancelled", "unexpected", "ambiguous_commit"}
+)
+
+# Phase 6.12 claim/recovery/cleanup vocabularies.
+_CLAIM_EVENTS = frozenset({"renewed", "renew_failed", "lost"})
+_STALE_RECOVERY_OUTCOMES = frozenset({"recovered", "sweep_failed"})
+_CLEANUP_STAGES = frozenset(
+    {"upload_registration", "upload_cancelled", "delete_requested", "delete_cancelled"}
+)
+_CLEANUP_OUTCOMES = frozenset(
+    {
+        "removed",
+        "skipped_referenced",
+        "skipped_unverified",
+        "capacity_exhausted",
+        "failed",
+    }
 )
 
 # The complete series schema: name -> {label name -> bounded vocabulary}.
 # The admission / caller / worker / retry / RAG / ingestion-pipeline /
-# document-lifecycle families are deliberately separate metric names.
-# Full Plan v3 inventory: 11 counter + 5 duration series.
+# document-lifecycle / claim / recovery / cleanup families are
+# deliberately separate metric names.
+# Inventory: 15 counter + 6 duration series (Phase 6.12: 21 total).
 _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     # admission family
     "provider_admissions_total": {
@@ -610,6 +657,17 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     "document_lifecycle_outcomes_total": {
         "document_lifecycle_outcome": _DOCUMENT_LIFECYCLE_OUTCOMES,
     },
+    # Phase 6.12 claim / recovery / cleanup families
+    "document_claim_events_total": {"claim_event": _CLAIM_EVENTS},
+    "document_stale_recovery_total": {"outcome": _STALE_RECOVERY_OUTCOMES},
+    "document_storage_cleanup_total": {
+        "cleanup_stage": _CLEANUP_STAGES,
+        "cleanup_outcome": _CLEANUP_OUTCOMES,
+    },
+    # database family (Phase 6.11). Deliberately label-free: pool
+    # checkout wait and statement-timeout counts stay low-cardinality.
+    "db_checkout_seconds": {},
+    "db_statement_timeouts_total": {},
 }
 
 _DURATION_SERIES = frozenset(
@@ -619,6 +677,7 @@ _DURATION_SERIES = frozenset(
         "provider_worker_seconds",
         "rag_request_seconds",
         "ingestion_pipeline_seconds",
+        "db_checkout_seconds",
     }
 )
 

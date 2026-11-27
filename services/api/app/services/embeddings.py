@@ -72,17 +72,24 @@ Other conventions
 
 import logging
 import math
+import time
 from collections.abc import Sequence
 from typing import Protocol
 
 from fastapi import HTTPException, status
 from google.genai import types
 
+from app.core.embedding_input import (
+    DOCUMENT_EMBEDDING_PREFIX,
+    MAX_FORMATTED_EMBEDDING_BYTES,
+    QUERY_EMBEDDING_PREFIX,
+)
 from app.core.config import get_settings
 from app.core.provider_retry import (
     KIND_RATE_LIMITED,
     KIND_TIMEOUT,
     KIND_TRANSIENT,
+    SDK_RETRY_ATTEMPTS_DISABLED,
     ProviderCallAborted,
     ProviderCallError,
     RetryPolicy,
@@ -151,6 +158,10 @@ class EmbeddingProvider(Protocol):
     admission layer passes a ``threading.Event`` that is set at shutdown
     so a worker observes cancellation before issuing a new provider
     request. ``None`` keeps plain direct-provider behavior.
+
+    ``deadline_at`` (Phase 6.11) is the absolute monotonic whole-request
+    deadline. Adapters cap each attempt's transport timeout at the
+    remaining budget and never start an attempt after it expires.
     """
 
     def embed_documents(
@@ -158,6 +169,7 @@ class EmbeddingProvider(Protocol):
         texts: Sequence[str],
         *,
         cancel_event=None,
+        deadline_at: float | None = None,
     ) -> list[list[float]]:
         """Embed document texts for retrieval (asymmetric "document" side)."""
         ...
@@ -167,6 +179,7 @@ class EmbeddingProvider(Protocol):
         texts: Sequence[str],
         *,
         cancel_event=None,
+        deadline_at: float | None = None,
     ) -> list[list[float]]:
         """Embed retrieval query texts (asymmetric "query" side)."""
         ...
@@ -178,12 +191,12 @@ def _format_document_text(content: str) -> str:
     Chunks have no standalone title, so the title field is ``none``
     per the documented document structure.
     """
-    return f"title: none | text: {content}"
+    return DOCUMENT_EMBEDDING_PREFIX + content
 
 
 def _format_query_text(content: str) -> str:
     """Format a retrieval query with the documented task prefix."""
-    return f"task: search result | query: {content}"
+    return QUERY_EMBEDDING_PREFIX + content
 
 
 def _validated_texts(texts: Sequence[str], *, method: str) -> list[str]:
@@ -267,6 +280,7 @@ class GeminiEmbeddingProvider:
         texts: Sequence[str],
         *,
         cancel_event=None,
+        deadline_at: float | None = None,
     ) -> list[list[float]]:
         """Embed document texts with the document-side prompt format."""
         formatted = (
@@ -276,6 +290,7 @@ class GeminiEmbeddingProvider:
         return self._embed(
             formatted,
             cancel_event=cancel_event,
+            deadline_at=deadline_at,
             operation="ingestion_embedding",
         )
 
@@ -284,6 +299,7 @@ class GeminiEmbeddingProvider:
         texts: Sequence[str],
         *,
         cancel_event=None,
+        deadline_at: float | None = None,
     ) -> list[list[float]]:
         """Embed query texts with the query-side prompt format."""
         formatted = (
@@ -293,6 +309,7 @@ class GeminiEmbeddingProvider:
         return self._embed(
             formatted,
             cancel_event=cancel_event,
+            deadline_at=deadline_at,
             operation="query_embedding",
         )
 
@@ -301,6 +318,7 @@ class GeminiEmbeddingProvider:
         formatted_texts,
         *,
         cancel_event=None,
+        deadline_at: float | None = None,
         operation: str,
     ) -> list[list[float]]:
         """Embed one batch; ``operation`` labels the retry metrics.
@@ -315,6 +333,13 @@ class GeminiEmbeddingProvider:
         if not formatted:
             return []
 
+        for text in formatted:
+            if (
+                len(text) > MAX_FORMATTED_EMBEDDING_BYTES
+                or len(text.encode("utf-8")) > MAX_FORMATTED_EMBEDDING_BYTES
+            ):
+                raise ValueError("Formatted embedding text exceeds the UTF-8 byte limit")
+
         # One independent Content object per input: passing raw strings
         # or multiple bare parts would make gemini-embedding-2 return a
         # single aggregated embedding for the whole batch.
@@ -328,10 +353,13 @@ class GeminiEmbeddingProvider:
                 lambda: self._client.models.embed_content(
                     model=self._model,
                     contents=contents,
-                    config=self._build_config(),
+                    config=self._build_config(
+                        self._attempt_timeout_ms(deadline_at)
+                    ),
                 ),
                 policy=self._retry_policy,
                 cancel_event=cancel_event,
+                deadline_at=deadline_at,
                 operation=operation,
             )
         except ProviderCallAborted:
@@ -404,7 +432,25 @@ class GeminiEmbeddingProvider:
             stage="provider_request",
         )
 
-    def _build_config(self) -> types.EmbedContentConfig:
+    def _attempt_timeout_ms(self, deadline_at: float | None) -> int | None:
+        """Cap the per-attempt HTTP timeout at the remaining budget.
+
+        Recalculated immediately before each attempt, so a retry can
+        never start with more time than the request has left.
+        """
+        if deadline_at is None:
+            return self._timeout_ms
+
+        remaining_ms = math.floor((deadline_at - time.monotonic()) * 1000)
+
+        if remaining_ms < 1:
+            raise ProviderCallError(KIND_TIMEOUT, attempts=0)
+
+        return remaining_ms if self._timeout_ms is None else min(
+            self._timeout_ms, remaining_ms
+        )
+
+    def _build_config(self, timeout_ms: int | None) -> types.EmbedContentConfig:
         """Build the per-request embedding config.
 
         Phase 6.6: a configured HTTP timeout is applied PER REQUEST via
@@ -412,15 +458,18 @@ class GeminiEmbeddingProvider:
         client options and expects milliseconds. No client-level timeout
         is set. When no timeout is configured the field is omitted
         entirely, leaving the SDK default untouched.
+
+        Phase 6.11: the timeout is passed in per attempt so it can be
+        capped at the remaining whole-request budget.
         """
-        if self._timeout_ms is None:
+        if timeout_ms is None:
             return types.EmbedContentConfig(
                 output_dimensionality=self._dimensions
             )
 
         return types.EmbedContentConfig(
             output_dimensionality=self._dimensions,
-            http_options=types.HttpOptions(timeout=self._timeout_ms),
+            http_options=types.HttpOptions(timeout=timeout_ms),
         )
 
     def _extract_vectors(self, response, *, expected_count: int) -> list[list[float]]:
@@ -587,7 +636,18 @@ def create_gemini_provider() -> GeminiEmbeddingProvider:
     from google import genai
 
     try:
-        client = genai.Client(api_key=key)
+        client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(
+                # Phase 6.11: the application retry policy is the only
+                # retry authority. See SDK_RETRY_ATTEMPTS_DISABLED: a
+                # negative value is the only one that yields exactly one
+                # attempt on both SDK retry layers.
+                retry_options=types.HttpRetryOptions(
+                    attempts=SDK_RETRY_ATTEMPTS_DISABLED
+                ),
+            ),
+        )
     except Exception as exc:
         raise EmbeddingError(
             "Gemini client could not be created with the configured "

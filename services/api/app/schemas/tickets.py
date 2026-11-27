@@ -1,6 +1,27 @@
 import uuid
+from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+# Mirrors public.ticket_status. The database enum remains the storage
+# contract; this Literal is what turns an unknown value into HTTP 422
+# before any SQL runs.
+TicketStatus = Literal[
+    "open",
+    "in_progress",
+    "waiting_customer",
+    "escalated",
+    "resolved",
+    "closed",
+]
+
+# Mirrors public.ticket_priority.
+TicketPriority = Literal["low", "medium", "high", "urgent"]
+
+# Mirrors public.ticket_message_sender.
+TicketMessageSender = Literal["customer", "ai", "admin"]
 
 
 class TicketOut(BaseModel):
@@ -10,9 +31,13 @@ class TicketOut(BaseModel):
     customer_id: uuid.UUID
     order_id: uuid.UUID | None
     subject: str
-    status: str
-    priority: str
-    assigned_to: uuid.UUID | None
+    description: str | None
+    status: TicketStatus
+    priority: TicketPriority
+    assigned_to_type: Literal["ai", "admin"]
+    assigned_admin_id: uuid.UUID | None
+    created_at: datetime
+    updated_at: datetime
 
 
 class TicketListOut(BaseModel):
@@ -27,6 +52,7 @@ class TicketCreateIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     subject: str = Field(min_length=3, max_length=200)
+    description: str | None = Field(default=None, max_length=5000)
     order_id: uuid.UUID | None = None
 
     @field_validator("subject", mode="before")
@@ -36,11 +62,38 @@ class TicketCreateIn(BaseModel):
             return value.strip()
         return value
 
+    @field_validator("description", mode="before")
+    @classmethod
+    def strip_description(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
 
 class TicketPatchIn(BaseModel):
-    # Only these three fields may be updated through this endpoint.
+    # Assignment is backend-owned; only status and priority are mutable.
     model_config = ConfigDict(extra="forbid")
 
-    status: str | None = Field(default=None, min_length=1, max_length=30)
-    priority: str | None = Field(default=None, min_length=1, max_length=30)
-    assigned_to: uuid.UUID | None = None
+    status: TicketStatus | None = None
+    priority: TicketPriority | None = None
+
+
+class TicketMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    ticket_id: uuid.UUID
+    sender_type: TicketMessageSender
+    # Nullable for humans: account deletion keeps the message and clears
+    # the attribution. AI messages never carry a profile id.
+    sender_id: uuid.UUID | None
+    content: str
+    is_internal: bool
+    created_at: datetime
+
+
+class TicketMessageListOut(BaseModel):
+    items: list[TicketMessageOut]
+    total: int
+    limit: int
+    offset: int

@@ -23,6 +23,19 @@ _TIMEOUT_FIELDS = (
 )
 
 
+@pytest.mark.parametrize("cutoff", [0, -0.1, 2.01, float("inf"), float("nan")])
+def test_rag_cosine_cutoff_requires_a_finite_positive_distance(cutoff):
+    with pytest.raises(ValidationError, match="rag_max_cosine_distance"):
+        _settings(rag_max_cosine_distance=cutoff)
+
+
+def test_rag_cosine_cutoff_default_and_environment_override(monkeypatch):
+    monkeypatch.delenv("RAG_MAX_COSINE_DISTANCE", raising=False)
+    assert _settings().rag_max_cosine_distance == 1.0
+    monkeypatch.setenv("RAG_MAX_COSINE_DISTANCE", "0.72")
+    assert _settings().rag_max_cosine_distance == 0.72
+
+
 class TestTimeoutFieldCoercion:
     @pytest.mark.parametrize("field", _TIMEOUT_FIELDS)
     def test_numeric_environment_string_is_coerced(self, field):

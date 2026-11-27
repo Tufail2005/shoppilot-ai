@@ -32,8 +32,8 @@ async def list_orders(
         # Customers can see only their own orders.
         customer_id = user_id
 
-    elif role in ("support_agent", "admin"):
-        # Trusted employee roles can see all orders.
+    elif role == "admin":
+        # Only admins can see all orders.
         customer_id = None
 
     else:
@@ -56,8 +56,18 @@ async def get_order(
     user_id: uuid.UUID,
     order_id: uuid.UUID,
 ) -> dict:
-    return await ownership.assert_can_access_order(
+    # Ownership or authorized admin access is enforced first and the
+    # returned row is the authorized identity. The item query then uses
+    # that identity, never the raw request value.
+    order = await ownership.assert_can_access_order(
         cursor,
         user_id=user_id,
         order_id=order_id,
     )
+
+    order["items"] = await orders_repository.list_order_items(
+        cursor,
+        order_id=order["id"],
+    )
+
+    return order

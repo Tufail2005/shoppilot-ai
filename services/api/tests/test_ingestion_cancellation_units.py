@@ -22,6 +22,7 @@ import uuid
 
 import pytest
 
+from app.core.bounded_executor import BoundedExecutor
 from app.core.provider_concurrency import (
     ProviderBusyError,
     ProviderLimiters,
@@ -35,6 +36,7 @@ from app.services.embeddings import EmbeddingError
 from app.services.ingestion import IngestionError, ingest_document
 from tests.ingestion_fakes import FakeStorageClient, FakeStorageState
 from tests.test_documents_units import _build_pdf
+from tests.test_ingestion_units import FakeConnection, FakePool
 
 
 _STORAGE_PATH = "uploads/phase-6-7-admission.pdf"
@@ -69,48 +71,13 @@ def _make_storage() -> FakeStorageClient:
     return FakeStorageClient(state)
 
 
-class FakeCursor:
-    async def execute(self, sql, params=None) -> None:
-        return None
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> bool:
-        return False
-
-
-class FakeConnection:
-    def __init__(self):
-        self.commit_calls = 0
-
-    def cursor(self) -> FakeCursor:
-        return FakeCursor()
-
-    async def commit(self) -> None:
-        self.commit_calls += 1
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb) -> bool:
-        return False
-
-
-class FakePool:
-    def __init__(self, connection: FakeConnection):
-        self._connection = connection
-
-    def connection(self) -> FakeConnection:
-        return self._connection
-
-
 @pytest.fixture
 def insertion_calls(monkeypatch) -> list[dict]:
     calls: list[dict] = []
 
     async def fake_insert(cursor, *, document_id, chunks):
         calls.append({"document_id": document_id, "chunks": list(chunks)})
+        cursor._rowcount = len(chunks)
         return len(chunks)
 
     monkeypatch.setattr(
@@ -129,7 +96,7 @@ class BlockingEmbeddingProvider:
         self.release = threading.Event()
         self.cancel_events: list[object] = []
 
-    def embed_documents(self, texts, *, cancel_event=None):
+    def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
         self.calls.append(list(texts))
         self.cancel_events.append(cancel_event)
         self.started.set()
@@ -137,7 +104,7 @@ class BlockingEmbeddingProvider:
 
         return [[0.5] * self.dimensions for _ in texts]
 
-    def embed_query(self, texts, *, cancel_event=None):  # pragma: no cover
+    def embed_query(self, texts, *, cancel_event=None, deadline_at=None):  # pragma: no cover
         raise AssertionError("ingestion must only call embed_documents")
 
 
@@ -146,7 +113,7 @@ class FailingEmbeddingProvider:
         self.fail_on_call = fail_on_call
         self.calls = 0
 
-    def embed_documents(self, texts, *, cancel_event=None):
+    def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
         self.calls += 1
 
         if self.calls == self.fail_on_call:
@@ -154,21 +121,25 @@ class FailingEmbeddingProvider:
 
         return [[0.5] * _DIMENSIONS for _ in texts]
 
-    def embed_query(self, texts, *, cancel_event=None):  # pragma: no cover
+    def embed_query(self, texts, *, cancel_event=None, deadline_at=None):  # pragma: no cover
         raise AssertionError("ingestion must only call embed_documents")
 
 
-def _run_ingest(provider, *, limiters=None, connection=None, **kwargs):
-    return ingest_document(
-        FakePool(connection or FakeConnection()),
+async def _run_ingest(provider, *, limiters=None, connection=None, **kwargs):
+    connection = connection or FakeConnection()
+    document = await ingest_document(
+        FakePool(connection),
         _make_storage(),
         provider,
         document_id=_DOCUMENT_ID,
         storage_path=_STORAGE_PATH,
+        ingestion_attempt=_DOCUMENT_ID,
         batch_size=_BATCH_SIZE,
         limiters=limiters,
         **kwargs,
     )
+    assert document["status"] == "ready"
+    return connection.cursor().rowcount
 
 
 async def _wait_until(predicate, *, timeout: float = 5.0) -> None:
@@ -411,7 +382,7 @@ class TestCancellation:
                 super().__init__()
                 self.live = 0
 
-            def embed_documents(self, texts, *, cancel_event=None):
+            def embed_documents(self, texts, *, cancel_event=None, deadline_at=None):
                 self.live += 1
                 peak.append(self.live)
 
@@ -436,3 +407,109 @@ class TestCancellation:
         assert max(peak) == 1
         assert len(provider.calls) >= 2
         assert insertion_calls
+
+
+class TestBoundedCpuExtraction:
+    def test_extraction_runs_off_the_event_loop(self, monkeypatch):
+        seen = {}
+
+        def fake_extract(pdf_bytes, document_id):
+            seen["thread"] = threading.get_ident()
+            return "text"
+
+        monkeypatch.setattr(ingestion, "_extracted_text", fake_extract)
+        monkeypatch.setattr(
+            ingestion,
+            "_chunked",
+            lambda text, document_id, *, chunk_size, overlap: ["chunk"],
+        )
+
+        executor = BoundedExecutor(
+            name="cpu-test",
+            max_workers=1,
+            max_waiting=1,
+            admission_timeout_seconds=1,
+        )
+        monkeypatch.setattr(ingestion, "get_cpu_executor", lambda: executor)
+
+        async def scenario():
+            loop_thread = threading.get_ident()
+            chunks = await ingestion._extract_and_chunk_bounded(
+                b"pdf",
+                _DOCUMENT_ID,
+                chunk_size=10,
+                overlap=2,
+            )
+            await executor.aclose()
+            return loop_thread, chunks
+
+        loop_thread, chunks = asyncio.run(scenario())
+
+        assert chunks == ["chunk"]
+        assert seen["thread"] != loop_thread
+
+    def test_capacity_refusal_is_a_text_extraction_failure(self, monkeypatch):
+        executor = BoundedExecutor(
+            name="cpu-test",
+            max_workers=1,
+            max_waiting=0,
+            admission_timeout_seconds=0.01,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocker(pdf_bytes, document_id):
+            started.set()
+            release.wait(2)
+            return "text"
+
+        monkeypatch.setattr(ingestion, "_extracted_text", blocker)
+        monkeypatch.setattr(
+            ingestion,
+            "_chunked",
+            lambda text, document_id, *, chunk_size, overlap: [],
+        )
+        monkeypatch.setattr(ingestion, "get_cpu_executor", lambda: executor)
+
+        async def scenario():
+            first = asyncio.create_task(
+                ingestion._extract_and_chunk_bounded(
+                    b"pdf", _DOCUMENT_ID, chunk_size=10, overlap=2
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 1)
+
+            try:
+                with pytest.raises(IngestionError) as caught:
+                    await ingestion._extract_and_chunk_bounded(
+                        b"pdf", _DOCUMENT_ID, chunk_size=10, overlap=2
+                    )
+            finally:
+                release.set()
+                await first
+                await executor.aclose()
+
+            return caught.value
+
+        error = asyncio.run(scenario())
+
+        assert error.stage == "text_extraction"
+
+    def test_closed_executor_is_a_text_extraction_failure(self, monkeypatch):
+        executor = BoundedExecutor(
+            name="cpu-test",
+            max_workers=1,
+            max_waiting=1,
+            admission_timeout_seconds=0.01,
+        )
+        asyncio.run(executor.aclose())
+        monkeypatch.setattr(ingestion, "get_cpu_executor", lambda: executor)
+
+        with pytest.raises(IngestionError) as caught:
+            asyncio.run(
+                ingestion._extract_and_chunk_bounded(
+                    b"pdf", _DOCUMENT_ID, chunk_size=10, overlap=2
+                )
+            )
+
+        assert caught.value.stage == "text_extraction"

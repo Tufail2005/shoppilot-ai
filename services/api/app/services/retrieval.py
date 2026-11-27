@@ -8,7 +8,7 @@ Deliberately out of scope for Phase 6.1 (owned by later phases):
 
 - ``POST /rag/query`` and any HTTP router (Phase 6.4),
 - answer generation, prompt templates, and citations (Phase 6.2/6.3),
-- similarity thresholds / relevance calibration (Phase 15),
+- corpus-wide relevance calibration (Phase 15),
 - persistence of any retrieval outcome.
 
 Authorization
@@ -19,9 +19,15 @@ data (Phase 3 ``require_role`` resolves it from ``public.profiles``);
 it is never taken from the request. The role is mapped to the
 document-visibility set the role may read:
 
-- ``customer``       -> public only
-- ``support_agent``  -> public + internal
-- ``admin``          -> public + internal
+- ``customer``  -> public only
+- ``admin``     -> public + internal
+- ``ai``        -> public only
+
+``ai`` is the actor class of the backend AI support agent (Phase
+6.9.4). It is not a ``public.user_role`` value, cannot be obtained from
+``profiles`` or a JWT, and is only passed by backend code holding a
+trusted ``AIContext``. Mapping it to public-only keeps customer-facing
+AI answers away from internal documents.
 
 Any missing or unsupported role fails closed — raised before the
 embedding call and before any SQL, so no role-less request can ever
@@ -69,6 +75,7 @@ import logging
 import math
 from collections.abc import Sequence
 
+from psycopg import DatabaseError
 from psycopg_pool import AsyncConnectionPool
 
 from app.core.provider_concurrency import (
@@ -76,6 +83,9 @@ from app.core.provider_concurrency import (
     ProviderLimiters,
     run_bounded,
 )
+from app.schemas.rag import validate_rag_query
+from app.core.config import get_settings
+from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import retrieval as retrieval_repository
 from app.services.embeddings import EMBEDDING_DIMENSIONS, EmbeddingProvider
 
@@ -91,8 +101,9 @@ _STAFF_VISIBILITY = ("public", "internal")
 
 _ROLE_VISIBILITY = {
     "customer": _CUSTOMER_VISIBILITY,
-    "support_agent": _STAFF_VISIBILITY,
     "admin": _STAFF_VISIBILITY,
+    # Backend AI actor class (Phase 6.9.4), never a human profile role.
+    "ai": _CUSTOMER_VISIBILITY,
 }
 
 
@@ -174,6 +185,12 @@ def _validated_query_vector(vector: object) -> list[float]:
 
         validated.append(numeric)
 
+    if not any(validated):
+        raise RetrievalError(
+            "The retrieval query embedding has zero magnitude",
+            stage="embedding_validation",
+        )
+
     return validated
 
 
@@ -219,6 +236,7 @@ async def retrieve(
 
     # Fail closed before anything else: no embedding call, no SQL.
     visibility = _visibility_for_role(user_role)
+    validate_rag_query(query)
 
     # The provider is synchronous and makes a network call: offload to
     # a worker thread exactly like the Phase 5.6 ingestion does.
@@ -260,8 +278,11 @@ async def retrieve(
                     cursor,
                     query_embedding=query_vector,
                     visibility=list(visibility),
+                    max_cosine_distance=get_settings().rag_max_cosine_distance,
                 )
-    except Exception as exc:
+    except DATABASE_UNAVAILABLE_ERRORS:
+        raise
+    except DatabaseError as exc:
         # Static message: exception text can carry database internals.
         logger.error(
             "Chunk retrieval database query failed: %s",

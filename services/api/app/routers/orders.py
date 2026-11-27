@@ -6,7 +6,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.auth import get_current_user
 from app.db import get_db
-from app.schemas.orders import OrderListOut, OrderOut
+from app.schemas.orders import OrderDetailOut, OrderListOut
 from app.services import orders as orders_service
 
 
@@ -46,7 +46,7 @@ async def list_orders(
     )
 
 
-@router.get("/{order_id}", response_model=OrderOut)
+@router.get("/{order_id}", response_model=OrderDetailOut)
 async def get_order(
     order_id: uuid.UUID,
     current_user: Annotated[

@@ -281,17 +281,17 @@ class TestRecordedFailureResponseContract:
 
 
 class TestStatusPersistenceFailures:
-    def test_ready_write_failure_returns_500_and_keeps_processing(
+    def test_ready_write_failure_rolls_chunks_back_and_records_failure(
         self,
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        async def failing_mark_ready(cursor, *, document_id):
+        async def failing_mark_ready(cursor, *, document_id, ingestion_attempt):
             raise RuntimeError("simulated status write failure")
 
         monkeypatch.setattr(
             documents_repository,
-            "mark_document_ready",
+            "_mark_document_ready",
             failing_mark_ready,
         )
 
@@ -305,22 +305,16 @@ class TestStatusPersistenceFailures:
 
         document_id = None
         try:
-            # The chunk transaction had already committed, so chunks
-            # exist on a still-`processing` document — `ready` was
-            # never claimed as persisted.
-            assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
-            assert response.json() == {
-                "detail": "Document status could not be finalized"
-            }
+            assert response.status_code == status.HTTP_201_CREATED
+            assert response.json()["status"] == "failed"
 
             document_id = _document_id_from_state(state)
             assert document_id is not None
 
             row = _fetch_document(document_id)
-            assert row["status"] == "processing"
-            assert row["failure_stage"] is None
-            assert row["failure_message"] is None
-            assert _count_chunks(document_id) == len(_EXPECTED_CHUNKS)
+            assert row["status"] == "failed"
+            assert row["failure_stage"] == "database_insertion"
+            assert _count_chunks(document_id) == 0
             assert "simulated" not in response.text
         finally:
             if document_id:
@@ -331,12 +325,12 @@ class TestStatusPersistenceFailures:
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        async def conflicting_mark_ready(cursor, *, document_id):
+        async def conflicting_mark_ready(cursor, *, document_id, ingestion_attempt):
             return None  # zero rows transitioned from processing
 
         monkeypatch.setattr(
             documents_repository,
-            "mark_document_ready",
+            "_mark_document_ready",
             conflicting_mark_ready,
         )
 
@@ -360,6 +354,7 @@ class TestStatusPersistenceFailures:
 
             row = _fetch_document(document_id)
             assert row["status"] == "processing"
+            assert _count_chunks(document_id) == 0
         finally:
             if document_id:
                 _delete_document(document_id)
@@ -372,7 +367,7 @@ class TestStatusPersistenceFailures:
         async def failing_insert(cursor, *, document_id, chunks):
             raise RuntimeError("simulated chunk insertion failure")
 
-        async def failing_mark_failed(cursor, *, document_id, stage, message):
+        async def failing_mark_failed(cursor, *, document_id, ingestion_attempt, stage, message):
             raise RuntimeError("simulated status write failure")
 
         monkeypatch.setattr(
@@ -422,7 +417,7 @@ class TestStatusPersistenceFailures:
         async def failing_insert(cursor, *, document_id, chunks):
             raise RuntimeError("simulated chunk insertion failure")
 
-        async def conflicting_mark_failed(cursor, *, document_id, stage, message):
+        async def conflicting_mark_failed(cursor, *, document_id, ingestion_attempt, stage, message):
             return None
 
         monkeypatch.setattr(
@@ -575,12 +570,12 @@ class TestSanitizedLogsAndResponses:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ):
-        async def failing_mark_ready(cursor, *, document_id):
+        async def failing_mark_ready(cursor, *, document_id, ingestion_attempt):
             raise RuntimeError("simulated status write failure")
 
         monkeypatch.setattr(
             documents_repository,
-            "mark_document_ready",
+            "_mark_document_ready",
             failing_mark_ready,
         )
 
@@ -595,8 +590,8 @@ class TestSanitizedLogsAndResponses:
         )
 
         try:
-            assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
-
+            assert response.status_code == status.HTTP_201_CREATED
+            assert response.json()["status"] == "failed"
             self._assert_hygiene(caplog, state, response)
         finally:
             _delete_by_state(state)

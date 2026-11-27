@@ -55,6 +55,7 @@ from tests.test_admin_documents_ingestion import _CORRUPT_PDF
 
 
 _DATABASE_URL = os.environ.get("DATABASE_URL", "")
+_ADMIN_DATABASE_URL = os.environ.get("ADMIN_DATABASE_URL", "")
 
 _PATCH_URL_TEMPLATE = "/admin/documents/{document_id}"
 
@@ -213,15 +214,22 @@ def _rls_visible_counts(document_id: str, user_id: str) -> tuple[int, int]:
     `authenticated` role with the user's JWT claims simulated via
     `request.jwt.claims` (the same technique used for the Phase 3.10
     runtime checks), so the actual RLS policies decide what is
-    returned. The role/claims only apply for this transaction: `set
-    local` is reset when the transaction ends.
+    returned.
+
+    Phase 6.9.2a removed all client table grants, so the helper grants
+    SELECT inside the transaction to exercise the policies. The grant
+    is rolled back with the transaction; it is never persisted.
     """
     with psycopg.Connection.connect(
-        _DATABASE_URL,
+        _ADMIN_DATABASE_URL,
         connect_timeout=5,
     ) as conn:
-        with conn.transaction():
+        with conn.transaction(force_rollback=True):
             cursor = conn.cursor()
+            cursor.execute(
+                "grant select on public.documents, public.document_chunks "
+                "to authenticated"
+            )
             cursor.execute("set local role authenticated")
             cursor.execute(
                 "select set_config('request.jwt.claims', %s, true)",
@@ -272,15 +280,15 @@ class TestAuthorization:
         finally:
             _install_document_cleanup(document_id)
 
-    def test_support_agent_role_returns_403_and_document_unchanged(
+    def test_demoted_agent_role_returns_403_and_document_unchanged(
         self,
-        agent_client: TestClient,
+        demoted_agent_client: TestClient,
     ):
         document_id = _insert_document(visibility="internal")
 
         try:
             response = _patch_document(
-                agent_client,
+                demoted_agent_client,
                 document_id,
                 _PUBLIC_REQUEST,
             )
@@ -568,21 +576,20 @@ class TestUntouchedStateAcrossStatuses:
         admin_client: TestClient,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        async def failing_mark_ready(cursor, *, document_id):
-            raise RuntimeError("simulated status write failure")
+        async def conflicting_mark_ready(cursor, *, document_id, ingestion_attempt):
+            return None
 
         monkeypatch.setattr(
             documents_repository,
-            "mark_document_ready",
-            failing_mark_ready,
+            "_mark_document_ready",
+            conflicting_mark_ready,
         )
 
         state = FakeStorageState()
         _install_fake_storage(state)
 
-        # The ready write fails, so the upload returns a sanitized 500
-        # and the document stays `processing` (the documented Phase 5.7
-        # behavior — used here as the setup).
+        # Simulate a finalization conflict; the transaction rolls back
+        # and leaves the claimed row processing.
         response = admin_client.post(
             "/admin/documents",
             files={"file": ("stuck.pdf", _INGESTABLE_PDF, "application/pdf")},
@@ -611,7 +618,7 @@ class TestUntouchedStateAcrossStatuses:
         assert row["status"] == "processing"
 
         chunks_before = _count_chunks(document_id)
-        assert chunks_before > 0
+        assert chunks_before == 0
 
         try:
             response = _patch_document(admin_client, document_id, _PUBLIC_REQUEST)
@@ -748,25 +755,31 @@ class TestRlsImmediateEffect:
         assert chunk_count > 0
 
         try:
-            # Before: internal — invisible to a customer under RLS,
-            # visible to a support agent (staff).
+            # Before: internal — invisible to a customer and to the
+            # demoted legacy agent; visible to an admin.
             assert _rls_visible_counts(
                 document_id, TEST_USERS["customer"]
             ) == (0, 0)
             assert _rls_visible_counts(
-                document_id, TEST_USERS["support_agent"]
+                document_id, TEST_USERS["demoted_agent"]
+            ) == (0, 0)
+            assert _rls_visible_counts(
+                document_id, TEST_USERS["admin"]
             ) == (1, chunk_count)
 
             response = _patch_document(admin_client, document_id, _PUBLIC_REQUEST)
             assert response.status_code == 200
 
             # After: public — both the document AND its chunks are
-            # visible to the same customer immediately.
+            # visible to the customer and the demoted agent immediately.
             assert _rls_visible_counts(
                 document_id, TEST_USERS["customer"]
             ) == (1, chunk_count)
             assert _rls_visible_counts(
-                document_id, TEST_USERS["support_agent"]
+                document_id, TEST_USERS["demoted_agent"]
+            ) == (1, chunk_count)
+            assert _rls_visible_counts(
+                document_id, TEST_USERS["admin"]
             ) == (1, chunk_count)
         finally:
             _delete_document(document_id)
@@ -787,22 +800,28 @@ class TestRlsImmediateEffect:
         assert chunk_count > 0
 
         try:
-            # Before: public — visible to a customer under RLS.
+            # Before: public — visible to a customer and the demoted agent.
             assert _rls_visible_counts(
                 document_id, TEST_USERS["customer"]
+            ) == (1, chunk_count)
+            assert _rls_visible_counts(
+                document_id, TEST_USERS["demoted_agent"]
             ) == (1, chunk_count)
 
             response = _patch_document(admin_client, document_id, _INTERNAL_REQUEST)
             assert response.status_code == 200
 
             # After: internal — the document AND its chunks are
-            # immediately hidden from the same customer, while staff
-            # visibility is preserved.
+            # immediately hidden from the customer and the demoted agent,
+            # while admin visibility is preserved.
             assert _rls_visible_counts(
                 document_id, TEST_USERS["customer"]
             ) == (0, 0)
             assert _rls_visible_counts(
-                document_id, TEST_USERS["support_agent"]
+                document_id, TEST_USERS["demoted_agent"]
+            ) == (0, 0)
+            assert _rls_visible_counts(
+                document_id, TEST_USERS["admin"]
             ) == (1, chunk_count)
         finally:
             _delete_document(document_id)

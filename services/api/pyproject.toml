@@ -31,6 +31,10 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "live_provider: opt-in acceptance with live Gemini and synthetic fixtures",
+    "isolated_rag_corpus: requires the fixture-only corpus on a disposable Supabase stack",
+]
 # Tests run against the local Supabase database by default (see tests/conftest.py).
 # The application .env (remote DATABASE_URL) is never used by pytest.
 # Override with TEST_DATABASE_URL if a dedicated test database is required.

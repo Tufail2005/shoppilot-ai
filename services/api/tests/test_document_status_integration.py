@@ -40,18 +40,19 @@ def _connect() -> psycopg.Connection:
 def _create_document() -> tuple[str, str]:
     """Insert one `processing` document; returns (id-as-str, path)."""
     storage_path = f"uploads/{uuid.uuid4()}.pdf"
+    document_id = str(uuid.uuid4())
 
     with _connect() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO public.documents (title, storage_path, visibility)
-                VALUES (%s, %s, 'internal')
-                RETURNING id
+                INSERT INTO public.documents (
+                    id, title, storage_path, visibility, ingestion_attempt, ingestion_expires_at
+                )
+                VALUES (%s, %s, %s, 'internal', %s, clock_timestamp() + interval '2 minutes')
                 """,
-                ("Status Integration Test", storage_path),
+                (document_id, "Status Integration Test", storage_path, document_id),
             )
-            document_id = str(cursor.fetchone()[0])
 
     return document_id, storage_path
 
@@ -100,6 +101,7 @@ def _run_repo_transition(cursor_call, document_id: str, **kwargs):
                     return await cursor_call(
                         cursor,
                         document_id=document_id,
+                        ingestion_attempt=document_id,
                         **kwargs,
                     )
         finally:
@@ -149,22 +151,21 @@ class TestGuardedTransitionsOnRealDatabase:
             message="The document chunks could not be stored",
         )
 
-        later = _run_repo_transition(
-            documents_repository.mark_document_ready,
-            document_row,
-        )
-
-        # Zero rows transitioned: the newer terminal status wins, no
-        # overwrite happened.
-        assert later is None
+        with pytest.raises(documents_repository.DocumentClaimLost):
+            _run_repo_transition(
+                documents_repository.finalize_document_ingestion,
+                document_row,
+                chunks=[(0, "fixture", [0.5] * 768)],
+            )
 
         row = _fetch_status(document_row)
         assert row["status"] == "failed"
 
     def test_failed_after_ready_is_a_conflict(self, document_row):
         _run_repo_transition(
-            documents_repository.mark_document_ready,
+            documents_repository.finalize_document_ingestion,
             document_row,
+            chunks=[(0, "fixture", [0.5] * 768)],
         )
 
         later = _run_repo_transition(
@@ -224,6 +225,8 @@ class TestFailureFieldsConstraint:
                         """
                         UPDATE public.documents
                         SET status = 'ready',
+                            ingestion_attempt = NULL,
+                            ingestion_expires_at = NULL,
                             failure_stage = 'storage_download',
                             failure_message = 'should never persist'
                         WHERE id = %s

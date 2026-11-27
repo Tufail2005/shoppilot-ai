@@ -11,7 +11,11 @@ persistence, message history, LangGraph, or tool logging here.
 from typing import Annotated
 
 from fastapi import APIRouter, Depends
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool
+from starlette.exceptions import HTTPException
 
 from app.auth import require_role
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
@@ -22,14 +26,44 @@ from app.services.embeddings import EmbeddingProvider
 from app.services.generation import GenerationProvider
 
 
+class RagQueryRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def sanitized_handler(request):
+            location = ["body"]
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                if any(
+                    error["loc"] == ("body", "query")
+                    for error in exc.errors()
+                ):
+                    location.append("query")
+            except HTTPException as exc:
+                if exc.status_code != 400 or not isinstance(exc.__cause__, UnicodeDecodeError):
+                    raise
+            return JSONResponse(
+                status_code=422,
+                content={"detail": [{
+                    "type": "invalid_rag_request",
+                    "loc": location,
+                    "msg": "Provide only a nonblank query of at most 3200 UTF-8 bytes.",
+                }]},
+            )
+
+        return sanitized_handler
+
+
 router = APIRouter(
     prefix="/rag",
     tags=["rag"],
+    route_class=RagQueryRoute,
 )
 
 # Module-level so tests can override the resolved user through
 # FastAPI's dependency_overrides without depending on the database.
-rag_access = require_role("customer", "support_agent", "admin")
+rag_access = require_role("customer", "admin")
 
 
 @router.post("/query", response_model=RagQueryOut)

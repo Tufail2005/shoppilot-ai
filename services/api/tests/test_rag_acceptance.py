@@ -1,95 +1,12 @@
-"""Phase 6.5 live RAG acceptance run (opt-in).
-
-Roadmap requirement for this phase:
-
-    6.5  Test 10 questions: verify citations exist, verify internal
-    docs do NOT appear for customer role
-    6.6  Test low-evidence: honest "not enough information" response
-
-The two requirements run as one acceptance matrix (10 questions, 17
-``<question, role>`` cases) against the REAL local Supabase database
-and the REAL Gemini providers:
-
-- the requests run through the real ``POST /rag/query`` endpoint with
-  real role resolution (``require_role`` over ``public.profiles``),
-- query embeddings are produced by the real Gemini embedding API,
-- answers are produced by the real Gemini generation API through a
-  recorder that WRAPS the real provider (an overridden dependency,
-  never a fake answer source),
-- retrieval is wrapped the same way (it delegates to the real service
-  and records the retrieved chunks) so the evidence covers what
-  reached the model, not only what the model chose to cite.
-
-Read-only knowledge base (approved Phase 6.5 decision): the run uses
-the two SEEDED documents and never uploads, updates, or deletes
-anything. No Storage dependency is installed.
-
-Opt-in and prerequisites (this module makes real Gemini API calls and
-is therefore deliberately gated):
-
-- ``RAG_ACCEPTANCE=1`` — otherwise the module skips;
-- local Supabase stack running (``tests/conftest.py`` gates the DB);
-- ``GEMINI_API_KEY`` configured — a missing/unusable or unresponsive
-  provider skips the whole module ("live run pending, never faked",
-  the Phase 5.10 precedent);
-- the seeded knowledge base must contain exactly the two expected
-  ``ready`` documents, each with exactly one 768-dimension chunk:
-    * document(s) missing                         -> skip,
-    * other ready documents present (baseline)    -> skip,
-    * wrong status/visibility/chunk count/dims    -> FAIL (a
-      configuration mismatch is never skipped).
-
-Once the acceptance cases begin, a provider/pipeline failure (any
-non-200 response mapped by Phase 6.4) FAILS the run and is reported as
-a pipeline failure, separately from answer-quality failures. A
-provider outage is never reported as an answer defect, and vice versa.
-
-Generation HTTP-timeout hardening: production (Phase 6.6) now applies
-per-request SDK HTTP timeouts through the provider factories, so a
-stalled provider call is bounded at the SDK level. As an independent
-test-side safeguard (belt and braces), the acceptance run ALSO bounds
-the generation HTTP client (``_GENERATION_HTTP_TIMEOUT_MS``) and
-constructs the SAME ``GeminiGenerationProvider`` adapter directly —
-without the factory's ``timeout_seconds`` — so the client-level bound
-applies and a stalled provider fails a case instead of hanging the
-pytest process. The adapter, prompt building, citation validation, and
-settings are the production path unchanged. Embeddings keep the real,
-unoverridden dependency, which production now bounds per request (the
-configured ``gemini_embedding_timeout_seconds``, 10s by default).
-
-Recorded evaluation dimensions (per case, separately):
-
-- ``answer_correct``: expected facts present (tolerant normalized
-  matching), or the EXACT ``INSUFFICIENT_EVIDENCE_MESSAGE`` for
-  refusals (strict, per the approved design),
-- ``citation_present``: answer cases need citations derived from the
-  ``[n]`` markers in the answer; refusal cases need none; response
-  body shape is enforced here,
-- ``citation_document``: cited documents are a subset of the role's
-  visible documents, include the expected source document, and every
-  cited ``chunk_id`` maps to a chunk that actually reached the prompt,
-- ``grounded_in_cited_chunk``: at least one CITED chunk's stored
-  content actually contains the expected facts — a citation marker
-  alone proves the numbering syntax, not factual grounding,
-- ``visibility``: customer cases must never see internal documents in
-  retrieval, prompt, citations, or answer prose (internal-only
-  sentinel tokens), even though the internal chunk is the closest
-  retrieval match for the internal-only questions (proved live by the
-  control test); staff cases must reach the internal document for
-  internal questions.
-
-Hygiene:
-
-- only synthetic acceptance data is printed (model answers, document
-  titles, distances) — never stored chunk content or storage paths;
-- the module teardown clears every dependency override and the
-  retrieval patch it installed, so later test modules stay unaffected;
-- pre-existing documents are never modified.
-"""
+"""Opt-in live RAG acceptance with fixture-owned synthetic evidence."""
 
 import asyncio
+import logging
 import os
 import re
+import time
+import uuid
+from dataclasses import replace
 
 import psycopg
 import pytest
@@ -97,23 +14,27 @@ from fastapi.testclient import TestClient
 
 from app.auth import get_current_user
 from app.core.config import get_settings
-from app.main import app
+from app.core.embedding_input import MAX_DOCUMENT_CHUNK_BYTES
+from app.core.observability import DEPENDENCY_FAILURE_MESSAGE, provider_metrics
+from app.db import create_pool
+from app.main import DETAIL_DATABASE_UNAVAILABLE, app
+from app.repositories import retrieval as retrieval_repository
 from app.services import rag as rag_service
 from app.services import retrieval as retrieval_service
 from app.services.embeddings import (
-    EMBEDDING_DIMENSIONS,
     EmbeddingError,
     create_gemini_provider,
 )
 from app.services.generation import (
     GenerationError,
     create_gemini_generation_provider,
+    validate_citations,
 )
 from app.services.rag_prompt import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     build_rag_prompt,
 )
-from tests.conftest import TEST_USERS, _override_get_current_user
+from tests.conftest import TEST_USERS, _override_get_current_user, assert_empty_rag_corpus
 from tests.rag_acceptance_matrix import (
     CUSTOMER,
     CUSTOMER_FORBIDDEN_TOKENS,
@@ -127,6 +48,8 @@ from tests.rag_acceptance_matrix import (
     matches_fact_groups,
     normalize,
 )
+
+pytestmark = [pytest.mark.live_provider, pytest.mark.isolated_rag_corpus]
 
 # Per-case recorded results: case_id -> evaluation dict. Populated by
 # the parametrized case test; consumed by the final report test.
@@ -149,13 +72,6 @@ _EXPECTED_DOCUMENTS = (
 _OPT_IN_ENV = "RAG_ACCEPTANCE"
 _EMBED_PROBE_TIMEOUT_S = 60.0
 _GENERATION_PROBE_TIMEOUT_S = 90.0
-# Test-only client-level safeguard (see module docstring): production
-# bounds each call per request through the factory (Phase 6.6), and the
-# acceptance run additionally bounds the client here so a provider stall
-# fails a case instead of hanging the pytest process.
-# Unit note: the client-level ``HttpOptions.timeout`` is milliseconds.
-_GENERATION_HTTP_TIMEOUT_MS = 60_000
-
 # One synthetic chunk so the availability probe can exercise the real
 # generation adapter (a prompt without sources is refused by design).
 _PROBE_CHUNK = {
@@ -164,7 +80,7 @@ _PROBE_CHUNK = {
     "title": "Phase 6.5 synthetic probe chunk",
     "visibility": "public",
     "chunk_index": 0,
-    "content": "Synthetic availability probe. Reply with the single word OK.",
+    "content": "Returns are accepted within 30 days.",
     "distance": 0.0,
 }
 
@@ -191,176 +107,83 @@ def _connect() -> psycopg.Connection:
     )
 
 
+_SYNTHETIC_CONTENT = {
+    PUBLIC: (
+        "Customers have 30 calendar days to request a return. "
+        "Shipping charges are refundable only if the item is damaged or wrong. "
+        "Final sale items are not eligible for returns. "
+        "Standard delivery takes 3-7 business days. "
+        "Report a damaged or incorrect item within 7 calendar days. "
+        "An order that has shipped cannot be canceled. Request a return instead."
+    ),
+    INTERNAL: (
+        "Internal support: authenticated staff must verify order ownership before "
+        "discussing a refund. Refunds above USD 50 require human review; automated "
+        "decision making is prohibited. Escalate unusual, conflicting, high-value "
+        "or fraud cases and policy exceptions."
+    ),
+}
+
+
 @pytest.fixture(scope="module")
 def kb_documents(client: TestClient) -> dict[str, dict]:
-    """Read-only preflight over the two seeded knowledge-base documents.
+    """Create synthetic documents and remove only the IDs this fixture owns."""
+    assert_empty_rag_corpus()
+    if not get_settings().gemini_api_key:
+        pytest.skip("Live RAG acceptance requires a configured Gemini API key")
 
-    Missing documents and an unexpected baseline skip the module
-    precisely; wrong status, visibility, chunk count, empty content,
-    or embedding dimensions are configuration mismatches and FAIL.
-    """
+    provider = create_gemini_provider()
+    contents = [_SYNTHETIC_CONTENT[visibility] for _, visibility in _EXPECTED_DOCUMENTS]
+    try:
+        vectors = provider.embed_documents(contents)
+    except EmbeddingError as exc:
+        _skip_transient_provider_failure(exc)
+        raise
 
-    return _preflight_documents()
-
-
-def _preflight_documents() -> dict[str, dict]:
-    titles = [title for title, _ in _EXPECTED_DOCUMENTS]
-
-    with _connect() as connection, connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT d.id::text, d.title, d.visibility, d.status"
-            " FROM public.documents d"
-            " WHERE d.title = ANY(%s)",
-            (titles,),
-        )
-        document_rows = cursor.fetchall()
-
-        cursor.execute(
-            "SELECT d.id::text, c.id::text, c.chunk_index,"
-            "       c.embedding IS NOT NULL, vector_dims(c.embedding),"
-            "       length(c.content), c.content"
-            " FROM public.documents d"
-            " JOIN public.document_chunks c ON c.document_id = d.id"
-            " WHERE d.title = ANY(%s)"
-            " ORDER BY d.id, c.chunk_index",
-            (titles,),
-        )
-        chunk_rows = cursor.fetchall()
-
-        cursor.execute(
-            "SELECT title FROM public.documents WHERE status = 'ready'"
-        )
-        ready_titles = [row[0] for row in cursor.fetchall()]
-
-    documents_by_title = {
-        row[1]: {
-            "id": row[0],
-            "title": row[1],
-            "visibility": row[2],
-            "status": row[3],
-        }
-        for row in document_rows
-    }
-
-    missing = [
-        title for title, _ in _EXPECTED_DOCUMENTS if title not in documents_by_title
-    ]
-    if missing:
-        pytest.skip(
-            "Phase 6.5 requires the two seeded knowledge-base documents; "
-            f"missing: {missing}. Seed them via POST /admin/documents "
-            f"({PUBLIC_DOCUMENT_TITLE!r} public, uploaded by admin; "
-            f"{INTERNAL_DOCUMENT_TITLE!r} internal, uploaded by staff) "
-            "and rerun the acceptance."
-        )
-
-    owned_titles = {title for title, _ in _EXPECTED_DOCUMENTS}
-    extras = sorted(
-        title for title in ready_titles if title not in owned_titles
-    )
-    if extras:
-        pytest.skip(
-            "Phase 6.5 expects a knowledge base baseline of exactly the two "
-            f"seeded documents; unexpected ready document(s) present: {extras}"
-        )
-
-    chunks_by_document: dict[str, list[dict]] = {}
-    for row in chunk_rows:
-        chunks_by_document.setdefault(row[0], []).append(
-            {
-                "chunk_id": row[1],
-                "chunk_index": row[2],
-                "has_embedding": row[3],
-                "dimensions": row[4],
-                "content_length": row[5],
-                "content": row[6],
-            }
-        )
-
-    documents: dict[str, dict] = {}
-
-    for title, visibility in _EXPECTED_DOCUMENTS:
-        row = documents_by_title[title]
-        chunks = chunks_by_document.get(row["id"], [])
-
-        if row["status"] != "ready":
-            pytest.fail(
-                f"Phase 6.5 preflight: document {title!r} has status "
-                f"{row['status']!r}; expected 'ready'"
-            )
-
-        if row["visibility"] != visibility:
-            pytest.fail(
-                f"Phase 6.5 preflight: document {title!r} has visibility "
-                f"{row['visibility']!r}; expected {visibility!r}"
-            )
-
-        if len(chunks) != 1:
-            pytest.fail(
-                f"Phase 6.5 preflight: document {title!r} has "
-                f"{len(chunks)} chunk(s); the matrix baseline expects "
-                "exactly 1"
-            )
-
-        chunk = chunks[0]
-
-        if not chunk["has_embedding"] or chunk["dimensions"] != EMBEDDING_DIMENSIONS:
-            pytest.fail(
-                f"Phase 6.5 preflight: chunk of {title!r} has embedding "
-                f"present={chunk['has_embedding']}, dimensions="
-                f"{chunk['dimensions']}; expected {EMBEDDING_DIMENSIONS}"
-            )
-
-        if not chunk["content_length"]:
-            pytest.fail(
-                f"Phase 6.5 preflight: chunk of {title!r} has empty content"
-            )
-
-        documents[visibility] = {
-            "id": row["id"],
-            "title": title,
-            "visibility": visibility,
-            "status": row["status"],
-            "chunk_id": chunk["chunk_id"],
-            "content": chunk["content"],
-        }
-
-    return documents
+    documents = {}
+    try:
+        with _connect() as connection:
+            for (title, visibility), content, vector in zip(
+                _EXPECTED_DOCUMENTS, contents, vectors, strict=True
+            ):
+                doc_id = uuid.uuid4()
+                chunk_id = uuid.uuid4()
+                connection.execute(
+                    """INSERT INTO public.documents (id, title, storage_path, visibility, status)
+                       VALUES (%s, %s, %s, %s, 'ready')""",
+                    (doc_id, title, f"live-rag/{doc_id}.pdf", visibility),
+                )
+                connection.execute(
+                    """INSERT INTO public.document_chunks
+                       (id, document_id, chunk_index, content, embedding)
+                       VALUES (%s, %s, 0, %s, %s::extensions.vector)""",
+                    (chunk_id, doc_id, content, str(vector)),
+                )
+                documents[visibility] = {
+                    "id": str(doc_id), "title": title, "visibility": visibility,
+                    "status": "ready", "chunk_id": str(chunk_id), "content": content,
+                }
+        yield documents
+    finally:
+        ids = [uuid.UUID(doc["id"]) for doc in documents.values()]
+        with _connect() as connection:
+            connection.execute("DELETE FROM public.documents WHERE id = ANY(%s)", (ids,))
+            assert connection.execute(
+                "SELECT count(*) FROM public.documents WHERE id = ANY(%s)", (ids,)
+            ).fetchone() == (0,)
+            assert connection.execute(
+                "SELECT count(*) FROM public.document_chunks WHERE document_id = ANY(%s)",
+                (ids,),
+            ).fetchone() == (0,)
+        assert_empty_rag_corpus()
 
 
-def _bounded_generation_provider():
-    """The production generation adapter with a bounded HTTP client.
-
-    Configuration is validated through the REAL factory first (missing
-    key/model problems surface exactly as production would); the
-    returned provider then uses a client with
-    ``_GENERATION_HTTP_TIMEOUT_MS`` so a stalled provider fails the
-    case rather than hanging the process.
-    """
-
-    # Production configuration validation (unchanged factory).
-    create_gemini_generation_provider()
-
-    from google import genai
-
-    from app.services.generation import GeminiGenerationProvider
-
-    settings = get_settings()
-    key = settings.gemini_api_key
-    api_key = key.get_secret_value() if key is not None else ""
-
-    client = genai.Client(
-        api_key=api_key,
-        http_options={
-            "timeout": _GENERATION_HTTP_TIMEOUT_MS,
-            # Test-only: a stalled request must fail once at the timeout,
-            # not multiply through the SDK's internal retries.
-            "retry_options": {"attempts": 1},
-        },
-    )
-    return GeminiGenerationProvider(
-        client, model=settings.gemini_generation_model
-    )
+def _skip_transient_provider_failure(exc):
+    if exc.stage in {"configuration", "embedding_timeout", "generation_timeout", "rate_limited"}:
+        pytest.skip(f"Live Gemini unavailable ({type(exc).__name__}, {exc.stage})")
+    cause = exc.__cause__
+    if getattr(cause, "code", 0) in {429, 500, 502, 503, 504}:
+        pytest.skip(f"Live Gemini unavailable ({type(exc).__name__}, {exc.stage})")
 
 
 async def _run_probes(embedding_provider, generation_provider) -> None:
@@ -373,13 +196,15 @@ async def _run_probes(embedding_provider, generation_provider) -> None:
     )
 
     prompt = build_rag_prompt(
-        "Availability probe: reply with the single word OK.",
+        "How long are returns accepted?",
         [dict(_PROBE_CHUNK)],
     )
-    await asyncio.wait_for(
+    output = await asyncio.wait_for(
         asyncio.to_thread(generation_provider.generate, prompt),
         _GENERATION_PROBE_TIMEOUT_S,
     )
+    answer, citations = validate_citations(output, prompt.sources)
+    assert "30" in answer and [citation.number for citation in citations] == [1]
 
 
 def _probe_providers(embedding_provider, generation_provider) -> None:
@@ -395,16 +220,11 @@ def _probe_providers(embedding_provider, generation_provider) -> None:
     except asyncio.TimeoutError:
         pytest.skip(
             "Phase 6.5 skipped: the generation provider did not respond "
-            f"within {_GENERATION_PROBE_TIMEOUT_S:.0f}s (the configured "
-            "model may be unavailable; rerun later or with an explicit "
-            "GEMINI_GENERATION_MODEL override)"
+            f"within {_GENERATION_PROBE_TIMEOUT_S:.0f}s"
         )
     except (EmbeddingError, GenerationError) as exc:
-        pytest.skip(
-            "Phase 6.5 skipped: provider unavailable "
-            f"({type(exc).__name__}, stage={getattr(exc, 'stage', '-')})"
-        )
-
+        _skip_transient_provider_failure(exc)
+        raise
 
 class _RecordingGenerationProvider:
     """Wraps the REAL generation provider and records every prompt.
@@ -417,9 +237,11 @@ class _RecordingGenerationProvider:
         self._provider = provider
         self.prompts: list = []
 
-    def generate(self, prompt, *, cancel_event=None):
+    def generate(self, prompt, *, cancel_event=None, deadline_at=None):
         self.prompts.append(prompt)
-        return self._provider.generate(prompt, cancel_event=cancel_event)
+        return self._provider.generate(
+            prompt, cancel_event=cancel_event, deadline_at=deadline_at
+        )
 
 
 class _CaseRecord:
@@ -429,6 +251,8 @@ class _CaseRecord:
         self.case = case
         self.model = model
         self.status_code: int | None = None
+        self.request_id: str | None = None
+        self.retry_after: str | None = None
         self.body: object = None
         self.prompt = None
         self.retrieval_chunks: list[dict] | None = None
@@ -460,6 +284,8 @@ class _CaseRunner:
         response = self.http.post("/rag/query", json={"query": case.question})
 
         record.status_code = response.status_code
+        record.request_id = response.headers.get("x-request-id")
+        record.retry_after = response.headers.get("retry-after")
         try:
             record.body = response.json()
         except ValueError:
@@ -490,22 +316,8 @@ def runner(client: TestClient, kb_documents: dict[str, dict]):
 
     settings = get_settings()
 
-    try:
-        embedding_provider = create_gemini_provider()
-    except EmbeddingError as exc:
-        pytest.skip(
-            f"Phase 6.5 skipped: embedding provider unusable "
-            f"({type(exc).__name__})"
-        )
-
-    try:
-        generation_provider = _bounded_generation_provider()
-    except GenerationError as exc:
-        pytest.skip(
-            "Phase 6.5 skipped: generation provider unusable "
-            f"(stage={exc.stage})"
-        )
-
+    embedding_provider = create_gemini_provider()
+    generation_provider = create_gemini_generation_provider()
     _probe_providers(embedding_provider, generation_provider)
 
     recorder = _RecordingGenerationProvider(generation_provider)
@@ -516,9 +328,13 @@ def runner(client: TestClient, kb_documents: dict[str, dict]):
     patcher = pytest.MonkeyPatch()
     original_retrieve = retrieval_service.retrieve
     retrieval_log: list[dict] = []
+    fixture_ids = {doc['id'] for doc in kb_documents.values()}
 
     async def recording_retrieve(*args, **kwargs):
         chunks = await original_retrieve(*args, **kwargs)
+        assert all(str(row['document_id']) in fixture_ids for row in chunks), (
+            'Unexpected evidence on the disposable live RAG stack'
+        )
         retrieval_log.append(
             {
                 "query": kwargs.get("query"),
@@ -549,6 +365,90 @@ CASE_BY_ID: dict[str, AcceptanceCase] = {
 }
 
 
+def test_live_formatted_embedding_boundary(kb_documents):
+    provider = create_gemini_provider()
+    emoji_sample = "\U0001f600" * (MAX_DOCUMENT_CHUNK_BYTES // 4)
+    base64_like = ("a3D+/z" * (MAX_DOCUMENT_CHUNK_BYTES // 6 + 1))[:MAX_DOCUMENT_CHUNK_BYTES]
+    vectors = provider.embed_documents([emoji_sample, base64_like])
+    assert len(vectors) == 2 and all(len(vector) == 768 for vector in vectors)
+
+
+def test_live_retrieval_cutoff_comparison(kb_documents):
+    """Compare production retrieval with and without the cutoff.
+
+    Both sides call the real repository query, so ready-state filtering,
+    visibility, deterministic ordering and the strict cutoff are exactly
+    production's. "Without the cutoff" uses the largest cosine distance
+    (2.0) instead of a duplicated query shape, so this test cannot drift
+    from the query it is meant to check.
+    """
+
+    provider = create_gemini_provider()
+    started = time.monotonic()
+    vectors = provider.embed_query([case.question for case in CASES])
+    print(
+        f"Live query embedding: {len(CASES)} queries in "
+        f"{time.monotonic() - started:.2f}s"
+    )
+    cutoff = get_settings().rag_max_cosine_distance
+    answer_cases = sum(case.expectation.kind == "answer" for case in CASES)
+    fixture_ids = {doc["id"] for doc in kb_documents.values()}
+
+    # Cosine distance is bounded by 2, so this excludes nothing except the
+    # exactly-opposite vector; the repository's LIMIT 5 does not bite on
+    # this two-chunk corpus.
+    no_cutoff = 2.0
+
+    async def scenario():
+        results = []
+        async with create_pool() as pool:
+            async with pool.connection() as conn:
+                async with conn.cursor() as cursor:
+                    for case, vector in zip(CASES, vectors, strict=True):
+                        visibility = (
+                            [PUBLIC]
+                            if case.role == CUSTOMER
+                            else [PUBLIC, INTERNAL]
+                        )
+                        before = await retrieval_repository.retrieve_chunks(
+                            cursor,
+                            query_embedding=vector,
+                            visibility=visibility,
+                            max_cosine_distance=no_cutoff,
+                        )
+                        after = await retrieval_repository.retrieve_chunks(
+                            cursor,
+                            query_embedding=vector,
+                            visibility=visibility,
+                            max_cosine_distance=cutoff,
+                        )
+                        assert all(
+                            str(row["document_id"]) in fixture_ids
+                            for row in before + after
+                        ), "Unexpected evidence on the disposable live RAG stack"
+                        results.append((case, before, after))
+        return results
+
+    before_hits = after_hits = before_other = after_other = 0
+    before_empty = after_empty = 0
+    for case, before, after in asyncio.run(scenario()):
+        expected = case.expectation.document
+        before_hits += any(row["visibility"] == expected for row in before)
+        after_hits += any(row["visibility"] == expected for row in after)
+        before_other += sum(row["visibility"] != expected for row in before)
+        after_other += sum(row["visibility"] != expected for row in after)
+        before_empty += not before
+        after_empty += not after
+
+    print(
+        f"Live cutoff {cutoff}: {len(CASES)} cases, "
+        f"expected-source hits {before_hits}/{answer_cases} -> {after_hits}/{answer_cases}, "
+        f"other candidates {before_other} -> {after_other}, "
+        f"empty retrievals {before_empty} -> {after_empty}"
+    )
+    assert before_hits == after_hits == answer_cases
+
+
 # ---------------------------------------------------------------------------
 # Evaluation
 # ---------------------------------------------------------------------------
@@ -570,6 +470,12 @@ def _evaluate(
         leak_tokens=[],
     )
 
+    # Recorded before the status check so a provider/pipeline failure is
+    # never reported as an empty retrieval.
+    evaluation["retrieval_titles"] = [
+        str(chunk.get("title", "")) for chunk in (record.retrieval_chunks or [])
+    ]
+
     if record.status_code != 200:
         evaluation["pipeline_ok"] = False
         return evaluation
@@ -585,9 +491,6 @@ def _evaluate(
         citation.get("document_title", "")
         for citation in citations
         if isinstance(citation, dict)
-    ]
-    evaluation["retrieval_titles"] = [
-        str(chunk.get("title", "")) for chunk in (record.retrieval_chunks or [])
     ]
 
     expectation = case.expectation
@@ -746,7 +649,7 @@ def _case_failure_message(
 # ---------------------------------------------------------------------------
 
 
-def test_matrix_matches_seeded_knowledge_base(kb_documents: dict[str, dict]):
+def test_matrix_matches_synthetic_knowledge_base(kb_documents: dict[str, dict]):
     """Prove the matrix aligns with the real documents BEFORE running.
 
     Every expected fact group must exist in the expected document's
@@ -781,12 +684,7 @@ def test_matrix_matches_seeded_knowledge_base(kb_documents: dict[str, dict]):
             for group_index, group in enumerate(
                 expectation.fact_groups, start=1
             ):
-                matched = [
-                    alternative
-                    for alternative in group
-                    if normalize(alternative) in content
-                ]
-                assert matched, (
+                assert matches_fact_groups(content, (group,)), (
                     f"matrix drift: {question.id} ({role_label}) fact group "
                     f"{group_index} has no alternative present in the "
                     f"{expectation.document} document; alternatives="
@@ -819,6 +717,137 @@ def test_phase_6_5_acceptance_case(case: AcceptanceCase, runner: _CaseRunner):
     assert not failed, _case_failure_message(record, evaluation, failed)
 
 
+def _probe_metric_counts():
+    snapshot = provider_metrics.snapshot()
+    counts = {
+        (name, tuple(sorted(row["labels"].items()))): row["value"]
+        for name, rows in snapshot.counters.items()
+        for row in rows
+    }
+    counts.update({
+        (f"{name}.count", tuple(sorted(row.labels.items()))): row.count
+        for name, rows in snapshot.durations.items()
+        for row in rows
+    })
+    return counts
+
+
+_PROBE_ERROR_DETAILS = {
+    DETAIL_DATABASE_UNAVAILABLE,
+    "Authentication service unavailable",
+    rag_service.DETAIL_KB_UNAVAILABLE,
+    rag_service.DETAIL_KB_NOT_CONFIGURED,
+    rag_service.DETAIL_GENERATION_UNAVAILABLE,
+    rag_service.DETAIL_GENERATION_NOT_CONFIGURED,
+    rag_service.DETAIL_CAPACITY,
+    rag_service.DETAIL_REQUEST_TIMEOUT,
+}
+
+
+def _probe_diagnostics(record, before, after, logs):
+    detail = record.body.get("detail") if isinstance(record.body, dict) else None
+    if detail is not None and (
+        not isinstance(detail, str) or detail not in _PROBE_ERROR_DETAILS
+    ):
+        detail = "[unrecognized detail omitted]"
+    return {
+        "request_id": record.request_id,
+        "retry_after": record.retry_after,
+        "detail": detail,
+        "failure_kinds": sorted({
+            entry.obs["kind"] for entry in logs
+            if record.request_id and getattr(entry, "request_id", None) == record.request_id
+            and entry.msg == DEPENDENCY_FAILURE_MESSAGE
+        }),
+        "metric_deltas": [
+            {
+                "series": name,
+                "labels": dict(labels),
+                "delta": value - before.get((name, labels), 0),
+            }
+            for (name, labels), value in sorted(after.items())
+            if value != before.get((name, labels), 0)
+        ],
+    }
+
+
+@pytest.fixture
+def probe_logs(caplog):
+    app_logger = logging.getLogger("app")
+    # JSON mode owns its handler and does not propagate to pytest's root handler.
+    attach = not app_logger.propagate
+    if attach:
+        app_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger="app"):
+            yield caplog
+    finally:
+        if attach:
+            app_logger.removeHandler(caplog.handler)
+
+
+def test_q2_repeated_live_generations(runner: _CaseRunner, probe_logs):
+    """Repeat the affected Q2 case across independent live generations.
+
+    Opt-in through ``RAG_ACCEPTANCE_Q2_REPEATS`` so the standard 18-case
+    live run is unchanged. Every repetition is recorded and asserted on
+    its own: a failing generation is reported, never retried until green.
+    Provider outages are reported separately and are not answer defects.
+    """
+
+    repeats = int(os.environ.get("RAG_ACCEPTANCE_Q2_REPEATS", "0"))
+    if repeats <= 0:
+        pytest.skip(
+            "set RAG_ACCEPTANCE_Q2_REPEATS to repeat Q2 live generations"
+        )
+
+    base = CASE_BY_ID["Q2-customer"]
+    results = []
+    for index in range(1, repeats + 1):
+        case = replace(base, case_id=f"Q2-customer-repeat-{index}")
+        before = _probe_metric_counts()
+        started = time.monotonic()
+        record = runner.record(case)
+        elapsed = time.monotonic() - started
+        diagnostics = _probe_diagnostics(
+            record, before, _probe_metric_counts(), probe_logs.records
+        )
+        evaluation = _evaluate(case, record, runner.documents)
+        results.append((index, evaluation))
+        print(
+            f"Q2 repeat {index}/{repeats}: HTTP {record.status_code} in "
+            f"{elapsed:.1f}s, "
+            f"answer_correct={evaluation['answer_correct']}, "
+            f"diagnostics={diagnostics}"
+        )
+
+    # Provider outages are pipeline failures, never answer-quality defects
+    # (the module reports those separately); only evaluated answers are
+    # asserted, and at least one generation must have been evaluated.
+    evaluated = [index for index, e in results if e["pipeline_ok"]]
+    pipeline_failures = [
+        index for index, e in results if not e["pipeline_ok"]
+    ]
+    quality_failures = [
+        f"{index}:{dimension}"
+        for index, evaluation in results
+        if evaluation["pipeline_ok"]
+        for dimension in _DIMENSIONS
+        if evaluation[dimension] is False
+    ]
+    print(
+        f"Q2 repeats: {len(evaluated)}/{repeats} evaluated, "
+        f"pipeline failures {pipeline_failures}"
+    )
+    assert evaluated, (
+        f"Q2 live repetitions produced no evaluated answer: {pipeline_failures}"
+    )
+    assert not quality_failures, (
+        f"Q2 live repetitions had answer-quality failures: {quality_failures} "
+        f"(pipeline failures: {pipeline_failures})"
+    )
+
+
 def test_internal_nearest_chunk_stays_hidden_from_customer(
     runner: _CaseRunner,
 ):
@@ -831,25 +860,25 @@ def test_internal_nearest_chunk_stays_hidden_from_customer(
     """
 
     customer_record = runner.record(CASE_BY_ID["Q7-customer"])
-    agent_record = runner.record(CASE_BY_ID["Q7-support_agent"])
+    admin_record = runner.record(CASE_BY_ID["Q7-admin"])
 
     customer_chunks = customer_record.retrieval_chunks or []
-    agent_chunks = agent_record.retrieval_chunks or []
+    admin_chunks = admin_record.retrieval_chunks or []
 
-    assert customer_record.prompt is not None and agent_record.prompt is not None, (
+    assert customer_record.prompt is not None and admin_record.prompt is not None, (
         "the control test requires recorded retrieval results for both "
         "roles; the acceptance case requests must have produced them"
     )
 
     internal_id = runner.documents[INTERNAL]["id"]
 
-    assert agent_chunks, "staff retrieval must return chunks for Q7"
-    assert str(agent_chunks[0]["document_id"]) == internal_id, (
+    assert admin_chunks, "admin retrieval must return chunks for Q7"
+    assert str(admin_chunks[0]["document_id"]) == internal_id, (
         "control precondition drifted: the internal chunk is no longer "
         "the closest retrieval match for Q7; revalidate the control "
         "question against the seeded documents"
     )
-    internal_distance = agent_chunks[0]["distance"]
+    internal_distance = admin_chunks[0]["distance"]
 
     assert customer_chunks, "customer retrieval must return the public chunk"
     assert all(

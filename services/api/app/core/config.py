@@ -2,7 +2,14 @@ from functools import lru_cache
 import math
 from typing import Literal
 
-from pydantic import AnyHttpUrl, PostgresDsn, SecretStr, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -77,6 +84,7 @@ class Settings(BaseSettings):
     gemini_embedding_timeout_seconds: float = 10.0
     gemini_generation_timeout_seconds: float = 30.0
     rag_request_deadline_seconds: float = 60.0
+    rag_max_cosine_distance: float = Field(default=1.0, gt=0, le=2, allow_inf_nan=False)
 
     # Provider concurrency limits, wait times, and retry settings.
     # Embedding calls share one concurrency limit across queries and ingestion.
@@ -88,6 +96,63 @@ class Settings(BaseSettings):
     gemini_retry_max_attempts: int = 2
     gemini_retry_initial_delay_seconds: float = 0.25
     gemini_retry_window_seconds: float = 3.0
+
+    # Phase 6.11: database pool reliability. Every value is per process.
+    # The statement timeout is a user-settable GUC; the least-privilege
+    # `shoppilot_api` role needs no extra grant to set it.
+    db_pool_min_size: int = 1
+    db_pool_max_size: int = 10
+    db_pool_timeout_seconds: float = 5.0
+    db_pool_max_waiting: int = 32
+    db_connect_timeout_seconds: int = 5
+    db_statement_timeout_ms: int = 10_000
+    db_pool_max_lifetime_seconds: float = 1_800.0
+    db_pool_max_idle_seconds: float = 300.0
+    db_pool_open_timeout_seconds: float = 10.0
+
+    # Phase 6.11: bounded authentication execution. The transport timeout
+    # is applied to the Supabase Auth httpx client itself, not only to the
+    # coroutine awaiting it.
+    auth_verification_timeout_seconds: float = 8.0
+    auth_transport_timeout_seconds: float = 5.0
+    auth_verification_max_concurrency: int = 4
+    auth_admission_wait_seconds: float = 2.0
+    auth_max_waiting: int = 16
+
+    # Phase 6.11: bounded PDF extraction/chunking CPU work. Admission is
+    # bounded like the provider limits: workers, waiters, and wait time.
+    ingestion_cpu_max_concurrency: int = 2
+    ingestion_cpu_admission_wait_seconds: float = 30.0
+    ingestion_cpu_max_waiting: int = 16
+
+    # Phase 6.12: document ingestion claims and stale recovery.
+    #
+    # The lease is the durable "this attempt still owns the row" signal,
+    # written and judged on the database clock. A live ingestion renews
+    # it; nothing else can. It is a bounded ownership declaration, NOT a
+    # perfect crashed-vs-active detector: a database outage longer than
+    # the lease can let recovery fail a genuinely active attempt.
+    ingestion_claim_lease_seconds: float = 120.0
+    ingestion_lease_renewal_interval_seconds: float = 40.0
+    # Periodic recovery is a maintenance task, not a job queue: it only
+    # marks abandoned attempts failed. `skip` never touches claim-less
+    # (pre-6.12) `processing` rows, which is the explicit legacy switch.
+    ingestion_recovery_enabled: bool = True
+    ingestion_recovery_interval_seconds: float = 60.0
+    ingestion_recovery_batch_size: int = 100
+    ingestion_recovery_max_ticks_per_run: int = 5
+    ingestion_legacy_processing_policy: Literal["recover", "skip"] = "recover"
+    ingestion_legacy_processing_grace_seconds: float = Field(360.0, ge=0, le=86_400)
+
+    # Phase 6.12: bounded Storage I/O admission for uploads and downloads.
+    storage_io_max_concurrency: int = 2
+    storage_io_max_waiting: int = 8
+    storage_io_admission_wait_seconds: float = 10.0
+
+    # Phase 6.12: bounded, deduplicated Storage cleanup ownership.
+    document_cleanup_max_concurrency: int = 2
+    document_cleanup_max_outstanding: int = 16
+    document_cleanup_shutdown_grace_seconds: float = 5.0
 
     @field_validator(
         "gemini_embedding_timeout_seconds",
@@ -135,6 +200,209 @@ class Settings(BaseSettings):
 
         return coerce_timeout_seconds(value, name=info.field_name)
 
+    @field_validator(
+        "db_pool_min_size",
+        "db_pool_max_size",
+        "db_connect_timeout_seconds",
+        "auth_verification_max_concurrency",
+        "ingestion_cpu_max_concurrency",
+        mode="before",
+    )
+    @classmethod
+    def _validate_db_positive_int(cls, value: object, info) -> int:
+        maximum = {
+            "db_pool_min_size": 64,
+            "db_pool_max_size": 64,
+            "db_connect_timeout_seconds": 60,
+            "auth_verification_max_concurrency": 32,
+            "ingestion_cpu_max_concurrency": 8,
+        }[info.field_name]
+
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=1,
+            maximum=maximum,
+        )
+
+    @field_validator("db_pool_max_waiting", "auth_max_waiting", "ingestion_cpu_max_waiting", mode="before")
+    @classmethod
+    def _validate_max_waiting(cls, value: object, info) -> int:
+        # For psycopg 0 means unbounded; for BoundedExecutor it means no
+        # waiting. Both are valid rollback switches.
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=0,
+            maximum=1024,
+        )
+
+    @field_validator("db_statement_timeout_ms", mode="before")
+    @classmethod
+    def _validate_db_statement_timeout(cls, value: object, info) -> int:
+        # 0 disables the statement timeout (documented rollback switch).
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=0,
+            maximum=300_000,
+        )
+
+    @field_validator(
+        "db_pool_timeout_seconds",
+        "db_pool_max_lifetime_seconds",
+        "db_pool_max_idle_seconds",
+        "db_pool_open_timeout_seconds",
+        "auth_verification_timeout_seconds",
+        "auth_transport_timeout_seconds",
+        "auth_admission_wait_seconds",
+        "ingestion_cpu_admission_wait_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _validate_db_seconds_field(cls, value: object, info) -> float:
+        from app.core.provider_timeouts import coerce_timeout_seconds
+
+        numeric = coerce_timeout_seconds(value, name=info.field_name)
+
+        minimum, maximum = {
+            "db_pool_timeout_seconds": (0.1, 60.0),
+            "db_pool_max_lifetime_seconds": (60.0, 86_400.0),
+            "db_pool_max_idle_seconds": (30.0, 86_400.0),
+            "db_pool_open_timeout_seconds": (0.1, 120.0),
+            "auth_verification_timeout_seconds": (0.1, 30.0),
+            "auth_transport_timeout_seconds": (0.1, 30.0),
+            "auth_admission_wait_seconds": (0.1, 30.0),
+            "ingestion_cpu_admission_wait_seconds": (0.1, 120.0),
+        }[info.field_name]
+
+        if numeric < minimum:
+            raise ValueError(
+                f"{info.field_name} must be at least {minimum} seconds"
+            )
+
+        if numeric > maximum:
+            raise ValueError(
+                f"{info.field_name} must be at most {maximum} seconds"
+            )
+
+        return numeric
+
+    @field_validator(
+        "ingestion_claim_lease_seconds",
+        "ingestion_lease_renewal_interval_seconds",
+        "ingestion_recovery_interval_seconds",
+        "storage_io_admission_wait_seconds",
+        "document_cleanup_shutdown_grace_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _validate_phase_6_12_seconds(cls, value: object, info) -> float:
+        from app.core.provider_timeouts import coerce_timeout_seconds
+
+        numeric = coerce_timeout_seconds(value, name=info.field_name)
+
+        minimum, maximum = {
+            "ingestion_claim_lease_seconds": (30.0, 3_600.0),
+            "ingestion_lease_renewal_interval_seconds": (5.0, 1_200.0),
+            "ingestion_recovery_interval_seconds": (10.0, 3_600.0),
+            "storage_io_admission_wait_seconds": (0.1, 120.0),
+            "document_cleanup_shutdown_grace_seconds": (1.0, 60.0),
+        }[info.field_name]
+
+        if numeric < minimum:
+            raise ValueError(
+                f"{info.field_name} must be at least {minimum} seconds"
+            )
+
+        if numeric > maximum:
+            raise ValueError(
+                f"{info.field_name} must be at most {maximum} seconds"
+            )
+
+        return numeric
+
+    @field_validator("ingestion_legacy_processing_grace_seconds", mode="before")
+    @classmethod
+    def _validate_legacy_grace(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Legacy processing grace must be a number of seconds")
+        return value
+
+    @field_validator(
+        "ingestion_recovery_batch_size",
+        "ingestion_recovery_max_ticks_per_run",
+        "storage_io_max_concurrency",
+        "document_cleanup_max_concurrency",
+        mode="before",
+    )
+    @classmethod
+    def _validate_phase_6_12_positive_int(cls, value: object, info) -> int:
+        maximum = {
+            "ingestion_recovery_batch_size": 1_000,
+            "ingestion_recovery_max_ticks_per_run": 50,
+            "storage_io_max_concurrency": 8,
+            "document_cleanup_max_concurrency": 8,
+        }[info.field_name]
+
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=1,
+            maximum=maximum,
+        )
+
+    @field_validator(
+        "storage_io_max_waiting",
+        "document_cleanup_max_outstanding",
+        mode="before",
+    )
+    @classmethod
+    def _validate_phase_6_12_waiting(cls, value: object, info) -> int:
+        maximum = {
+            "storage_io_max_waiting": 64,
+            "document_cleanup_max_outstanding": 256,
+        }[info.field_name]
+
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=0,
+            maximum=maximum,
+        )
+
+    @model_validator(mode="after")
+    def _validate_pool_size_relationship(self) -> "Settings":
+        if self.db_pool_min_size > self.db_pool_max_size:
+            raise ValueError(
+                "db_pool_min_size must be at most db_pool_max_size"
+            )
+
+        # The coroutine deadline must cover admission plus the transport
+        # timeout; otherwise the transport bound would be unreachable.
+        if (
+            self.auth_verification_timeout_seconds
+            < self.auth_admission_wait_seconds + self.auth_transport_timeout_seconds
+        ):
+            raise ValueError(
+                "auth_verification_timeout_seconds must be at least "
+                "auth_admission_wait_seconds + auth_transport_timeout_seconds"
+            )
+
+        # Phase 6.12: at least two renewal opportunities must fit inside
+        # one lease, otherwise a healthy ingestion can expire between
+        # renewals.
+        if (
+            self.ingestion_lease_renewal_interval_seconds * 2
+            > self.ingestion_claim_lease_seconds
+        ):
+            raise ValueError(
+                "ingestion_lease_renewal_interval_seconds must be at most "
+                "half of ingestion_claim_lease_seconds"
+            )
+
+        return self
+
     # Authentication uses Supabase claims; no local JWKS URL is needed.
 
     model_config = SettingsConfigDict(
@@ -148,6 +416,32 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def validate_provider_budget(settings: Settings) -> None:
+    """Validate the configured provider budget at application startup.
+
+    This is configuration validation, not a runtime deadline guarantee:
+    the RAG pipeline and the provider adapters enforce the absolute
+    deadline independently. The formula is deliberately conservative and
+    counts one retry window per provider plus both admission waits.
+    """
+    provider_budget = (
+        settings.gemini_embedding_timeout_seconds
+        + settings.gemini_generation_timeout_seconds
+        + 2 * settings.gemini_retry_window_seconds
+        + 2 * settings.rag_provider_concurrency_wait_seconds
+    )
+
+    if provider_budget >= settings.rag_request_deadline_seconds:
+        raise ValueError(
+            "The configured provider budget must be less than "
+            "rag_request_deadline_seconds: "
+            "gemini_embedding_timeout_seconds + "
+            "gemini_generation_timeout_seconds + "
+            "2 * gemini_retry_window_seconds + "
+            "2 * rag_provider_concurrency_wait_seconds"
+        )
 
 
 settings = get_settings()

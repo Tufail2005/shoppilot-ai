@@ -46,6 +46,15 @@ KIND_RATE_LIMITED = "rate_limited"
 KIND_TRANSIENT = "transient"
 KIND_FATAL = "fatal"
 
+# The google-genai SDK has two retry layers that disagree about the
+# meaning of ``HttpRetryOptions.attempts``. The models path treats it as
+# the maximum number of attempts (0 and 1 both mean one attempt, and the
+# client coerces 0 to 1). The interactions path treats it as the retry
+# count (1 means two attempts). A negative value is the only value that
+# yields exactly one attempt on both paths, so the application retry
+# policy remains the single retry authority.
+SDK_RETRY_ATTEMPTS_DISABLED = -1
+
 # Customer-facing Retry-After bounds (seconds).
 RETRY_AFTER_MIN_SECONDS = 1
 RETRY_AFTER_MAX_SECONDS = 60
@@ -304,6 +313,11 @@ def retry_after_seconds(exc: BaseException) -> float | None:
     headers = getattr(response, "headers", None)
 
     if headers is None:
+        # The google-genai interactions error hierarchy exposes
+        # ``headers`` directly and has no ``response`` attribute.
+        headers = getattr(exc, "headers", None)
+
+    if headers is None:
         return None
 
     try:
@@ -402,6 +416,9 @@ def provider_outcome_of(exc: BaseException) -> str:
 
     cause = exc.__cause__
 
+    if isinstance(cause, ProviderCallError):
+        return _KIND_TO_OUTCOME.get(cause.kind, "unexpected")
+
     if cause is not None:
         kind = classify_provider_error(cause)
 
@@ -412,6 +429,17 @@ def provider_outcome_of(exc: BaseException) -> str:
         return _STAGE_TO_OUTCOME.get(exc.stage, "unexpected")
 
     return "unexpected"
+
+
+def provider_failure_kind(exc: BaseException) -> str:
+    """Diagnostic category, independent of retry policy and public detail."""
+    outcome = provider_outcome_of(exc)
+    httpx = _httpx_module()
+    if outcome != "rate_limited" and httpx is not None and any(
+        isinstance(error, httpx.TransportError) for error in _exception_chain(exc)
+    ):
+        return "provider_transport"
+    return f"provider_{outcome}"
 
 
 def _backoff_delay(
@@ -501,6 +529,7 @@ def call_with_retries(
     *,
     policy: RetryPolicy,
     cancel_event=None,
+    deadline_at: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     rand: Callable[[], float] = random.random,
@@ -516,6 +545,11 @@ def call_with_retries(
     ``operation`` (keyword-only, Phase 6.8) labels the logical caller
     path for the retry metrics and defaults to ``unattributed`` so
     pre-6.8 call sites keep working unchanged.
+
+    ``deadline_at`` (Phase 6.11) is an absolute monotonic instant shared
+    with the whole-request deadline. No attempt starts at or after it,
+    and no backoff may carry the call past it. The adapters cap each
+    SDK attempt's transport timeout at the remaining budget.
 
     Metrics semantics:
 
@@ -546,11 +580,19 @@ def call_with_retries(
             raise ProviderCallAborted(
                 "provider call was cancelled before an attempt")
 
+        if deadline_at is not None and clock() >= deadline_at:
+            # The whole-request budget is spent: starting an attempt now
+            # could only overrun it.
+            raise ProviderCallError(
+                KIND_TIMEOUT,
+                attempts=attempts,
+            )
+
         attempts += 1
 
         try:
             value = attempt()
-        except ProviderCallAborted:
+        except (ProviderCallAborted, ProviderCallError):
             raise
         except Exception as exc:
             kind = classify_provider_error(exc)
@@ -593,6 +635,15 @@ def call_with_retries(
             elapsed = clock() - started_at
 
             if elapsed + delay >= policy.retry_window_seconds:
+                _record_exhausted(operation, kind, attempts)
+                raise ProviderCallError(
+                    kind,
+                    attempts=attempts,
+                    retry_after_seconds=hint,
+                ) from exc
+
+            if deadline_at is not None and clock() + delay >= deadline_at:
+                # The retry could not complete inside the request budget.
                 _record_exhausted(operation, kind, attempts)
                 raise ProviderCallError(
                     kind,

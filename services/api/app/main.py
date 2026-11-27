@@ -1,34 +1,110 @@
-from contextlib import asynccontextmanager
+import asyncio
+import logging
+from contextlib import aclosing, asynccontextmanager
 
+import psycopg
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
-from app.auth import get_current_user
-from app.core.config import settings
-from app.core.observability import CorrelationMiddleware, configure_logging
-from app.core.provider_concurrency import ProviderLimiters
-from app.db import init_db
+from app.auth import close_auth_executor, get_current_user, start_auth_executor
+from app.core.config import settings, validate_provider_budget
+from app.core.observability import (
+    CorrelationMiddleware,
+    configure_logging,
+    log_dependency_failure,
+)
+from app.core.provider_concurrency import ProviderLimiters, SHUTDOWN_GRACE_SECONDS
+from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
 from app.routers import admin, orders, products, rag, tickets
+from app.services.document_cleanup import get_cleanup_manager, reset_cleanup_manager
+from app.services.document_recovery import (
+    start_document_recovery,
+    stop_document_recovery,
+)
+from app.services.documents import aclose_document_cancellation
+from app.services.ingestion import close_cpu_executor, start_cpu_executor
+from app.storage import (
+    close_cleanup_executor,
+    close_upload_executor,
+    start_storage_executors,
+)
+
+
+logger = logging.getLogger(__name__)
 
 # Phase 6.8 (steps 1-2): activate the logging mode once, before the app
 # exists. "text" (the default) is a no-op, so this line cannot change
 # any pre-existing behavior.
 configure_logging(settings.log_format)
 
+# Phase 6.11: one sanitized database failure response for every
+# pool/connection/statement failure. Never echo SQL, DSN, host, role, or
+# driver text.
+DETAIL_DATABASE_UNAVAILABLE = "Database temporarily unavailable"
+_DATABASE_RETRY_AFTER = {"Retry-After": "1"}
+
+
+def _database_unavailable(exc: Exception) -> JSONResponse:
+    if isinstance(exc, (PoolTimeout, TooManyRequests)):
+        kind = "database_pool_exhausted"
+    elif isinstance(exc, PoolClosed):
+        kind = "database_pool_closed"
+    elif isinstance(exc, psycopg.errors.QueryCanceled):
+        kind = "database_statement_cancelled"
+    else:
+        kind = "database_unavailable"
+    log_dependency_failure(logger, kind, exc)
+
+    return JSONResponse(
+        status_code=503,
+        content={"detail": DETAIL_DATABASE_UNAVAILABLE},
+        headers=_DATABASE_RETRY_AFTER,
+    )
+
+
+async def _database_capacity_handler(request, exc):
+    return _database_unavailable(exc)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_provider_budget(settings)
+
     limiters = ProviderLimiters.from_settings(settings)
     app.state.provider_limiters = limiters
 
-    async for _ in init_db(app):
+    async with aclosing(init_db(app)) as database:
+        await anext(database)
         try:
+            start_auth_executor()
+            start_cpu_executor()
+            start_storage_executors()
+            reset_cleanup_manager()
+            await start_document_recovery(app.state.db)
             yield
         finally:
-            # Close admissions before the connection pool: waiting
-            # callers get a sanitized 503 and in-flight worker threads
-            # get a bounded grace period. Worker threads never use the
-            # pool, but this keeps the teardown order deterministic.
-            await limiters.aclose()
+            # Phase 6.12 shutdown order. Each step is bounded and none
+            # claims completion it did not observe.
+            #
+            # Refuse uploads/downloads before draining owned cleanup.
+            await close_upload_executor()
+            # 2. Stop the periodic recovery loop so no new database work
+            #    starts while the pool is still open.
+            await stop_document_recovery(grace=SHUTDOWN_GRACE_SECONDS)
+            # 3. Drain cancellation markers (short, fenced DB writes).
+            await aclose_document_cancellation(grace=SHUTDOWN_GRACE_SECONDS)
+            # 4. Let cleanup operations this process already owns finish.
+            #    The cleanup executor stays OPEN for that drain, and is
+            #    closed only afterwards.
+            await get_cleanup_manager().aclose(
+                grace=settings.document_cleanup_shutdown_grace_seconds
+            )
+            await close_cleanup_executor()
+            await asyncio.gather(
+                limiters.aclose(), close_auth_executor(), close_cpu_executor()
+            )
 
 
 app = FastAPI(
@@ -36,6 +112,12 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+app.add_exception_handler(PoolTimeout, _database_capacity_handler)
+app.add_exception_handler(TooManyRequests, _database_capacity_handler)
+app.add_exception_handler(PoolClosed, _database_capacity_handler)
+app.add_exception_handler(psycopg.errors.QueryCanceled, _database_capacity_handler)
+app.add_exception_handler(psycopg.OperationalError, _database_capacity_handler)
 
 
 app.add_middleware(
@@ -48,10 +130,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Phase 6.8 (steps 1-2): pure ASGI correlation middleware. Added after
-# CORS so it sits outside it on the middleware stack (a pure ASGI
-# middleware awaits the downstream app in the same task, so the
-# request ID covers every dependency and service below it).
+
+
 app.add_middleware(CorrelationMiddleware)
 
 app.include_router(products.router)
@@ -81,6 +161,8 @@ async def database_health():
             "database": "connected",
         }
 
+    except DATABASE_UNAVAILABLE_ERRORS:
+        raise
     except Exception as exc:
         raise HTTPException(
             status_code=503,
@@ -91,5 +173,3 @@ async def database_health():
 @app.get("/auth/me")
 async def auth_me(user=Depends(get_current_user)):
     return user
-
-

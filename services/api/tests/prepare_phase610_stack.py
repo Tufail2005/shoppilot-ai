@@ -1,0 +1,308 @@
+"""Prepare and check a disposable Phase 6.10 verification database."""
+
+import argparse
+import json
+import os
+import re
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from psycopg import connect, errors, sql
+
+
+LEGACY_USERS = (
+    ("7a23da22-763c-4d79-a03d-70d044c44f38", "agenttest@gmail.com", "Agent Test"),
+    ("d7cc6c41-6dee-4ae0-a9a1-e1997c2ac6fe", "bob@gmail.com", "Bob Smith"),
+)
+CLAIM_COLUMNS = ("ingestion_attempt", "ingestion_expires_at")
+
+
+def privilege_snapshot(conn):
+    columns = conn.execute(
+        """
+        SELECT grantor, grantee, table_name, column_name, privilege_type, is_grantable
+        FROM information_schema.column_privileges WHERE table_schema = 'public'
+        ORDER BY 1, 2, 3, 4, 5, 6
+        """
+    ).fetchall()
+    boundaries = {}
+    for name, query in {
+        "tables": "SELECT * FROM information_schema.table_privileges WHERE table_schema = 'public'",
+        "routines": "SELECT * FROM information_schema.routine_privileges WHERE routine_schema IN ('public', 'private')",
+        "rls": "SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class "
+               "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')",
+        "policies": "SELECT * FROM pg_policies WHERE schemaname = 'public'",
+        "schema": "SELECT nspname, nspacl::text FROM pg_namespace WHERE nspname IN ('public', 'private')",
+        "defaults": "SELECT * FROM pg_default_acl",
+        "memberships": "SELECT * FROM pg_auth_members",
+        "roles": "SELECT * FROM pg_roles",
+    }.items():
+        boundaries[name] = conn.execute(
+            "SELECT to_jsonb(q)::text FROM (" + query + ") q ORDER BY 1"
+        ).fetchall()
+    return {"columns": columns, **boundaries}
+
+
+def document_snapshot(conn):
+    return conn.execute(
+        """
+        SELECT (to_jsonb(d) - ARRAY['ingestion_attempt', 'ingestion_expires_at'])::text,
+               to_jsonb(c)::text
+        FROM public.documents d JOIN public.document_chunks c ON c.document_id = d.id
+        ORDER BY d.id, c.id
+        """
+    ).fetchall()
+
+
+def before_claims(conn, snapshot_path):
+    with conn.transaction():
+        assert conn.execute("SELECT count(*) FROM public.documents").fetchone() == (0,)
+        conn.execute(
+            """
+            INSERT INTO public.documents (title, storage_path, visibility, status, failure_stage, failure_message)
+            VALUES ('Legacy processing', 'uploads/phase612-processing.pdf', 'internal', 'processing', NULL, NULL),
+                   ('Legacy ready', 'uploads/phase612-ready.pdf', 'public', 'ready', NULL, NULL),
+                   ('Legacy failed', 'uploads/phase612-failed.pdf', 'internal', 'failed', 'unexpected', 'fixture')
+            """
+        )
+        conn.execute(
+            "INSERT INTO public.document_chunks (document_id, content, chunk_index) "
+            "SELECT id, title, 0 FROM public.documents"
+        )
+        snapshot_path.write_text(json.dumps({
+            "privileges": privilege_snapshot(conn), "documents": document_snapshot(conn)
+        }), encoding="utf-8")
+
+
+def check_claim_schema(conn):
+    rows = conn.execute(
+        """
+        SELECT column_name, udt_name, is_nullable, column_default
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'documents'
+          AND column_name = ANY(%s)
+        ORDER BY column_name
+        """,
+        (list(CLAIM_COLUMNS),),
+    ).fetchall()
+    assert rows == [
+        ("ingestion_attempt", "uuid", "YES", None),
+        ("ingestion_expires_at", "timestamptz", "YES", None),
+    ], rows
+    with conn.transaction(force_rollback=True):
+        document_id = conn.execute(
+            "INSERT INTO public.documents (title, storage_path) "
+            "VALUES ('Constraint probe', 'uploads/phase612-probe.pdf') RETURNING id"
+        ).fetchone()[0]
+        for fields, constraint in (
+            ("ingestion_attempt = gen_random_uuid()", "documents_claim_fields_paired"),
+            ("ingestion_expires_at = clock_timestamp()", "documents_claim_fields_paired"),
+            ("status = 'ready', ingestion_attempt = gen_random_uuid(), "
+             "ingestion_expires_at = clock_timestamp()", "documents_terminal_has_no_claim"),
+            ("status = 'failed', ingestion_attempt = gen_random_uuid(), "
+             "ingestion_expires_at = clock_timestamp()", "documents_terminal_has_no_claim"),
+        ):
+            try:
+                with conn.transaction():
+                    conn.execute("UPDATE public.documents SET " + fields + " WHERE id = %s", (document_id,))
+            except errors.CheckViolation as exc:
+                assert exc.diag.constraint_name == constraint
+            else:
+                raise AssertionError(f"{constraint} allowed invalid values")
+
+
+def after_claims(conn, snapshot_path):
+    check_claim_schema(conn)
+    before = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert [list(row) for row in document_snapshot(conn)] == before["documents"]
+    assert conn.execute(
+        "SELECT count(*) FROM public.documents "
+        "WHERE ingestion_attempt IS NOT NULL OR ingestion_expires_at IS NOT NULL"
+    ).fetchone() == (0,)
+
+    after = privilege_snapshot(conn)
+    old_columns = {tuple(row) for row in before["privileges"].pop("columns")}
+    new_columns = set(after.pop("columns"))
+    expected = {
+        (grantor, grantee, table, claim, privilege, grantable)
+        for grantor, grantee, table, column, privilege, grantable in old_columns
+        if table == "documents" and column == "title"
+        for claim in CLAIM_COLUMNS
+    }
+    # Phase 6.13 adds one read-only table grant. information_schema
+    # expands a table grant into one column-privilege row per column.
+    order_item_columns = [
+        row[0]
+        for row in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND table_name = 'order_items' "
+            "ORDER BY ordinal_position"
+        )
+    ]
+    expected |= {
+        ("postgres", "shoppilot_api", "order_items", column, "SELECT", "NO")
+        for column in order_item_columns
+    }
+    assert new_columns - old_columns == expected
+    assert not old_columns - new_columns
+    assert {row[1] for row in expected} == {"postgres", "service_role", "shoppilot_api"}
+    assert {row[4] for row in expected if row[1] == "shoppilot_api"} == {"SELECT", "INSERT", "UPDATE"}
+
+    # Table-level privileges: the only addition is the approved grant.
+    before_tables = {tuple(row) for row in before["privileges"].pop("tables")}
+    after_tables = {tuple(row) for row in after.pop("tables")}
+    added = after_tables - before_tables
+    assert added and not before_tables - after_tables
+    assert all(
+        json.loads(row[0])["grantee"] == "shoppilot_api"
+        and json.loads(row[0])["table_name"] == "order_items"
+        and json.loads(row[0])["privilege_type"] == "SELECT"
+        and json.loads(row[0])["is_grantable"] == "NO"
+        for row in added
+    ), added
+
+    assert json.loads(json.dumps(after)) == before["privileges"]
+    assert conn.execute(
+        "SELECT count(*) FROM pg_attribute "
+        "WHERE attrelid = 'public.documents'::regclass AND attname = ANY(%s) AND attacl IS NOT NULL",
+        (list(CLAIM_COLUMNS),),
+    ).fetchone() == (0,)
+    print(
+        f"Populated upgrade preserved 3 legacy documents and chunks; "
+        f"only {len(expected)} inherited column entries added ({len(old_columns)} -> {len(new_columns)}) "
+        f"and {len(added)} table grant(s); 6 shoppilot_api, 8 service_role, 8 owner, 0 client. "
+        "No explicit ACL or RLS changes."
+    )
+    conn.execute("DELETE FROM public.documents WHERE id = ANY(%s::uuid[])", (
+        [json.loads(row[0])["id"] for row in before["documents"]],
+    ))
+
+
+def prepare_legacy_users(conn, stack_id):
+    with conn.transaction():
+        is_empty = conn.execute(
+            "SELECT NOT EXISTS (SELECT FROM auth.users) "
+            "AND NOT EXISTS (SELECT FROM public.profiles) "
+            "AND NOT EXISTS (SELECT FROM public.documents)"
+        ).fetchone()[0]
+        if not is_empty:
+            raise SystemExit("Legacy fixture setup requires a fresh, unseeded database.")
+        conn.execute("SELECT 'support_agent'::public.user_role")
+        conn.execute(
+            sql.SQL("COMMENT ON DATABASE postgres IS {}").format(sql.Literal(stack_id))
+        )
+        for user_id, email, name in LEGACY_USERS:
+            conn.execute(
+                """
+                INSERT INTO auth.users (
+                    id, instance_id, aud, role, email, encrypted_password,
+                    email_confirmed_at, created_at, updated_at, confirmation_token,
+                    recovery_token, email_change, email_change_token_new,
+                    raw_app_meta_data, raw_user_meta_data
+                ) VALUES (
+                    %s, '00000000-0000-0000-0000-000000000000',
+                    'authenticated', 'authenticated', %s, '', now(), now(), now(),
+                    '', '', '', '', '{"provider":"email","providers":["email"]}',
+                    jsonb_build_object('full_name', %s::text)
+                )
+                """,
+                (user_id, email, name),
+            )
+            conn.execute(
+                "UPDATE public.profiles SET role = 'support_agent' WHERE id = %s",
+                (user_id,),
+            )
+
+
+def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
+    with conn.transaction():
+        conn.execute("SET TRANSACTION READ ONLY")
+        counts = conn.execute(
+            """
+            SELECT (SELECT count(*) FROM public.documents),
+                   (SELECT count(*) FROM public.document_chunks),
+                   (SELECT count(*) FROM storage.objects WHERE bucket_id = 'documents'),
+                   (SELECT count(*) FROM public.audit_logs),
+                   (SELECT count(*) FROM public.audit_logs a
+                    WHERE a.resource = 'public.tickets' AND a.metadata ? 'ticket_id'
+                      AND NOT EXISTS (SELECT FROM public.tickets t
+                                      WHERE t.id::text = a.metadata->>'ticket_id'))
+            """
+        ).fetchone()
+        rls = conn.execute(
+            "SELECT count(*), count(*) FILTER (WHERE relrowsecurity) FROM pg_class "
+            "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')"
+        ).fetchone()
+        print(f"Disposable documents/chunks/objects/audit rows/orphans: {counts}. RLS: {rls}.")
+        if counts != (0, 0, 0, audit_count, 0) or rls != (14, 14):
+            raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=(
+        "before-m4", "before-claims", "after-claims", "after-migrations", "fresh-replay", "check",
+    ))
+    parser.add_argument("--snapshot", type=Path)
+    args = parser.parse_args()
+    port = int(os.environ["TEST_SUPABASE_DB_PORT"])
+    stack_id = os.environ["TEST_STACK_ID"]
+    admin_dsn = os.environ["TEST_ADMIN_DATABASE_URL"]
+    host = ("127.0.0.1", port, "/postgres")
+    admin = urlsplit(admin_dsn)
+    api = urlsplit(os.environ["TEST_DATABASE_URL"])
+    if (
+        port in (54321, 54322)
+        or not re.fullmatch(r"shoppilot_phase610_[0-9a-f]{12}", stack_id)
+        or (admin.hostname, admin.port, admin.path) != host
+        or (api.hostname, api.port, api.path) != host
+        or admin.username != "postgres"
+        or api.username != "shoppilot_api"
+        or not api.password
+    ):
+        parser.error("Use the disposable-stack PowerShell workflow.")
+
+    with connect(admin_dsn, autocommit=True, connect_timeout=5) as conn:
+        marker = conn.execute(
+            "SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+            "WHERE datname = current_database()"
+        ).fetchone()[0]
+        if args.stage == "before-m4":
+            if (marker or "").startswith("shoppilot_phase610_"):
+                parser.error("The disposable database already has an isolation marker.")
+            prepare_legacy_users(conn, stack_id)
+        elif args.stage == "fresh-replay":
+            if (marker or "").startswith("shoppilot_phase610_"):
+                parser.error("Fresh replay requires an unmarked disposable database.")
+            migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
+            expected = {path.name.split("_")[0] for path in migrations.glob("*.sql")}
+            actual = {row[0] for row in conn.execute("SELECT version FROM supabase_migrations.schema_migrations")}
+            assert actual == expected
+            check_claim_schema(conn)
+            check_clean_database(conn, audit_count=0)
+            print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
+        elif marker != stack_id:
+            parser.error("Disposable database marker does not match this stage.")
+        elif args.stage == "before-claims":
+            before_claims(conn, args.snapshot)
+        elif args.stage == "after-claims":
+            after_claims(conn, args.snapshot)
+        elif args.stage == "after-migrations":
+            events = conn.execute(
+                "SELECT count(*) FROM public.audit_logs "
+                "WHERE action = 'role.demoted_legacy_support_agent'"
+            ).fetchone()
+            if events != (len(LEGACY_USERS),):
+                raise SystemExit("M4 did not create the expected disposable audit history.")
+            repo = Path(__file__).resolve().parents[3]
+            conn.execute((repo / "supabase" / "seed.sql").read_text(encoding="utf-8"))
+            conn.execute(
+                sql.SQL("ALTER ROLE shoppilot_api PASSWORD {}").format(sql.Literal(api.password))
+            )
+            check_clean_database(conn)
+        else:
+            check_clean_database(conn)
+
+
+if __name__ == "__main__":
+    main()

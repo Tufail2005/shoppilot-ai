@@ -7,6 +7,7 @@ app.services.chunking.chunk_text directly.
 
 import pytest
 
+from app.core.embedding_input import MAX_DOCUMENT_CHUNK_BYTES
 from app.services.chunking import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_OVERLAP,
@@ -241,12 +242,42 @@ class TestBoundaryRobustness:
         assert len(result) > 1
         assert all(chunk.split() for chunk in result)
 
-    def test_single_oversized_word_becomes_its_own_chunk(self):
-        giant = "z" * 100_000  # ~25,000 estimated tokens
+    @pytest.mark.parametrize(
+        "run",
+        [
+            pytest.param("z" * 100_000, id="long-word"),
+            pytest.param("https://example.test/" + "path/" * 2000, id="url"),
+            pytest.param("AZ+0a/" * 2000, id="base64-like"),
+            pytest.param("\u5b57" * 5000, id="cjk"),
+            pytest.param("x\u0301\U0001f600" * 2000, id="combining-and-emoji"),
+        ],
+    )
+    def test_oversized_runs_are_split_without_content_loss(self, run):
+        result = chunk_text(run, overlap=0)
+        assert len(result) > 1
+        assert "".join(result) == run
+        assert all(
+            0 < len(chunk) <= 3200
+            and len(chunk.encode("utf-8")) <= MAX_DOCUMENT_CHUNK_BYTES
+            for chunk in result
+        )
 
-        result = chunk_text(giant + " tail words follow")
+    def test_normal_text_surrounding_an_unbroken_run_stays_in_order(self):
+        run = "z" * 10001
+        result = chunk_text(f"before run\n{run}\t after run", overlap=0)
+        assert result[0] == "before run"
+        assert "".join(result[1:]) == run + " after run"
 
-        assert result == [giant, "tail words follow"]
+    def test_hard_split_keeps_overlap_and_progress(self):
+        run = "".join(chr(0x4E00 + i) for i in range(3000))
+        result = chunk_text(run, chunk_size=100, overlap=99)
+        spans = [(run.index(chunk), run.index(chunk) + len(chunk)) for chunk in result]
+        assert spans[0][0] == 0 and spans[-1][1] == len(run)
+        assert all(
+            first_start < second_start < first_end < second_end
+            for (first_start, first_end), (second_start, second_end) in zip(spans, spans[1:])
+        )
+        assert chunk_text(run, chunk_size=100, overlap=99) == result
 
     def test_oversized_word_run_between_normal_windows_terminates(self):
         n_words = _max_words_within_tokens(DEFAULT_CHUNK_SIZE)

@@ -240,49 +240,20 @@ class TestAuthorization:
 
 
 class TestSuccessfulUpload:
-    def test_support_agent_upload_returns_201_internal(self, agent_client: TestClient):
+    def test_demoted_agent_upload_returns_403(
+        self, demoted_agent_client: TestClient
+    ):
         state = FakeStorageState()
         _install_fake_storage(state)
 
-        response = agent_client.post(
+        response = demoted_agent_client.post(
             "/admin/documents",
             files={"file": ("Return Policy.pdf", _INGESTABLE_PDF, "application/pdf")},
         )
 
-        assert response.status_code == 201
-
-        document = response.json()
-        assert document["title"] == "Return Policy"
-        # The route runs the ingestion pipeline synchronously, so the
-        # response reports the document's final, fully ingested state.
-        assert document["status"] == "ready"
-        assert document["failure_stage"] is None
-        assert document["failure_message"] is None
-        assert document["visibility"] == "internal"
-        assert document["version"] == 1
-        assert "storage_path" not in document
-
-        # Storage received the real PDF bytes with PDF content type
-        # and the ingestion pipeline downloaded them back.
-        assert len(state.uploads) == 1
-        upload = state.uploads[0]
-        assert upload["data"] == _INGESTABLE_PDF
-        assert upload["content_type"] == "application/pdf"
-        assert state.downloads == [upload["path"]]
-
-        row = _fetch_document(document["id"])
-        assert row is not None
-        assert row["status"] == "ready"
-        assert row["visibility"] == "internal"
-        assert row["version"] == 1
-        assert row["storage_path"] == upload["path"]
-        assert row["failure_stage"] is None
-        assert row["failure_message"] is None
-
-        # Chunks were really inserted by the pipeline.
-        assert _count_chunks(document["id"]) > 0
-
-        _delete_document(document["id"])
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Insufficient permissions"}
+        assert state.uploads == []
 
     def test_admin_upload_returns_201(self, admin_client: TestClient):
         state = FakeStorageState()
@@ -323,23 +294,21 @@ class TestSuccessfulUpload:
 
         _delete_document(document["id"])
 
-    def test_support_agent_requesting_public_returns_403(
+    def test_demoted_agent_requesting_public_returns_403(
         self,
-        agent_client: TestClient,
+        demoted_agent_client: TestClient,
     ):
         state = FakeStorageState()
         _install_fake_storage(state)
 
-        response = agent_client.post(
+        response = demoted_agent_client.post(
             "/admin/documents",
             files={"file": ("doc.pdf", _VALID_PDF, "application/pdf")},
             data={"visibility": "public"},
         )
 
         assert response.status_code == 403
-        assert response.json() == {
-            "detail": "Only admins can upload public documents"
-        }
+        assert response.json() == {"detail": "Insufficient permissions"}
         assert state.uploads == []
 
     def test_invalid_visibility_value_returns_422(self, admin_client: TestClient):
@@ -452,7 +421,7 @@ class TestFailureConsistency:
             "detail": "Document storage is temporarily unavailable"
         }
         assert state.uploads == []
-        assert state.removes == []
+        assert len(state.removes) == 1  # Idempotent after an ambiguous upload.
 
     def test_db_registration_failure_removes_uploaded_object(
         self,
@@ -635,6 +604,5 @@ class TestFailureLogging:
             in messages
         )
         assert (
-            "Failed to remove Storage object after failed document "
-            "registration: RuntimeError" in messages
+            "Storage cleanup removal failed: RuntimeError" in messages
         )
