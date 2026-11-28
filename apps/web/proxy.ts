@@ -1,16 +1,20 @@
 import { createServerClient } from "@supabase/ssr";
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { NextResponse, type NextRequest } from "next/server";
 
-import { getSupabaseServerConfig } from "@/lib/supabase/env";
+import { getSupabaseServerConfig } from "./lib/supabase/env";
+
+const PROTECTED_PREFIXES = ["/chat", "/dashboard"];
 
 export async function proxy(request: NextRequest) {
-  const { url, anonKey } = getSupabaseServerConfig();
+  const { url, anonKey, cookieName } = getSupabaseServerConfig();
 
   let supabaseResponse = NextResponse.next({
     request,
   });
 
   const supabase = createServerClient(url, anonKey, {
+    cookieOptions: { name: cookieName },
     cookies: {
       getAll() {
         return request.cookies.getAll();
@@ -31,21 +35,55 @@ export async function proxy(request: NextRequest) {
 
   const {
     data: { user },
+    error,
   } = await supabase.auth.getUser();
 
-const isDashboardRoute = request.nextUrl.pathname.startsWith("/dashboard");
+  const isProtected = PROTECTED_PREFIXES.some((prefix) =>
+    request.nextUrl.pathname.startsWith(prefix),
+  );
 
- if (isDashboardRoute && !user) {
-     const loginUrl = request.nextUrl.clone(); 
-     loginUrl.pathname = "/login";
-     loginUrl.searchParams.set("redirectTo", request.nextUrl.pathname);
-    
-    return NextResponse.redirect(loginUrl);
-  
+  if (isProtected && !user) {
+    if (
+      error &&
+      (isAuthRetryableFetchError(error) ||
+        error.status === undefined ||
+        error.status === 429 ||
+        error.status >= 500)
+    ) {
+      // Verification is inconclusive. Keep protected routes closed and let
+      // the user retry without clearing their existing session.
+      return new NextResponse(
+        "Account check unavailable. Refresh the page to try again.",
+        {
+          status: 503,
+          headers: {
+            "Cache-Control": "no-store",
+            "Content-Type": "text/plain; charset=utf-8",
+          },
+        },
+      );
+    }
+
+    const loginUrl = request.nextUrl.clone();
+    loginUrl.pathname = "/login";
+    loginUrl.search = "";
+    loginUrl.searchParams.set(
+      "redirectTo",
+      `${request.nextUrl.pathname}${request.nextUrl.search}`,
+    );
+
+    const redirect = NextResponse.redirect(loginUrl);
+
+    // A failed getUser() may have refreshed or cleared the session; carry
+    // those cookies so the browser does not keep a stale token.
+    for (const cookie of supabaseResponse.cookies.getAll()) {
+      redirect.cookies.set(cookie);
+    }
+
+    return redirect;
   }
-  
-  return supabaseResponse;
 
+  return supabaseResponse;
 }
 
 export const config = {

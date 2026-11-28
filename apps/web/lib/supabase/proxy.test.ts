@@ -1,0 +1,46 @@
+import { AuthApiError, AuthRetryableFetchError, AuthSessionMissingError } from "@supabase/supabase-js";
+import { NextRequest } from "next/server";
+import { afterEach, expect, it, vi } from "vitest";
+
+import { proxy } from "../../proxy";
+
+const { getUser } = vi.hoisted(() => ({ getUser: vi.fn() }));
+vi.mock("@supabase/ssr", () => ({
+  createServerClient: () => ({ auth: { getUser } }),
+}));
+vi.mock("./env", () => ({
+  getSupabaseServerConfig: () => ({}),
+}));
+
+afterEach(() => getUser.mockReset());
+
+it.each([
+  new AuthSessionMissingError(),
+  new AuthApiError("Invalid JWT", 401, "bad_jwt"),
+  new AuthApiError("Invalid refresh token", 400, "refresh_token_not_found"),
+])("redirects missing or rejected credentials: $name $status", async (error) => {
+  getUser.mockResolvedValue({ data: { user: null }, error });
+
+  const response = await proxy(new NextRequest("http://localhost/chat?order=1"));
+
+  expect(response.status).toBe(307);
+  expect(response.headers.get("location")).toBe(
+    "http://localhost/login?redirectTo=%2Fchat%3Forder%3D1",
+  );
+});
+
+it.each([
+  new AuthRetryableFetchError("fetch failed", 0),
+  new AuthApiError("Rate limited", 429, "over_request_rate_limit"),
+  new AuthApiError("Unavailable", 503, "unexpected_failure"),
+])("blocks protected routes during an auth outage: $name $status", async (error) => {
+  getUser.mockResolvedValue({ data: { user: null }, error });
+
+  const response = await proxy(new NextRequest("http://localhost/chat"));
+
+  expect(response.status).toBe(503);
+  expect(response.headers.get("location")).toBeNull();
+  expect(response.headers.get("set-cookie")).toBeNull();
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  expect(await response.text()).toContain("Account check unavailable");
+});

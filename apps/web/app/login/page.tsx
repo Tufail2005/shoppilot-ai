@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
+import Link from "next/link";
 
+import { safeRedirect } from "@/lib/login-redirect";
 import { LoginForm } from "./login-form";
 
 export const metadata: Metadata = {
@@ -7,7 +9,13 @@ export const metadata: Metadata = {
   description: "Log in to your ShopPilot AI account.",
 };
 
-export default function LoginPage() {
+export default async function LoginPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ redirectTo?: string | string[] }>;
+}) {
+  const { redirectTo } = await searchParams;
+
   return (
     <main className="min-h-screen bg-slate-950">
       <div className="grid min-h-screen lg:grid-cols-2">
@@ -105,7 +113,7 @@ export default function LoginPage() {
                 </p>
               </div>
 
-              <LoginForm />
+              <LoginForm redirectTo={safeRedirect(redirectTo)} />
 
               <div className="mt-6 text-center">
                 <p className="text-sm text-slate-500">
@@ -121,12 +129,12 @@ export default function LoginPage() {
             </div>
 
             <div className="mt-6 text-center">
-              <a
+              <Link
                 href="/"
                 className="text-sm text-slate-500 hover:text-slate-950"
               >
                 ← Back to home
-              </a>
+              </Link>
             </div>
           </div>
         </div>

@@ -76,3 +76,21 @@ export async function getProducts(params: {
 
   return response.json() as Promise<ProductList>;
 }
+
+export type Me = {
+  id: string;
+  role: "customer" | "admin";
+};
+
+export async function getMe(token: string): Promise<Me> {
+  const response = await fetch(`${API_URL}/me`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    throw new ApiError(response.status);
+  }
+
+  return response.json() as Promise<Me>;
+}

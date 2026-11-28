@@ -1,17 +1,48 @@
 "use client";
 
-import { isAuthError } from "@supabase/supabase-js";
+import { isAuthError, type Session } from "@supabase/supabase-js";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
+import { ApiError, getMe } from "@/lib/api";
+import { postLoginDestination } from "@/lib/login-redirect";
 import { createClient } from "@/lib/supabase/browser";
 
-export function LoginForm() {
+export function LoginForm({ redirectTo }: { redirectTo: string }) {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retrySession, setRetrySession] = useState<Session | null>(null);
+
+  async function completeSignIn(session: Session) {
+    setLoading(true);
+    setError(null);
+    setRetrySession(null);
+
+    try {
+      const me = await getMe(session.access_token);
+      router.replace(postLoginDestination(me.role, redirectTo));
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 401) {
+        setError("Your session could not be verified. Please sign in again.");
+        return;
+      }
+
+      if (cause instanceof ApiError && cause.status === 403) {
+        setError("This account is not authorized to use ShopPilot.");
+        return;
+      }
+
+      // A temporary backend or network failure must not discard the valid
+      // Supabase session; the user can retry the verification.
+      setRetrySession(session);
+      setError("We could not verify your account. Please try again.");
+    } finally {
+      setLoading(false);
+    }
+  }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -22,6 +53,7 @@ export function LoginForm() {
 
     setLoading(true);
     setError(null);
+    setRetrySession(null);
 
     try {
       const supabase = createClient();
@@ -41,7 +73,7 @@ export function LoginForm() {
       }
 
       if (data.session) {
-        router.replace("/");
+        await completeSignIn(data.session);
         return;
       }
 
@@ -53,7 +85,7 @@ export function LoginForm() {
     }
   }
 
-   return (
+  return (
     <form onSubmit={handleSubmit} className="space-y-5">
       {/* Error */}
       {error && (
@@ -61,7 +93,18 @@ export function LoginForm() {
           role="alert"
           className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm leading-5 text-red-700"
         >
-          {error}
+          <p>{error}</p>
+
+          {retrySession && (
+            <button
+              type="button"
+              onClick={() => void completeSignIn(retrySession)}
+              disabled={loading}
+              className="mt-2 font-medium underline underline-offset-4 disabled:opacity-60"
+            >
+              Try again
+            </button>
+          )}
         </div>
       )}
 
