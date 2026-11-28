@@ -755,9 +755,10 @@ account-lifecycle fixture.
 
 ## 8. Manual Postman testing summary
 
-### Phase 7 acceptance (pending)
+### Phase 7 acceptance (historical procedure)
 
-Use a disposable Phase 7 stack, a public returns-policy fixture, two
+The documented Phase 7 acceptance results are in the roadmap. The original
+procedure used a disposable Phase 7 stack, a public returns-policy fixture, two
 customer accounts, and an administrator. Use locally held access tokens.
 
 **Postman**
@@ -790,6 +791,46 @@ customer accounts, and an administrator. Use locally held access tokens.
    the exchange appears only once. Switch away and back during a slow send,
    then sign out and sign in as customer B; customer A's history, draft,
    sidebar and late events must stay cleared.
+
+### Phase 8 verification
+
+Checkpoint `46251876` contains the Phase 7 backend, `/me`, chat persistence,
+tests, and Docker fixes. Phase 8 keeps commerce and chat authorization separate
+from client state. The scoped commerce test changes a profile from customer to
+administrator after `/me`; all five customer-view reads fail closed. Keyed
+creation tests cover concurrent writes, audit rollback, replay after a lost
+response, and immutable creation metadata.
+
+From the repository root, use the isolated Windows runner:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -DockerWeb
+```
+
+The runner uses disposable projects, distinct ports, a restricted application
+role, and test-only provider overrides for browser runs. The populated upgrade
+compares Phase 7 ticket rows and privilege/RLS inventories before and after the
+Phase 8 migration. `-Mode Verify` runs the full deterministic backend suite
+and dedicated security suite. Live Gemini is optional because Phase 8 does not
+change RAG.
+
+| Check | Result |
+| --- | --- |
+| Fresh migrations | 18 migrations replayed; RLS enabled on all 14 public tables. |
+| Populated Phase 7 upgrade | Ticket rows unchanged; ticket creation metadata initially null; no table, role, or client privilege changes. |
+| Deterministic backend | 1,660 passed; 21 live-provider/HTTP checks skipped. Dedicated security rerun: 348 passed. |
+| Frontend | 73 Vitest tests and 17 host Playwright tests passed. Production build and TypeScript passed; lint reported four existing warnings and no errors. |
+| Docker web | Three browser checks passed for protected login/refresh, logout, and shared cookie identity. |
+| Disposable cleanup | Test stacks and temporary browser processes stopped; database, Storage, audit, and chat residue checks passed. |
+
+Manual acceptance is limited to: a narrow-screen order/detail/order-chat
+journey; editing and confirming an order-linked chat ticket and opening the
+result; and Docker authentication through a protected return path, refresh,
+and sign-out. Functional browser interactions are covered by Playwright.
+These human acceptance checks were not run in the automated verification.
 
 ### Historical checks
 

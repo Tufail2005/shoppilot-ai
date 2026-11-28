@@ -10,22 +10,12 @@ from app.repositories import orders as orders_repository
 from app.repositories import profiles as profiles_repository
 
 
-async def assert_can_access_order(
+async def commerce_owner(
     cursor: AsyncCursor,
     *,
     user_id: uuid.UUID,
-    order_id: uuid.UUID,
-) -> dict:
-    """
-    Return the order when the authenticated user is authorized.
-
-    Customers can access their own orders.
-    Admins can access all orders.
-
-    Raises:
-        HTTPException 403: User profile is missing or role is unauthorized.
-        HTTPException 404: Order does not exist or is not accessible.
-    """
+    customer_view: bool,
+) -> uuid.UUID | None:
     role = await profiles_repository.get_profile_role(
         cursor,
         user_id=str(user_id),
@@ -38,15 +28,28 @@ async def assert_can_access_order(
         )
 
     if role == "customer":
-        customer_id = user_id
-    elif role == "admin":
-        customer_id = None
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions",
-        )
+        return user_id
+    if role == "admin" and not customer_view:
+        return None
+    raise HTTPException(403, "Insufficient permissions")
 
+
+async def assert_can_access_order(
+    cursor: AsyncCursor,
+    *,
+    user_id: uuid.UUID,
+    order_id: uuid.UUID,
+    customer_view: bool = False,
+) -> dict:
+    customer_id = await commerce_owner(
+        cursor, user_id=user_id, customer_view=customer_view
+    )
+    return await require_order(cursor, order_id=order_id, customer_id=customer_id)
+
+
+async def require_order(
+    cursor: AsyncCursor, *, order_id: uuid.UUID, customer_id: uuid.UUID | None
+) -> dict:
     order = await orders_repository.get_order(
         cursor,
         order_id=order_id,

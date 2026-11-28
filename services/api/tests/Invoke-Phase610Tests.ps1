@@ -1,10 +1,12 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
-    [switch]$Offline
+    [switch]$Offline,
+    [string[]]$TestPath = @(),
+    [switch]$DockerWeb
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +34,7 @@ $envKeys = @(
     'TEST_SUPABASE_DB_PORT', 'TEST_SUPABASE_HTTP_PORT', 'TEST_STACK_ID',
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
-    'INGESTION_RECOVERY_INTERVAL_SECONDS'
+    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -76,6 +78,7 @@ try {
 
     $m4 = '20261125120000_phase_6_9_3_m4_remove_legacy_support_agent.sql'
     $claims = '20261126120000_phase_6_12_ingestion_claims.sql'
+    $phase8 = '20261128100000_phase_8_ticket_creation_idempotency.sql'
     $migrations = Get-ChildItem -LiteralPath (Join-Path $repo 'supabase\migrations') -Filter '*.sql' -File
     if ($m4 -notin $migrations.Name) { throw 'The existing M4 migration is required.' }
     if ($claims -notin $migrations.Name) { throw 'The Phase 6.12 migration is required.' }
@@ -125,16 +128,33 @@ try {
     Invoke-IsolatedSupabase migration up --local
     $snapshot = Join-Path $scratch 'before-claims.json'
     Invoke-TestPython -B $prep before-claims --snapshot $snapshot
-    foreach ($migration in ($migrations | Where-Object Name -ge $claims)) {
+    foreach ($migration in ($migrations | Where-Object { $_.Name -ge $claims -and $_.Name -lt $phase8 })) {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
     }
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep after-claims --snapshot $snapshot
     Invoke-TestPython -B $prep after-migrations
+    $ticketSnapshot = Join-Path $scratch 'before-phase8.json'
+    Invoke-TestPython -B $prep before-phase8 --snapshot $ticketSnapshot
+    foreach ($migration in ($migrations | Where-Object Name -ge $phase8)) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+    }
+    Invoke-IsolatedSupabase migration up --local
+    Invoke-TestPython -B $prep after-phase8 --snapshot $ticketSnapshot
 
     Push-Location -LiteralPath $apiDir
     try {
         $pytest = @('-B', '-m', 'pytest', '-q', '-rs', '-p', 'no:cacheprovider', '--tb=short')
+        if ($Mode -eq 'Targeted') {
+            if (-not $TestPath) { throw 'Specify -TestPath for targeted verification.' }
+            Invoke-TestPython @pytest @TestPath
+        }
+        if ($Mode -eq 'Browser') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            $browserArgs = @('-B', '-m', 'tests.run_phase8_browser')
+            if ($DockerWeb) { $browserArgs += '--docker-web' }
+            Invoke-TestPython @browserArgs
+        }
         if ($Mode -in @('Verify', 'All')) {
             Invoke-TestPython @pytest `
                 'tests/test_rag_query_integration.py::TestEmptyRetrieval::test_no_chunks_returns_exact_message_without_generation_call' `

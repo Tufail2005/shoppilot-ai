@@ -5,6 +5,7 @@ import { Navbar } from "@/app/components/home/navbar";
 import { ProductImage } from "@/app/components/products/product-image";
 import { ApiError, getProducts, type ProductList } from "@/lib/api";
 import { getProductImage } from "@/lib/products/images";
+import { navigationAccount } from "@/lib/customer-session";
 
 const PAGE_SIZE = 5;
 
@@ -60,6 +61,7 @@ export default async function ProductsPage({
   searchParams,
 }: PageProps<"/products">) {
   const { category, offset } = await searchParams;
+  const me = await navigationAccount();
 
   const currentOffset = parseOffset(offset, PAGE_SIZE);
   const currentCategory = normalizeCategory(category);
@@ -81,7 +83,7 @@ export default async function ProductsPage({
 
     return (
       <main className="min-h-screen bg-[#f7f5f0] text-[#171717]">
-        <Navbar />
+        <Navbar me={me} publicPage />
         <div className="mx-auto max-w-[1440px] px-5 py-16 sm:px-8 lg:px-12">
           <h1 className="text-2xl font-semibold tracking-tight">Products</h1>
           <div className="mt-6 rounded-xl border border-black/10 bg-white p-8">
@@ -107,7 +109,7 @@ export default async function ProductsPage({
   if (data.total === 0) {
     return (
       <main className="min-h-screen bg-[#f7f5f0] text-[#171717]">
-        <Navbar />
+        <Navbar me={me} publicPage />
         <div className="mx-auto max-w-[1440px] px-5 py-16 sm:px-8 lg:px-12">
           <h1 className="text-2xl font-semibold tracking-tight">Products</h1>
           <div className="mt-6 rounded-xl border border-black/10 bg-white p-8 text-center">
@@ -141,7 +143,7 @@ export default async function ProductsPage({
 
   return (
     <main className="min-h-screen bg-[#f7f5f0] text-[#171717]">
-      <Navbar />
+      <Navbar me={me} publicPage />
 
       <div className="mx-auto max-w-[1440px] px-5 py-10 sm:px-8 lg:px-12">
         <h1 className="text-2xl font-semibold tracking-tight">Products</h1>

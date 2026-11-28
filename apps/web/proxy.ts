@@ -4,7 +4,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { getSupabaseServerConfig } from "./lib/supabase/env";
 
-const PROTECTED_PREFIXES = ["/chat", "/dashboard"];
+const PROTECTED_PREFIXES = ["/chat", "/dashboard", "/orders", "/tickets"];
 
 export async function proxy(request: NextRequest) {
   const { url, anonKey, cookieName } = getSupabaseServerConfig();
@@ -39,7 +39,8 @@ export async function proxy(request: NextRequest) {
   } = await supabase.auth.getUser();
 
   const isProtected = PROTECTED_PREFIXES.some((prefix) =>
-    request.nextUrl.pathname.startsWith(prefix),
+    request.nextUrl.pathname === prefix ||
+    request.nextUrl.pathname.startsWith(`${prefix}/`),
   );
 
   if (isProtected && !user) {
@@ -83,6 +84,7 @@ export async function proxy(request: NextRequest) {
     return redirect;
   }
 
+  if (isProtected) supabaseResponse.headers.set("Cache-Control", "private, no-store");
   return supabaseResponse;
 }
 

@@ -1285,6 +1285,24 @@ content, ids or customer identity.
 - `system`/`tool` message roles remain representable in the schema but no
   Phase 7 writer produces them.
 
+## Customer Orders and Tickets (Phase 8)
+
+The public catalog stays public. `/orders`, `/tickets`, and their detail/create routes share the customer admission check with `/chat`: the existing Supabase session supplies the bearer token and `/me` supplies the verified database role. The proxy refreshes the same cookie for each protected route family. Customer-scoped GETs pass `customer_view=true`; the API rejects administrator access to that view and applies the owner predicate to every query. The omitted flag preserves the existing API behavior. Visible ticket-message counts use the same filter as the page.
+
+Order prices and totals remain decimal strings without a currency symbol because the schema has no currency field. The order progression is undated; the order has a current status but no transition events. Cancelled and refunded orders show their current state without implied milestones.
+
+`/chat?order={id}` opens a fresh workspace unless `c={conversation_id}` also identifies an owned conversation. The two query parameters are independently verified on a server render. A committed send puts `c` in the URL; selecting another conversation clears the order. Neither parameter is proof of ownership or a persisted relationship. The order card is commerce display data; RAG still receives only the customer message and uses public knowledge. Clearing the order removes its preselection from unsubmitted drafts.
+
+Both ticket forms use the same customer editor. An explicit customer request or button opens a draft in chat; only confirmation sends a ticket POST. No draft or action result is written to the conversation. A confirmed result renders the returned ticket ID. Tickets start open and assigned to AI without starting a processor. There are no ticket replies or mutations in the customer UI.
+
+### Retrying ticket creation
+
+`POST /tickets` accepts optional UUID `client_request_id` in addition to `subject`, `description`, and `order_id`. Omission (or `null`) keeps unkeyed behavior. The server hashes the normalized values as an ordered JSON array `[subject, description, order_id]`, using compact ASCII JSON and the canonical UUID spelling or `null`, with SHA-256. For the JWT-derived customer, a matching key and digest return `201` with the existing ticket's current representation. Reusing a key with changed details returns sanitized `409`. A new association requires ownership of the selected order. Creation and the winner's audit event commit together.
+
+Migration `20261128100000` adds a nullable key/digest pair, a 32-byte digest check, a partial unique index on `(customer_id, client_request_id)`, and an immutable-metadata update trigger (including keyed ownership). The trigger uses an empty search path and does not grant non-owner execution. There are no explicit grants or RLS changes. Existing table grants apply to the new columns, but the API exposes neither and PATCH cannot modify them.
+
+If a response is lost, the form offers retry with the original key and payload or explicit abandonment with a warning that the request may already have committed. There is no cross-reload draft recovery. Check My Tickets before starting again; unrelated keys can create separate tickets. Keep the additive migration on application rollback; deploy it before the API and deploy the compatible API before the frontend.
+
 ## Testing
 
 Reuse the existing pytest test infrastructure, fixtures and provider mocks.

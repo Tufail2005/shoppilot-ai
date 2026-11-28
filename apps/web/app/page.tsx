@@ -4,8 +4,10 @@ import { Hero } from "./components/home/hero";
 import { HowItWorks } from "./components/home/how-it-works";
 import { Navbar } from "./components/home/navbar";
 import { getApiHealth } from "@/lib/api";
+import { navigationAccount } from "@/lib/customer-session";
 
 export default async function Home() {
+  const me = await navigationAccount();
   let apiStatus = "offline";
 
   try {
@@ -17,7 +19,7 @@ export default async function Home() {
 
   return (
     <main className="min-h-screen overflow-x-hidden bg-[#f7f5f0] text-[#171717]">
-      <Navbar />
+      <Navbar me={me} publicPage />
       <Hero />
       {/* <Stats /> */}
       <HowItWorks />

@@ -371,6 +371,13 @@ def test_owner_sees_visible_messages_with_a_matching_total(
         assert all(item["is_internal"] is False for item in body["items"])
         assert body["limit"] == 20
         assert body["offset"] == 0
+        scoped = customer_client.get(
+            f"/tickets/{ticket_id}/messages",
+            params={"customer_view": "true", "limit": 1, "offset": 1},
+        )
+        assert scoped.status_code == 200
+        assert scoped.json()["total"] == 3
+        assert [item["id"] for item in scoped.json()["items"]] == [ids["visible_2"]]
     finally:
         _delete_ticket(ticket_id)
 

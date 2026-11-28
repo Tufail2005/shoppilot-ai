@@ -1,2 +1,3 @@
-SELECT COUNT(*) AS total_messages
-FROM public.ticket_messages;
+SELECT version
+FROM supabase_migrations.schema_migrations
+WHERE version = '20261128100000';

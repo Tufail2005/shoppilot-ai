@@ -1,0 +1,273 @@
+import { expect, test, type Page } from "@playwright/test";
+import { commerceFixture, createTestUser, deleteCommerceUser, disposableCommerceStack, refreshDisposableSession, signIn, type TestUser } from "./support";
+
+test.describe("Phase 8 customer commerce on the disposable stack", () => {
+  test.skip(!disposableCommerceStack(), "Run through the disposable browser runner.");
+  const users: TestUser[] = [];
+
+  async function customer() {
+    const user = await createTestUser("customer");
+    users.push(user);
+    return user;
+  }
+
+  async function order(user: TestUser, status = "delivered") {
+    return commerceFixture<{ id: string }>("orders", "POST", {
+      customer_id: user.id, status, total: "71.03",
+    });
+  }
+
+  async function visit(page: Page, path: string, user: TestUser) {
+    await page.goto(path);
+    await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
+    expect(new URL(page.url()).searchParams.get("redirectTo")).toBe(path);
+    await signIn(page, user);
+    await expect(page).toHaveURL(new URL(path, page.url()).href);
+  }
+
+  test.afterEach(async () => {
+    for (const user of users.splice(0)) await deleteCommerceUser(user);
+  });
+
+  test("narrow order journey restores verified chat history and keeps a foreign order unavailable", async ({ page }) => {
+    const owner = await customer();
+    const other = await customer();
+    const ownOrder = await order(owner);
+    const cancelled = await order(owner, "cancelled");
+    const foreign = await order(other);
+    await commerceFixture("order_items", "POST", {
+      order_id: ownOrder.id,
+      product_id: "10000000-0000-0000-0000-000000000001",
+      quantity: 2,
+      price: "3.01",
+    });
+    await page.setViewportSize({ width: 390, height: 800 });
+    await visit(page, "/orders", owner);
+    await expect(page.getByRole("heading", { name: "My orders" })).toBeVisible();
+    await expect(page.getByText(foreign.id)).toHaveCount(0);
+    await page.getByRole("link", { name: `Order ${ownOrder.id}` }).click();
+    await expect(page.getByText("Purchase price: 3.01", { exact: false })).toBeVisible();
+    await expect(page.getByText("Line total: 6.02", { exact: false })).toBeVisible();
+    await expect(page.getByText("Order total: 71.03")).toBeVisible();
+    await expect(page.locator("ol time")).toHaveCount(0);
+    await page.getByRole("link", { name: "Ask AI about this order" }).click();
+    const card = page.getByRole("region", { name: "Selected order" });
+    await expect(card).toContainText(ownOrder.id);
+    await expect(card).toContainText("cannot inspect live orders");
+    await page.locator("#chat-message").fill("What is the return policy?");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByText("Answer complete.")).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`order=${ownOrder.id}&c=[a-f0-9-]{36}$`));
+    const restoredUrl = page.url();
+    const helpful = page.getByRole("button", { name: "Helpful answer", exact: true });
+    await helpful.click();
+    await expect(helpful).toHaveAttribute("aria-pressed", "true");
+    await page.reload();
+    await expect(page.getByRole("article").filter({ hasText: "What is the return policy?" })).toBeVisible();
+    await expect(helpful).toHaveAttribute("aria-pressed", "true");
+    await expect(card).toContainText(ownOrder.id);
+    await page.getByRole("button", { name: "Clear order" }).click();
+    await expect(card).toHaveCount(0);
+    expect(new URL(page.url()).searchParams.has("order")).toBe(false);
+    await page.goto(`/chat?order=${foreign.id}&c=${new URL(restoredUrl).searchParams.get("c")}`);
+    await expect(page.getByText("That order is unavailable.")).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await expect(page.getByRole("article").filter({ hasText: "What is the return policy?" })).toBeVisible();
+    await page.goto("/chat?order=not-a-uuid");
+    await expect(page.getByText("Invalid order selection.")).toBeVisible();
+    await page.goto(`/orders/${cancelled.id}`);
+    await expect(page.getByText("This order has no recorded items.")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Order progress" })).toHaveCount(0);
+    await page.goto(`/orders/${foreign.id}`);
+    await expect(page.getByRole("heading", { name: "Order details" })).toHaveCount(0);
+    await expect(page.getByText("This page could not be found.")).toBeVisible();
+  });
+
+  test("confirms a linked ticket after a lost response, then creates a general ticket", async ({ page }) => {
+    const owner = await customer();
+    const ownOrder = await order(owner);
+    await visit(page, `/tickets/new?order=${ownOrder.id}`, owner);
+    await expect(page.getByText(`Order ${ownOrder.id}`, { exact: false })).toBeVisible();
+    await page.getByLabel("Subject").fill("no");
+    const submit = page.getByRole("button", { name: "Create ticket", exact: true });
+    await submit.click();
+    await expect(page.getByRole("alert").filter({ hasText: "3 to 200" })).toBeVisible();
+    await page.getByLabel("Subject").fill("A linked ticket");
+    await page.getByLabel("Description (optional)").fill("<b>Keep as plain text</b>");
+    const attempts: unknown[] = [];
+    await page.route("**/tickets", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length === 1) {
+        const committed = await route.fetch({ maxRetries: 0 });
+        expect(committed.status()).toBe(201);
+        await route.abort("connectionreset");
+      } else {
+        await route.continue();
+      }
+    });
+    await submit.click();
+    await expect(page.getByRole("alert").filter({ hasText: "could not confirm" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Abandon this attempt" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Ticket created" })).toHaveCount(0);
+    await page.getByRole("button", { name: "Retry same request" }).click();
+    await expect(page.getByRole("heading", { name: "A linked ticket" })).toBeVisible();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+    await expect(page.getByText("<b>Keep as plain text</b>")).toBeVisible();
+    await expect(page.getByText("Assigned to AI", { exact: true })).toBeVisible();
+    await expect(page.getByText("No messages yet.")).toBeVisible();
+    await page.getByRole("link", { name: "Back to tickets" }).click();
+    await expect(page.getByRole("link", { name: "A linked ticket", exact: true })).toHaveCount(1);
+    await page.getByRole("link", { name: "Create ticket" }).click();
+    await page.getByLabel("Subject").fill("General question");
+    await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "General question" })).toBeVisible();
+    await expect(page.getByText("Related order", { exact: true })).toHaveCount(0);
+  });
+
+  test("chat drafts require confirmation, can be cancelled, and return the real ticket link", async ({ page }) => {
+    const owner = await customer();
+    const ownOrder = await order(owner);
+    await visit(page, `/chat?order=${ownOrder.id}`, owner);
+    let writes = 0;
+    const orders: (string | null)[] = [];
+    page.on("request", (request) => {
+      if (request.method() === "POST" && new URL(request.url()).pathname === "/tickets") {
+        writes++;
+        orders.push(request.postDataJSON().order_id);
+      }
+    });
+    const send = page.getByRole("button", { name: "Send", exact: true });
+    const draft = page.getByRole("region", { name: "Ticket draft" });
+    await page.locator("#chat-message").fill("Please open a ticket: The item arrived broken");
+    await send.click();
+    await expect(draft.getByLabel("Subject")).toHaveValue("The item arrived broken");
+    await expect(draft.getByText(ownOrder.id, { exact: false })).toBeVisible();
+    await draft.getByRole("button", { name: "Cancel" }).click();
+    await expect(draft).toHaveCount(0);
+    expect(writes).toBe(0);
+    await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+    await expect(draft.getByLabel("Subject")).toHaveValue("");
+    await draft.getByLabel("Subject").fill("Edited from chat");
+    const confirm = draft.getByRole("button", { name: "Confirm and create ticket" });
+    await confirm.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+    const created = page.getByRole("link", { name: /View ticket [a-f0-9-]{36}/ });
+    await expect(created).toBeVisible();
+    const ticketPath = await created.getAttribute("href");
+    expect(writes).toBe(1);
+    expect(orders).toEqual([ownOrder.id]);
+    expect(ticketPath).toMatch(/^\/tickets\/[a-f0-9-]{36}$/);
+    await created.click();
+    await expect(page.getByRole("heading", { name: "Edited from chat" })).toBeVisible();
+    await expect(page.getByRole("link", { name: ownOrder.id })).toBeVisible();
+    await page.getByRole("link", { name: "Back to tickets" }).click();
+    await expect(page.getByRole("link", { name: "Edited from chat" })).toBeVisible();
+  });
+
+  test("clears a chat draft association and isolates tickets when the account changes", async ({ page, context }) => {
+    const owner = await customer();
+    const other = await customer();
+    const ownOrder = await order(owner);
+    await visit(page, `/chat?order=${ownOrder.id}`, owner);
+    await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+    const draft = page.getByRole("region", { name: "Ticket draft" });
+    await draft.getByLabel("Subject").fill("Private draft");
+    await refreshDisposableSession(page, owner);
+    await page.getByRole("button", { name: "Clear order" }).click();
+    await expect(draft.getByText("No related order", { exact: true })).toBeVisible();
+    await expect(draft.getByLabel("Subject")).toHaveValue("Private draft");
+    const ownerTicket = await commerceFixture<{ id: string }>("tickets", "POST", {
+      customer_id: owner.id, subject: "Private ticket", order_id: ownOrder.id,
+    });
+    const tab = await context.newPage();
+    await tab.goto("/login");
+    await signIn(tab, other);
+    await expect(tab).toHaveURL(new URL("/", tab.url()).href);
+    await expect(draft).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Selected order" })).toHaveCount(0);
+    await page.goto(`/tickets/${ownerTicket.id}`);
+    await expect(page.getByText("This page could not be found.")).toBeVisible();
+    await expect(page.getByText("Private ticket")).toHaveCount(0);
+  });
+
+  test("customer pagination and messages never include another account or internal evidence", async ({ page }) => {
+    const owner = await customer();
+    const foreign = await customer();
+    const orders = await Promise.all(Array.from({ length: 21 }, () => order(owner)));
+    const foreignOrder = await order(foreign);
+    const ticket = await commerceFixture<{ id: string }>("tickets", "POST", {
+      customer_id: owner.id, subject: "Visible message test", status: "waiting_customer",
+    });
+    await commerceFixture("ticket_messages", "POST", {
+      ticket_id: ticket.id, sender_type: "ai", content: "Visible test message",
+    });
+    await commerceFixture("ticket_messages", "POST", {
+      ticket_id: ticket.id, sender_type: "ai", content: "Internal test evidence", is_internal: true,
+    });
+    await visit(page, "/orders", owner);
+    await expect(page.getByRole("navigation", { name: "Pagination" })).toContainText("1–20 of 21");
+    await page.getByRole("link", { name: "Next", exact: true }).click();
+    await expect(page.getByRole("navigation", { name: "Pagination" })).toContainText("21–21 of 21");
+    await expect(page.getByText(foreignOrder.id, { exact: false })).toHaveCount(0);
+    await page.goto("/tickets/new");
+    await page.getByRole("button", { name: "Choose an order" }).click();
+    await page.getByRole("button", { name: "Next orders" }).click();
+    const selector = page.getByRole("combobox", { name: "Choose a related order" });
+    await expect(selector.locator("option")).toHaveCount(2);
+    const option = await selector.locator("option").last().getAttribute("value");
+    expect(orders.some(({ id }) => id === option)).toBe(true);
+    await selector.selectOption(option!);
+    await expect(page.getByRole("button", { name: "Remove order" })).toBeVisible();
+    await page.goto(`/tickets/${ticket.id}`);
+    await expect(page.getByText("Waiting customer", { exact: true })).toBeVisible();
+    await expect(page.getByText("Visible test message", { exact: true })).toBeVisible();
+    await expect(page.getByText("Internal test evidence", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("navigation", { name: "Pagination" })).toContainText("1–1 of 1");
+  });
+
+  test("late order and ticket responses cannot populate the new account", async ({ page, context }) => {
+    const owner = await customer();
+    const other = await customer();
+    const ownOrder = await order(owner);
+    await visit(page, "/tickets/new", owner);
+    let release = () => {};
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let oldRead = false;
+    let oldWrite = false;
+    await page.route("**/orders?**", async (route) => {
+      const response = await route.fetch();
+      oldRead = true;
+      await hold;
+      await route.fulfill({ response }).catch(() => {});
+    });
+    await page.route("**/tickets", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const response = await route.fetch();
+      expect(response.status()).toBe(201);
+      oldWrite = true;
+      await hold;
+      await route.fulfill({ response }).catch(() => {});
+    });
+    try {
+      await page.getByRole("button", { name: "Choose an order" }).click();
+      await expect.poll(() => oldRead).toBe(true);
+      await page.getByLabel("Subject").fill("Committed under the old account");
+      await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+      await expect.poll(() => oldWrite).toBe(true);
+      const tab = await context.newPage();
+      await tab.goto("/login");
+      await signIn(tab, other);
+      await expect(tab).toHaveURL(new URL("/", tab.url()).href);
+      await expect(page.getByLabel("Subject")).toHaveValue("");
+      release();
+      await expect(page.getByRole("heading", { name: "Create a support ticket" })).toBeVisible();
+      await expect(page.getByText(ownOrder.id, { exact: false })).toHaveCount(0);
+      await expect(page.getByText("Committed under the old account", { exact: true })).toHaveCount(0);
+      await page.goto("/tickets");
+      await expect(page.getByText("You have no tickets yet.")).toBeVisible();
+    } finally {
+      release();
+    }
+  });
+});

@@ -1,7 +1,10 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool
 
 from app.auth import get_current_user
@@ -16,9 +19,40 @@ from app.schemas.tickets import (
 from app.services import tickets as tickets_service
 
 
+class TicketRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def sanitized(request: Request):
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                if request.method != "POST":
+                    raise
+                fields = {
+                    "subject": "Enter a subject with 3 to 200 characters.",
+                    "description": "Enter a description with at most 5,000 characters.",
+                    "order_id": "Select a valid related order.",
+                    "client_request_id": "Provide a valid ticket request ID.",
+                }
+                details = []
+                for error in exc.errors():
+                    loc = error["loc"]
+                    field = loc[-1] if loc and loc[-1] in fields else "body"
+                    details.append({
+                        "loc": ["body", field],
+                        "msg": fields.get(field, "Provide valid ticket fields."),
+                        "type": "invalid_ticket_request",
+                    })
+                return JSONResponse(status_code=422, content={"detail": details})
+
+        return sanitized
+
+
 router = APIRouter(
     prefix="/tickets",
     tags=["tickets"],
+    route_class=TicketRoute,
 )
 
 
@@ -27,6 +61,7 @@ async def list_tickets(
     current_user: Annotated[dict, Depends(get_current_user)],
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    customer_view: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
@@ -38,6 +73,7 @@ async def list_tickets(
                 user_id=user_id,
                 limit=limit,
                 offset=offset,
+                customer_view=customer_view,
             )
 
     return TicketListOut(
@@ -52,6 +88,7 @@ async def list_tickets(
     "",
     response_model=TicketOut,
     status_code=status.HTTP_201_CREATED,
+    responses={409: {"description": "Creation key reused with different validated details"}},
 )
 async def create_ticket(
     payload: TicketCreateIn,
@@ -68,6 +105,7 @@ async def create_ticket(
                 subject=payload.subject,
                 description=payload.description,
                 order_id=payload.order_id,
+                client_request_id=payload.client_request_id,
             )
 
     return ticket
@@ -77,6 +115,7 @@ async def create_ticket(
 async def get_ticket(
     ticket_id: uuid.UUID,
     current_user: Annotated[dict, Depends(get_current_user)],
+    customer_view: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
@@ -87,6 +126,7 @@ async def get_ticket(
                 cursor,
                 user_id=user_id,
                 ticket_id=ticket_id,
+                customer_view=customer_view,
             )
 
     return ticket
@@ -98,6 +138,7 @@ async def list_ticket_messages(
     current_user: Annotated[dict, Depends(get_current_user)],
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    customer_view: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
@@ -110,6 +151,7 @@ async def list_ticket_messages(
                 ticket_id=ticket_id,
                 limit=limit,
                 offset=offset,
+                customer_view=customer_view,
             )
 
     return TicketMessageListOut(

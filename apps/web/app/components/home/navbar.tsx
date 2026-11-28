@@ -1,4 +1,7 @@
 import Link from "next/link";
+import type { Me } from "@/lib/api";
+import { AccountBoundary } from "../account-boundary";
+import { SignOut } from "../sign-out";
 
 function LogoMark() {
   return (
@@ -10,10 +13,10 @@ function LogoMark() {
   );
 }
 
-export function Navbar() {
-  return (
+export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publicPage?: boolean }) {
+  const header = (
     <header className="border-b border-black/10 bg-[#f7f5f0]">
-      <div className="mx-auto flex h-[76px] max-w-[1440px] items-center justify-between px-5 sm:px-8 lg:px-12">
+      <div className="mx-auto flex min-h-[76px] max-w-[1440px] flex-wrap items-center justify-between gap-4 px-5 py-3 sm:px-8 lg:px-12">
         <Link href="/" className="flex items-center gap-2.5">
           <LogoMark />
 
@@ -22,7 +25,7 @@ export function Navbar() {
           </span>
         </Link>
 
-        <nav className="hidden items-center gap-8 md:flex">
+        <nav aria-label="Main" className="flex flex-wrap items-center gap-4 text-sm">
           <Link
             href="/products"
             className="text-sm text-black/60 transition hover:text-black"
@@ -30,29 +33,22 @@ export function Navbar() {
             Products
           </Link>
 
-          <a
-            href="#product"
-            className="text-sm text-black/60 transition hover:text-black"
-          >
-            Product
-          </a>
-
-          <a
-            href="#workflow"
-            className="text-sm text-black/60 transition hover:text-black"
-          >
-            How it works
-          </a>
-
-          <a
-            href="#architecture"
-            className="text-sm text-black/60 transition hover:text-black"
-          >
-            Architecture
-          </a>
+          {me?.role === "customer" ? (
+            <>
+              <Link href="/chat" prefetch={false}>Chat</Link>
+              <Link href="/orders" prefetch={false}>Orders</Link>
+              <Link href="/tickets" prefetch={false}>Tickets</Link>
+            </>
+          ) : (
+            <span className="hidden items-center gap-6 text-black/60 md:flex">
+              <a href="#product" className="hover:text-black">Product</a>
+              <a href="#workflow" className="hover:text-black">How it works</a>
+              <a href="#architecture" className="hover:text-black">Architecture</a>
+            </span>
+          )}
         </nav>
 
-        <div className="flex items-center gap-2 sm:gap-3">
+        {me ? <SignOut /> : <div className="flex items-center gap-2 sm:gap-3">
           <Link
             href="/login"
             className="rounded-lg px-3.5 py-2.5 text-sm font-medium text-black/70 transition hover:bg-black/5 hover:text-black"
@@ -67,8 +63,11 @@ export function Navbar() {
             Get started
             <span>→</span>
           </Link>
-        </div>
+        </div>}
       </div>
     </header>
   );
+  return me && publicPage
+    ? <AccountBoundary accountId={me.id} redirectOnSignOut={false}>{header}</AccountBoundary>
+    : header;
 }

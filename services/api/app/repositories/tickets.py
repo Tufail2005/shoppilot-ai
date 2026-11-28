@@ -138,7 +138,9 @@ async def create_ticket(
     order_id: uuid.UUID | None,
     subject: str,
     description: str | None,
-) -> dict:
+    client_request_id: uuid.UUID | None,
+    creation_fingerprint: bytes | None,
+) -> dict | None:
     await cursor.execute(
         f"""
         INSERT INTO public.tickets (
@@ -147,22 +149,43 @@ async def create_ticket(
             subject,
             description,
             status,
-            priority
+            priority,
+            client_request_id,
+            creation_fingerprint
         )
-        VALUES (%s, %s, %s, %s, 'open', 'medium')
+        VALUES (%s, %s, %s, %s, 'open', 'medium', %s, %s)
+        ON CONFLICT (customer_id, client_request_id)
+        WHERE client_request_id IS NOT NULL DO NOTHING
         RETURNING {_TICKET_COLUMNS}
         """,
-        [customer_id, order_id, subject, description],
+        [customer_id, order_id, subject, description, client_request_id, creation_fingerprint],
     )
 
     row = await cursor.fetchone()
 
     if row is None:
-        raise RuntimeError("Ticket creation returned no row")
+        return None
 
     column_names = [column.name for column in cursor.description]
 
     return dict(zip(column_names, row, strict=True))
+
+
+async def get_creation_attempt(
+    cursor: AsyncCursor, *, customer_id: uuid.UUID, client_request_id: uuid.UUID
+) -> dict | None:
+    await cursor.execute(
+        f"""
+        SELECT {_TICKET_COLUMNS}, creation_fingerprint
+        FROM public.tickets
+        WHERE customer_id = %s AND client_request_id = %s
+        """,
+        [customer_id, client_request_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    return dict(zip((column.name for column in cursor.description), row, strict=True))
 
 
 async def update_ticket(

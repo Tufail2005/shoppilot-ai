@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import type { BrowserContext, Page } from "@playwright/test";
+import { createClient } from "@supabase/supabase-js";
 
 // Documented Supabase CLI local demo keys (`supabase status`). Local
 // stack only; CI can override them with E2E_* variables.
@@ -123,10 +124,69 @@ export async function createTestUser(role: TestRole): Promise<TestUser> {
 }
 
 export async function deleteTestUser(user: TestUser): Promise<void> {
-  await fetch(adminUrl(`/users/${user.id}`), {
+  const response = await fetch(adminUrl(`/users/${user.id}`), {
     method: "DELETE",
     headers: serviceHeaders(),
   });
+  if (!response.ok) throw new Error(`Auth fixture cleanup failed (${response.status})`);
+}
+
+export function disposableCommerceStack(): boolean {
+  const url = new URL(PUBLIC_SUPABASE_URL);
+  return /^shoppilot_phase610_[0-9a-f]{12}$/.test(process.env.E2E_DISPOSABLE_STACK ?? "") &&
+    url.hostname === "127.0.0.1" && Number(url.port) > 54322 &&
+    Boolean(process.env.E2E_SERVICE_ROLE_KEY);
+}
+
+export async function commerceFixture<T>(
+  resource: "orders" | "order_items" | "tickets" | "ticket_messages" | "audit_logs",
+  method: "POST" | "DELETE",
+  data: string | Record<string, unknown>,
+): Promise<T> {
+  if (!disposableCommerceStack()) throw new Error("Commerce fixtures require the disposable stack");
+  const target = `${PUBLIC_SUPABASE_URL}/rest/v1/${resource}${typeof data === "string" ? `?${data}` : ""}`;
+  const response = await fetch(target, {
+    method,
+    headers: { ...serviceHeaders(), Prefer: "return=representation" },
+    body: typeof data === "string" ? undefined : JSON.stringify(data),
+  });
+  if (!response.ok) throw new Error(`Commerce fixture ${method} ${resource} failed (${response.status})`);
+  const rows = await response.json() as T[];
+  return rows[0];
+}
+
+export async function deleteCommerceUser(user: TestUser) {
+  await commerceFixture("audit_logs", "DELETE", `actor_id=eq.${user.id}`);
+  await commerceFixture("tickets", "DELETE", `customer_id=eq.${user.id}`);
+  await commerceFixture("orders", "DELETE", `customer_id=eq.${user.id}`);
+  await deleteTestUser(user);
+}
+
+export async function refreshDisposableSession(page: Page, user: TestUser) {
+  if (!disposableCommerceStack()) throw new Error("Session refresh requires the disposable stack");
+  const cookie = (await page.context().cookies()).find(({ name }) => name === AUTH_COOKIE_NAME);
+  if (!cookie?.value.startsWith("base64-")) throw new Error("Test session cookie is missing");
+  const session: { refresh_token: string } = JSON.parse(
+    Buffer.from(cookie.value.slice("base64-".length), "base64url").toString(),
+  );
+  const anonKey = process.env.E2E_ANON_KEY;
+  if (!anonKey) throw new Error("Disposable anon key is missing");
+  const supabase = createClient(PUBLIC_SUPABASE_URL, anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  const { data, error } = await supabase.auth.refreshSession({ refresh_token: session.refresh_token });
+  if (error || !data.session || data.session.user.id !== user.id) {
+    throw new Error("Disposable session refresh failed");
+  }
+  await page.context().addCookies([{
+    ...cookie, value: `base64-${Buffer.from(JSON.stringify(data.session)).toString("base64url")}`,
+  }]);
+  // Deliver the same event the Supabase client broadcasts across tabs.
+  await page.evaluate(({ name, session }) => {
+    const channel = new BroadcastChannel(name);
+    channel.postMessage({ event: "TOKEN_REFRESHED", session });
+    channel.close();
+  }, { name: cookie.name, session: data.session });
 }
 
 export async function signIn(

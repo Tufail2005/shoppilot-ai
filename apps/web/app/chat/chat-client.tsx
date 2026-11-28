@@ -1,6 +1,6 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 import {
   useCallback,
   useEffect,
@@ -23,6 +23,10 @@ import {
   type FeedbackRating,
 } from "@/lib/chat";
 import { createClient } from "@/lib/supabase/browser";
+import { chatHref } from "@/lib/chat-location";
+import { statusLabel, type OrderSummary } from "@/lib/commerce";
+import { ticketIntent } from "@/lib/ticket-intent";
+import { TicketEditor } from "../tickets/ticket-editor";
 
 const PAGE_SIZE = 50;
 const MAX_MESSAGE_CHARS = 3200;
@@ -36,13 +40,23 @@ type PendingSend = {
   optimistic: ChatMessage & { client_message_id: string };
 };
 
-export function ChatClient() {
-  const router = useRouter();
+type SelectedOrder = Pick<OrderSummary, "id" | "status">;
+type TicketDraft = { subject: string; description: string; order: SelectedOrder | null };
 
+export function ChatClient({ accountId, initialOrder, initialConversation, explicitWorkspace, notices }: {
+  accountId: string;
+  initialOrder: SelectedOrder | null;
+  initialConversation: string | null;
+  explicitWorkspace: boolean;
+  notices: string[];
+}) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
-  const selectedIdRef = useRef<string | null>(null);
+  const selectedIdRef = useRef(initialConversation);
+  const initialHistory = useRef(initialConversation);
+  const skipAutoSelection = useRef(explicitWorkspace);
+  const orderRef = useRef(initialOrder);
   const historyRef = useRef<ChatMessage[]>([]);
   const userIdRef = useRef<string | null>(null);
   const customerVersion = useRef(0);
@@ -52,12 +66,16 @@ export function ChatClient() {
   const [token, setToken] = useState<string | null>(null);
   const [userId, setUserId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState(initialConversation);
+  const [order, setOrder] = useState(initialOrder);
+  const [workspaceNotices, setWorkspaceNotices] = useState(notices);
   const [historyTotal, setHistoryTotal] = useState(0);
-  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(Boolean(initialConversation));
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const [ticketDraft, setTicketDraft] = useState<TicketDraft | null>(null);
+  const [createdTicket, setCreatedTicket] = useState<string | null>(null);
 
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
 
@@ -70,7 +88,14 @@ export function ChatClient() {
     return supabaseRef.current;
   }, []);
 
-  const leaveConversation = useCallback(() => {
+  const clearOrder = useCallback((conversationId: string | null) => {
+    orderRef.current = null;
+    setOrder(null);
+    setWorkspaceNotices([]);
+    window.history.replaceState(null, "", chatHref(null, conversationId));
+  }, []);
+
+  const invalidateConversationRequests = useCallback(() => {
     conversationVersion.current++;
     lastSend.current = null;
     abortRef.current?.abort();
@@ -79,14 +104,25 @@ export function ChatClient() {
     historyRef.current = [];
   }, []);
 
+  const leaveConversation = useCallback(() => {
+    invalidateConversationRequests();
+    initialHistory.current = null;
+    skipAutoSelection.current = true;
+    setDraft("");
+    setTicketDraft(null);
+    setCreatedTicket(null);
+  }, [invalidateConversationRequests]);
+
   const invalidateCustomerRequests = useCallback(() => {
     customerVersion.current++;
-    leaveConversation();
-  }, [leaveConversation]);
+    invalidateConversationRequests();
+  }, [invalidateConversationRequests]);
 
   const resetCustomerState = useCallback(() => {
-    invalidateCustomerRequests();
+    customerVersion.current++;
+    leaveConversation();
     selectedIdRef.current = null;
+    orderRef.current = null;
     userIdRef.current = null;
 
     dispatch({ type: "reset" });
@@ -94,12 +130,14 @@ export function ChatClient() {
     setUserId(null);
     setConversations([]);
     setSelectedId(null);
+    setOrder(null);
+    setWorkspaceNotices([]);
     setHistoryTotal(0);
     setLoadingHistory(false);
     setDraft("");
     setFeedbackError(null);
     setLoadError(null);
-  }, [invalidateCustomerRequests]);
+  }, [leaveConversation]);
 
   const refreshConversations = useCallback(
     async (authToken: string) => {
@@ -166,6 +204,7 @@ export function ChatClient() {
       }
 
       leaveConversation();
+      clearOrder(conversationId);
 
       selectedIdRef.current = conversationId;
       setSelectedId(conversationId);
@@ -179,7 +218,7 @@ export function ChatClient() {
         void loadMessages(token, conversationId, false);
       }
     },
-    [leaveConversation, loadMessages, token],
+    [clearOrder, leaveConversation, loadMessages, token],
   );
 
   useEffect(() => {
@@ -191,9 +230,8 @@ export function ChatClient() {
         return;
       }
 
-      if (!session) {
+      if (!session || session.user.id !== accountId) {
         resetCustomerState();
-        router.replace("/login?redirectTo=/chat");
         return;
       }
 
@@ -214,7 +252,7 @@ export function ChatClient() {
       invalidateCustomerRequests();
       data.subscription.unsubscribe();
     };
-  }, [invalidateCustomerRequests, resetCustomerState, router, supabase]);
+  }, [accountId, invalidateCustomerRequests, resetCustomerState, supabase]);
 
   useEffect(() => {
     if (!token) {
@@ -223,6 +261,11 @@ export function ChatClient() {
 
     let cancelled = false;
     const version = customerVersion.current;
+    const restoreId = initialHistory.current;
+    if (restoreId) {
+      initialHistory.current = null;
+      void loadMessages(token, restoreId, false);
+    }
 
     void listConversations(token)
       .then((data) => {
@@ -233,7 +276,7 @@ export function ChatClient() {
         setConversations(data.items);
         const first = data.items[0];
 
-        if (first && selectedIdRef.current === null) {
+        if (first && selectedIdRef.current === null && !skipAutoSelection.current) {
           selectConversation(first.id);
         }
       })
@@ -246,7 +289,7 @@ export function ChatClient() {
     return () => {
       cancelled = true;
     };
-  }, [selectConversation, token]);
+  }, [loadMessages, selectConversation, token]);
 
   async function handleSend(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -254,7 +297,7 @@ export function ChatClient() {
     const content = draft.trim();
     const byteLength = new TextEncoder().encode(content).length;
 
-    if (!token || !content || sendingRef.current || loadingHistory) {
+    if (!token || !content || sendingRef.current || loadingHistory || ticketDraft) {
       return;
     }
 
@@ -264,6 +307,12 @@ export function ChatClient() {
     }
 
     setDraft("");
+    const issue = ticketIntent(content);
+    if (issue) {
+      setCreatedTicket(null);
+      setTicketDraft({ ...issue, order: orderRef.current });
+      return;
+    }
 
     const conversationId = selectedIdRef.current ?? newId();
     const clientMessageId = newId();
@@ -315,6 +364,10 @@ export function ChatClient() {
         message: optimistic.content,
         signal: controller.signal,
       })) {
+        if (abortRef.current !== controller) return;
+        if (chatEvent.type === "conversation" && chatEvent.conversation.id === conversationId) {
+          window.history.replaceState(null, "", chatHref(orderRef.current?.id ?? null, conversationId));
+        }
         dispatch({ type: "event", requestId, event: chatEvent });
       }
 
@@ -373,6 +426,7 @@ export function ChatClient() {
 
   function handleNewConversation() {
     leaveConversation();
+    clearOrder(null);
     selectedIdRef.current = null;
 
     setSelectedId(null);
@@ -381,14 +435,6 @@ export function ChatClient() {
     setLoadError(null);
     setFeedbackError(null);
     dispatch({ type: "reset" });
-  }
-
-  async function handleSignOut() {
-    resetCustomerState();
-    await supabase().auth.signOut();
-    // A full navigation drops the client router cache, so Back cannot
-    // restore the rendered chat after the session cookies are gone.
-    window.location.replace("/login");
   }
 
   const statusText = (() => {
@@ -417,13 +463,6 @@ export function ChatClient() {
         <aside className="w-full shrink-0 rounded-2xl bg-slate-900 p-4 lg:w-72">
           <div className="flex items-center justify-between gap-2">
             <h1 className="text-lg font-semibold">Support chat</h1>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="rounded-lg px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-white"
-            >
-              Sign out
-            </button>
           </div>
 
           <button
@@ -463,7 +502,29 @@ export function ChatClient() {
             <p className="text-xs text-slate-500" aria-hidden="true">
               {userId ? "Signed in" : ""}
             </p>
+            <button type="button" disabled={!token || Boolean(ticketDraft)} className="text-sm underline disabled:opacity-50"
+              onClick={() => {
+                setCreatedTicket(null);
+                setTicketDraft({ subject: "", description: "", order: orderRef.current });
+              }}>Create ticket</button>
           </div>
+
+          {workspaceNotices.length > 0 && (
+            <div role="status" className="space-y-2 border-b border-slate-800 p-4">
+              {workspaceNotices.map((notice) => <p key={notice}>{notice}</p>)}
+              <button type="button" className="underline" onClick={() => clearOrder(selectedId)}>Clear selection</button>
+            </div>
+          )}
+          {order && (
+            <section aria-label="Selected order" className="space-y-2 border-b border-slate-800 p-4">
+              <p className="break-all">
+                <Link href={`/orders/${order.id}`} prefetch={false} className="underline">Order {order.id}</Link>
+                {" · "}{statusLabel(order.status)}
+              </p>
+              <p className="text-sm text-slate-300">AI answers from the store knowledge base. It cannot inspect live orders, track shipments, or modify orders.</p>
+              <button type="button" className="underline" onClick={() => clearOrder(selectedId)}>Clear order</button>
+            </section>
+          )}
 
           <div
             className="flex-1 space-y-4 overflow-y-auto p-4"
@@ -478,7 +539,7 @@ export function ChatClient() {
 
             {chat.messages.length === 0 && !loadError && (
               <p className="text-sm text-slate-400">
-                Ask about returns, shipping, orders or your account.
+                Ask about store policies such as returns and shipping. For live order details, open My orders.
               </p>
             )}
 
@@ -556,6 +617,29 @@ export function ChatClient() {
           </div>
 
           <div className="border-t border-slate-800 p-4">
+            {ticketDraft && (
+              <section aria-label="Ticket draft" className="mb-4 space-y-3 rounded-lg border border-slate-600 p-4">
+                <h2 className="text-lg font-semibold">Review your support ticket</h2>
+                <p className="text-sm">Edit the draft before confirming. It will not be submitted until you confirm.</p>
+                <TicketEditor accountId={accountId} initialOrder={ticketDraft.order}
+                  initialSubject={ticketDraft.subject} initialDescription={ticketDraft.description}
+                  orderContextCleared={Boolean(ticketDraft.order && !order)}
+                  confirmLabel="Confirm and create ticket"
+                  onCancel={() => setTicketDraft(null)}
+                  onSuccess={(ticket) => {
+                    setCreatedTicket(ticket.id);
+                    setTicketDraft(null);
+                  }} />
+              </section>
+            )}
+            {createdTicket && (
+              <p role="status" className="mb-4 break-all">
+                Ticket created.{" "}
+                <Link href={`/tickets/${createdTicket}`} prefetch={false} className="underline">
+                  View ticket {createdTicket}
+                </Link>
+              </p>
+            )}
             <p
               role="status"
               className={`mb-2 min-h-5 text-xs ${
@@ -567,7 +651,7 @@ export function ChatClient() {
               {statusText}
             </p>
 
-            {(chat.status === "interrupted" || chat.status === "error") && (
+            {!ticketDraft && (chat.status === "interrupted" || chat.status === "error") && (
               <button
                 type="button"
                 className="mb-2 rounded-md bg-slate-800 px-3 py-2 text-xs"
@@ -598,12 +682,14 @@ export function ChatClient() {
                 rows={2}
                 maxLength={MAX_MESSAGE_CHARS}
                 placeholder="Type your message…"
+                disabled={Boolean(ticketDraft)}
                 className="min-h-12 flex-1 resize-none rounded-xl bg-slate-800 px-3 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:ring-2 focus:ring-indigo-500"
               />
               <button
                 type="submit"
                 disabled={
                   !token ||
+                  Boolean(ticketDraft) ||
                   loadingHistory ||
                   draft.trim().length === 0 ||
                   chat.status === "sending" ||

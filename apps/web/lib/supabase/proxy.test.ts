@@ -14,6 +14,21 @@ vi.mock("./env", () => ({
 
 afterEach(() => getUser.mockReset());
 
+it.each(["/orders/123", "/tickets/new", "/tickets/123"])(
+  "protects %s and preserves the query in the login return path",
+  async (pathname) => {
+    getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
+    const response = await proxy(new NextRequest(`http://localhost${pathname}?offset=20`));
+    expect(new URL(response.headers.get("location")!).searchParams.get("redirectTo"))
+      .toBe(`${pathname}?offset=20`);
+  },
+);
+
+it("does not protect similarly prefixed paths", async () => {
+  getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
+  expect((await proxy(new NextRequest("http://localhost/orders-public"))).status).toBe(200);
+});
+
 it.each([
   new AuthSessionMissingError(),
   new AuthApiError("Invalid JWT", 401, "bad_jwt"),

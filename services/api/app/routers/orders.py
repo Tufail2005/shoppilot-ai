@@ -24,6 +24,7 @@ async def list_orders(
     ],
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    customer_view: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     # Identity comes from the verified Supabase JWT.
@@ -36,6 +37,7 @@ async def list_orders(
                 user_id=user_id,
                 limit=limit,
                 offset=offset,
+                customer_view=customer_view,
             )
 
     return OrderListOut(
@@ -53,6 +55,7 @@ async def get_order(
         dict,
         Depends(get_current_user),
     ],
+    customer_view: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     # Identity comes from the verified Supabase JWT.
@@ -64,6 +67,7 @@ async def get_order(
                 cursor,
                 user_id=user_id,
                 order_id=order_id,
+                customer_view=customer_view,
             )
 
     return order

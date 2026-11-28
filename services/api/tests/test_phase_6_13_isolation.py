@@ -19,6 +19,7 @@ New coverage in this phase:
 
 import asyncio
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import psycopg
 import pytest
@@ -27,10 +28,12 @@ from pydantic import SecretStr
 
 from app.core import config
 from app.repositories import orders as orders_repository
+from app.repositories import ticket_messages as messages_repository
+from app.repositories import tickets as tickets_repository
 from app.services import orders as orders_service
 from app.services import ownership
 from app.services import tickets as tickets_service
-from tests.conftest import ADMIN_DATABASE_URL
+from tests.conftest import ADMIN_DATABASE_URL, API_DATABASE_URL
 from tests.security_support import (
     LOCAL_SERVICE_ROLE_KEY,
     LOCAL_SUPABASE_URL,
@@ -249,6 +252,152 @@ def test_valid_token_does_not_carry_its_old_admin_role(client):
         )
         assert denied.status_code == 404
         assert denied.json() == {"detail": "Order not found"}
+    finally:
+        delete_user(user)
+
+
+def test_customer_view_never_widens_after_profile_promotion(client, monkeypatch):
+    user = create_user(role="customer")
+    headers = _auth(user.access_token)
+    scope = {"customer_view": "true"}
+    try:
+        assert client.get("/me", headers=headers).json()["role"] == "customer"
+        for path in ("/orders", "/tickets"):
+            assert client.get(path, params=scope, headers=headers).json()["total"] == 0
+        with psycopg.connect(ADMIN_DATABASE_URL) as conn:
+            conn.execute("update public.profiles set role = 'admin' where id = %s", (user.id,))
+
+        async def unexpected(*args, **kwargs):
+            pytest.fail("A denied customer view queried associated rows")
+
+        monkeypatch.setattr(orders_repository, "list_order_items", unexpected)
+        monkeypatch.setattr(messages_repository, "list_messages", unexpected)
+        for path in (
+            "/orders", f"/orders/{CAROL_ORDER_ID}", "/tickets",
+            f"/tickets/{CAROL_TICKET_ID}", f"/tickets/{CAROL_TICKET_ID}/messages",
+        ):
+            assert client.get(path, params=scope, headers=headers).status_code == 403
+        assert client.get("/orders", headers=headers).json()["total"] > 0
+        assert client.get("/tickets", headers=headers).json()["total"] > 0
+    finally:
+        delete_user(user)
+
+
+def test_keyed_ticket_retries_share_one_committed_ticket_and_audit(client, admin_user, monkeypatch):
+    owner = create_user(role="customer")
+    other = create_user(role="customer")
+    key = str(uuid.uuid4())
+    headers = _auth(owner.access_token)
+    try:
+        order = create_order(owner)
+        payload = {
+            "subject": "  Order arrived damaged  ", "description": "   ",
+            "order_id": order, "client_request_id": key,
+        }
+        original = tickets_repository.get_creation_attempt
+        entrants = 0
+        ready = asyncio.Event()
+
+        async def synchronize(cursor, **kwargs):
+            nonlocal entrants
+            found = await original(cursor, **kwargs)
+            if found is None and str(kwargs["customer_id"]) == owner.id:
+                entrants += 1
+                if entrants == 2:
+                    ready.set()
+                await asyncio.wait_for(ready.wait(), timeout=5)
+            return found
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tickets_repository, "get_creation_attempt", synchronize)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                def submit(_):
+                    return client.post("/tickets", json=payload, headers=headers)
+                first, second = executor.map(submit, range(2))
+
+        assert entrants == 2
+        assert first.status_code == second.status_code == 201
+        ticket = first.json()
+        assert ticket == second.json()
+        assert ticket["order_id"] == order
+        assert ticket["assigned_to_type"] == "ai"
+        assert ticket["status"] == "open"
+        assert not {"client_request_id", "creation_fingerprint"} & ticket.keys()
+        assert _audit_count(actor_id=owner.id, action="ticket.created") == 1
+
+        changed = client.patch(
+            f"/tickets/{ticket['id']}", json={"priority": "high"},
+            headers=_auth(admin_user.access_token),
+        )
+        assert changed.status_code == 200
+        # Simulate a response lost after commit: the next identical operation
+        # returns the original id and the current ticket representation.
+        replay = client.post("/tickets", headers=headers, json={**payload, "subject": payload["subject"].strip(), "description": None})
+        assert replay.status_code == 201 and replay.json() == changed.json()
+        conflict = client.post("/tickets", headers=headers, json={**payload, "subject": "Other issue"})
+        assert conflict.status_code == 409
+        assert "Other issue" not in conflict.text and key not in conflict.text
+
+        other_headers = _auth(other.access_token)
+        assert client.post("/tickets", headers=other_headers, json=payload).status_code == 404
+        independent = client.post("/tickets", headers=other_headers, json={**payload, "order_id": None})
+        assert independent.status_code == 201 and independent.json()["id"] != ticket["id"]
+        assert _audit_count(actor_id=owner.id, action="ticket.created") == 1
+        with psycopg.connect(ADMIN_DATABASE_URL) as conn:
+            meta, = conn.execute(
+                "select metadata from public.audit_logs where actor_id = %s and action = 'ticket.created'",
+                (owner.id,),
+            ).fetchone()
+            assert not {"subject", "description", "client_request_id", "creation_fingerprint"} & meta.keys()
+
+        for assignment in ("client_request_id = gen_random_uuid()", "creation_fingerprint = null"):
+            with psycopg.connect(API_DATABASE_URL) as conn:
+                with pytest.raises(psycopg.errors.CheckViolation) as failure, conn.transaction():
+                    conn.execute(f"update public.tickets set {assignment} where id = %s", (ticket["id"],))
+                assert failure.value.diag.constraint_name == "tickets_creation_key_immutable"
+        with psycopg.connect(API_DATABASE_URL) as conn:
+            assert conn.execute(
+                "select count(*) from public.tickets where customer_id = %s and client_request_id = %s",
+                (owner.id, key),
+            ).fetchone() == (1,)
+            for candidate_key, fingerprint in ((key, None), (None, b"x" * 32), (key, b"x")):
+                with pytest.raises(psycopg.errors.CheckViolation) as failure, conn.transaction():
+                    conn.execute(
+                        "insert into public.tickets (customer_id, subject, client_request_id, creation_fingerprint) "
+                        "values (%s, 'Invalid key shape', %s, %s)",
+                        (owner.id, candidate_key, fingerprint),
+                    )
+                assert failure.value.diag.constraint_name == "tickets_creation_key_shape"
+    finally:
+        delete_user(owner)
+        delete_user(other)
+
+
+def test_keyed_audit_failure_leaves_key_retryable_and_validation_sanitized(client, monkeypatch):
+    user = create_user(role="customer")
+    headers = _auth(user.access_token)
+    payload = {"subject": "Audit retry", "client_request_id": str(uuid.uuid4())}
+    try:
+        malicious = "private-validation-test-value"
+        for body in (
+            {**payload, "client_request_id": malicious},
+            {**payload, "creation_fingerprint": malicious},
+            {**payload, "assigned_to_type": malicious},
+        ):
+            invalid = client.post("/tickets", headers=headers, json=body)
+            assert invalid.status_code == 422 and malicious not in invalid.text
+
+        async def fail_audit(*args, **kwargs):
+            raise psycopg.OperationalError("test audit write failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tickets_service.audit_repository, "insert_audit_log", fail_audit)
+            assert client.post("/tickets", headers=headers, json=payload).status_code == 503
+
+        assert client.get("/tickets?customer_view=true", headers=headers).json()["total"] == 0
+        assert _audit_count(actor_id=user.id, action="ticket.created") == 0
+        assert client.post("/tickets", headers=headers, json=payload).status_code == 201
+        assert _audit_count(actor_id=user.id, action="ticket.created") == 1
     finally:
         delete_user(user)
 

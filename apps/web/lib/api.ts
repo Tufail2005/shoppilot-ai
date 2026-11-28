@@ -1,7 +1,8 @@
+export const BROWSER_API_URL =
+  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 const API_URL =
   process.env.API_URL ??
-  process.env.NEXT_PUBLIC_API_URL ??
-  "http://localhost:8000";
+  BROWSER_API_URL;
 
 
 export async function getApiHealth() {
@@ -83,8 +84,20 @@ export type Me = {
 };
 
 export async function getMe(token: string): Promise<Me> {
-  const response = await fetch(`${API_URL}/me`, {
-    headers: { Authorization: `Bearer ${token}` },
+  return authenticatedJson("/me", token, {}, typeof window !== "undefined");
+}
+
+export async function authenticatedJson<T>(
+  path: string,
+  token: string,
+  init: RequestInit = {},
+  browser = false,
+): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(`${browser ? BROWSER_API_URL : API_URL}${path}`, {
+    ...init,
+    headers,
     cache: "no-store",
   });
 
@@ -92,5 +105,5 @@ export async function getMe(token: string): Promise<Me> {
     throw new ApiError(response.status);
   }
 
-  return response.json() as Promise<Me>;
+  return response.json() as Promise<T>;
 }

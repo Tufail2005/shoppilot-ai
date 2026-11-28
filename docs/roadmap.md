@@ -94,10 +94,10 @@ Completed:
 - Phase 4.2 integration tests against local Supabase
 - phase 4.3 -- GET /orders
 - Phase 4.4 —— GET /orders/{id} with server-side resource ownership and role checks.
-- phase 4.5 — GET /tickets, POST /tickets, GET /tickets/{id}, PATCH /tickets/{id} (update = agents only)
+- phase 4.5 — GET /tickets, POST /tickets, GET /tickets/{id}, PATCH /tickets/{id} (current authority: admin-only updates)
 - phase 4.6 — Pydantic schemas for all request/response models
 - phase 4.7 — ownership-check helper: assert_can_access_order(user, order_id)
-- phase 4.8 — Test matrix: run each endpoint as customer / agent / admin / anon, record expected vs actual
+- phase 4.8 — Test matrix: customer, admin, and unauthenticated access
 - phae 4.9 — Wire a minimal frontend page listing products to verify end-to-end
 - phase 5.1 — Create a Storage bucket documents in Supabase
 - phase 5.2 — Added validated admin PDF uploads with private Storage paths and an initial processing status.
@@ -119,12 +119,12 @@ Completed:
 
 ## Current target:
 
-Phase 7 — manual customer-chat acceptance on a disposable stack
+Phase 8 — Customer Orders and Tickets
 
 
 ## Next target:
 
-phase 8 - Customer pages
+Phase 9 — Memory, after Phase 8 acceptance
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -260,9 +260,9 @@ audit_logs (id, actor_id, action, resource, metadata)
 
 3.4 Add DB trigger: new auth user → auto-create profiles row with role = 'customer'
 
-3.5 Manually promote one test user to support_agent, another to admin (SQL update)
+3.5 Use customer and administrator test accounts.
 
-3.6 Create role enum: customer | support_agent | admin
+3.6 Human role enum: `customer | admin` (current since Phase 6.9.3).
 
 3.7 Next.js middleware: redirect unauthenticated users away from /dashboard/
 
@@ -286,17 +286,17 @@ audit_logs (id, actor_id, action, resource, metadata)
 
 4.2 GET /products, GET /products/{id} (public)
 
-4.3 GET /orders — customer sees own only; agent/admin see all
+4.3 GET /orders — customers see their own; administrators can see all.
 
 4.4 GET /orders/{id} — with ownership check (customer_id match or role ≥ agent)
 
-4.5 GET /tickets, POST /tickets, GET /tickets/{id}, PATCH /tickets/{id} (update = agents only)
+4.5 GET /tickets, POST /tickets, GET /tickets/{id}, PATCH /tickets/{id} (update = administrators only).
 
 4.6 Create Pydantic schemas for all request/response models
 
 4.7 Write ownership-check helper: assert_can_access_order(user, order_id)
 
-4.8 Test matrix: run each endpoint as customer / agent / admin / anon, record expected vs actual
+4.8 Test matrix: run each endpoint as customer, administrator, and unauthenticated caller.
 
 4.9 Wire a minimal frontend page listing products to verify end-to-end
 
@@ -618,23 +618,25 @@ summarization, order tools, ticket creation through chat, refunds, HITL,
 admin chat access, conversation deletion/editing/regeneration, document
 downloads, evals and analytics.
 
-## Phase 8 — Customer Pages
+## Phase 8 — Customer Orders and Tickets
 
-8.1 Build /orders (My Orders): list with status badges
+8.1 Customer navigation and server-side access reuse Supabase sessions and `GET /me`. Commerce GETs support a narrowing-only `customer_view=true`.
 
-8.2 Build /orders/[id]: items, totals, status timeline
+8.2 `/orders` displays the customer-scoped summary page and uses existing offset pagination.
 
-8.3 Add "Ask AI about this order" button → navigates to /chat?order={id} and pre-loads context
+8.3 `/orders/[id]` displays stored totals, historical item prices, and the undated current-status progression. It links to order-specific chat and ticket creation.
 
-8.4 Build /tickets (My Tickets) list
+8.4 `/chat?order={id}` verifies the order for display. After a send commits, `c={conversation_id}` restores independently verified history alongside the verified order on refresh. The order card does not enter RAG.
 
-8.5 Build /tickets/[id] detail page
+8.5 `/tickets` lists the customer’s tickets with assignment type and existing pagination/ordering.
 
-8.6 Build /tickets/new form (subject, description, optional order link)
+8.6 `/tickets/[id]` displays ticket details and paged customer-visible messages. Assignment does not indicate processing.
 
-8.7 Add chat intent: if user asks to file a ticket → agent (for now: simple rule) calls POST /tickets with drafted content, confirm before submit
+8.7 `/tickets/new` supports a general or order-linked ticket. `POST /tickets` accepts an optional per-customer creation key; the Phase 8 forms supply it, retry with the same normalized payload, and wait for confirmed success.
 
-8.8 Test full flow: chat → ticket created → visible in My Tickets
+8.8 Chat proposes an editable draft only for an explicit customer request or Create ticket action. The customer must confirm; the existing ticket service commits the ticket and audit record. The resulting link uses the actual ticket ID and is not added to chat history.
+
+8.9 Verify authorization, isolation, reply integrity, ticket idempotency, and host/Docker session handling using deterministic providers and disposable stacks. See `docs/remediation.md` for the verification commands and acceptance scope.
 
 ## Phase 9 — Memory
 
@@ -680,7 +682,7 @@ downloads, evals and analytics.
 
 11.4 get_ticket(ticket_id) — with ownership/RBAC check
 
-11.5 create_ticket(customer_id, subject, description, order_id)
+11.5 `create_ticket(subject, description, order_id)` — derive the customer exclusively from trusted `AIContext`.
 
 11.6 check_return_policy(order_id) → RAG call scoped to policy docs + order data
 
@@ -693,6 +695,8 @@ downloads, evals and analytics.
 11.10 Add authorization layer: tool result stripped if user lacks access
 
 11.11 Bind tools to LangGraph agent; test each tool individually via agent
+
+11.12 Add `list_orders` and `list_tickets` with typed inputs and outputs, bounded customer-scoped filtering and pagination, and trusted `AIContext` identity. Recheck capability and ownership per call, execute through deterministic services, and record sanitized tool-run results.
 
 ## Phase 12 — Multi-step Workflows
 
@@ -714,13 +718,19 @@ get_order → check_return_policy → calculate_refund → decision
 
 12.7 Test abuse: customer asking refund on someone else's order → blocked
 
+12.8 Add durable automated ticket processing. Assignment alone does not execute work. Create jobs transactionally; claim jobs atomically with one active job per ticket, lease expiry, and stale-worker fencing.
+
+12.9 Investigate using authorized ticket/order data and knowledge retrieval. Validate and authorize every tool call. Persist customer-visible AI ticket messages and apply controlled status transitions against deterministic resolution criteria. Escalate when resolution is not possible.
+
+12.10 Verify bounded retries, interrupted-worker recovery, idempotent writes, and terminal failures that leave the ticket unresolved for review.
+
 ## Phase 13 — Human-in-the-Loop
 
 13.1 interrupt_before / interrupt at the approval node of refund workflow (LangGraph checkpoint holds state)
 
 13.2 On interrupt: insert escalations row with proposed_action JSON + conversation link
 
-13.3 Build /agent/escalations page (agent/admin only): queue with status badges
+13.3 Build the administrator-only escalation queue (`/admin/escalations`) for refund and ticket escalations.
 
 13.4 Build escalation detail page: conversation context, proposed action, order info
 
@@ -728,9 +738,9 @@ get_order → check_return_policy → calculate_refund → decision
 
 13.6 Reject: mark rejected → graph resumes with rejection → agent informs customer
 
-13.7 Reply Manually: agent types message → saved as agent message in same conversation → mark escalation resolved
+13.7 Allow an authorized administrator to reply during human takeover. Preserve the administrator attribution and message visibility rules.
 
-13.8 Add "human takeover" mode: agent claims conversation; AI pauses; "return to AI" resumes graph
+13.8 Add explicit administrator assignment, audited human takeover, and audited return to AI. Serialize takeover, reassignment, and approval/rejection against active worker execution; stale executions must not write outcomes.
 
 13.9 Test full loop end-to-end with a $200 refund
 

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import uuid
 
 from fastapi import HTTPException, status
@@ -41,10 +43,11 @@ async def list_tickets(
     user_id: uuid.UUID,
     limit: int,
     offset: int,
+    customer_view: bool = False,
 ) -> tuple[list[dict], int]:
-    role = await _get_role(cursor, user_id=user_id)
-
-    customer_id = user_id if role == "customer" else None
+    customer_id = await ownership.commerce_owner(
+        cursor, user_id=user_id, customer_view=customer_view
+    )
 
     return await tickets_repository.list_tickets(
         cursor,
@@ -59,10 +62,11 @@ async def get_ticket(
     *,
     user_id: uuid.UUID,
     ticket_id: uuid.UUID,
+    customer_view: bool = False,
 ) -> dict:
-    role = await _get_role(cursor, user_id=user_id)
-
-    customer_id = user_id if role == "customer" else None
+    customer_id = await ownership.commerce_owner(
+        cursor, user_id=user_id, customer_view=customer_view
+    )
 
     ticket = await tickets_repository.get_ticket(
         cursor,
@@ -87,6 +91,7 @@ async def create_ticket(
     subject: str,
     description: str | None,
     order_id: uuid.UUID | None,
+    client_request_id: uuid.UUID | None = None,
 ) -> dict:
     role = await _get_role(cursor, user_id=user_id)
 
@@ -96,11 +101,25 @@ async def create_ticket(
             detail="Only customers can create tickets",
         )
 
-    # If an order is linked, it must belong to this customer.
+    fingerprint = None
+    if client_request_id is not None:
+        # Compact ASCII JSON array: ordered fields, explicit nulls and canonical UUID.
+        canonical = json.dumps(
+            [subject, description, str(order_id) if order_id else None],
+            ensure_ascii=True, separators=(",", ":"),
+        )
+        fingerprint = hashlib.sha256(canonical.encode("ascii")).digest()
+        existing = await tickets_repository.get_creation_attempt(
+            cursor, customer_id=user_id, client_request_id=client_request_id
+        )
+        if existing is not None:
+            return _replay_creation(existing, fingerprint)
+
+    # A fresh link always uses the authenticated customer's owner predicate.
     if order_id is not None:
-        await ownership.assert_can_access_order(
+        await ownership.require_order(
             cursor,
-            user_id=user_id,
+            customer_id=user_id,
             order_id=order_id,
         )
 
@@ -112,7 +131,20 @@ async def create_ticket(
         order_id=order_id,
         subject=subject,
         description=description,
+        client_request_id=client_request_id,
+        creation_fingerprint=fingerprint,
     )
+
+    if ticket is None:
+        if client_request_id is not None:
+            # A concurrent insert won. READ COMMITTED gives this statement
+            # a fresh snapshot after ON CONFLICT has waited for that writer.
+            existing = await tickets_repository.get_creation_attempt(
+                cursor, customer_id=user_id, client_request_id=client_request_id
+            )
+            if existing is not None:
+                return _replay_creation(existing, fingerprint)
+        raise RuntimeError("Ticket creation returned no row")
 
     # Same transaction as the insert: an audit failure rolls the ticket
     # back. Only identifiers and lifecycle values are recorded; subject,
@@ -131,6 +163,12 @@ async def create_ticket(
         },
     )
 
+    return ticket
+
+
+def _replay_creation(ticket: dict, fingerprint: bytes | None) -> dict:
+    if ticket.pop("creation_fingerprint") != fingerprint:
+        raise HTTPException(409, "This ticket request was already used with different details")
     return ticket
 
 
@@ -240,12 +278,13 @@ async def list_ticket_messages(
     ticket_id: uuid.UUID,
     limit: int,
     offset: int,
+    customer_view: bool = False,
 ) -> tuple[list[dict], int]:
-    role = await _get_role(cursor, user_id=user_id)
-
     # Resource ownership is enforced before any message is read. A
     # customer can only resolve a ticket they own; admins resolve all.
-    customer_id = user_id if role == "customer" else None
+    customer_id = await ownership.commerce_owner(
+        cursor, user_id=user_id, customer_view=customer_view
+    )
 
     ticket = await tickets_repository.get_ticket(
         cursor,
@@ -264,7 +303,7 @@ async def list_ticket_messages(
     return await ticket_messages_repository.list_messages(
         cursor,
         ticket_id=ticket_id,
-        include_internal=role == "admin",
+        include_internal=customer_id is None,
         limit=limit,
         offset=offset,
     )

@@ -345,10 +345,48 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
 
 
+def phase8_upgrade(conn, stage, snapshot_path):
+    fields = ("client_request_id", "creation_fingerprint")
+    tickets = conn.execute(
+        "SELECT (to_jsonb(t) - %s::text[])::text FROM public.tickets t ORDER BY id",
+        (list(fields),),
+    ).fetchall()
+    assert tickets, "The Phase 7 upgrade fixture must contain tickets"
+    privileges = privilege_snapshot(conn)
+    if stage == "before-phase8":
+        snapshot_path.write_text(json.dumps({"tickets": tickets, "privileges": privileges}), encoding="utf-8")
+        return
+
+    before = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert [list(row) for row in tickets] == before["tickets"]
+    assert conn.execute(
+        "SELECT count(*) FROM public.tickets WHERE client_request_id IS NOT NULL OR creation_fingerprint IS NOT NULL"
+    ).fetchone() == (0,)
+    old_columns = {tuple(row) for row in before["privileges"].pop("columns")}
+    inherited = {
+        (grantor, grantee, table, field, privilege, grantable)
+        for grantor, grantee, table, column, privilege, grantable in old_columns
+        if table == "tickets" and column == "subject"
+        for field in fields
+    }
+    assert {row[1] for row in inherited} == {"postgres", "service_role", "shoppilot_api"}
+    assert set(privileges.pop("columns")) == old_columns | inherited
+
+    routines = [json.loads(row[0]) for row in privileges["routines"]
+                if json.loads(row[0])["routine_name"] == "enforce_ticket_creation_key"]
+    assert [(row["routine_schema"], row["grantee"], row["privilege_type"]) for row in routines] == [
+        ("private", "postgres", "EXECUTE"),
+    ]
+    privileges["routines"] = [row for row in privileges["routines"] if json.loads(row[0]) not in routines]
+    assert json.loads(json.dumps(privileges)) == before["privileges"]
+    print("Populated Phase 7 ticket upgrade preserved every ticket, RLS, and all existing role grants.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
         "before-m4", "before-claims", "after-claims", "after-migrations", "fresh-replay", "check",
+        "before-phase8", "after-phase8",
     ))
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
@@ -394,6 +432,8 @@ def main():
             before_claims(conn, args.snapshot)
         elif args.stage == "after-claims":
             after_claims(conn, args.snapshot)
+        elif args.stage in ("before-phase8", "after-phase8"):
+            phase8_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "

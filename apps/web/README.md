@@ -14,7 +14,8 @@ from the browser).
 | `NEXT_PUBLIC_API_URL` | browser | FastAPI base URL (`http://localhost:8000` locally). |
 | `API_URL` | RSC | FastAPI base URL reachable from the Next server. |
 
-`lib/supabase/env.ts` is the only place that reads them. All three
+`lib/supabase/env.ts` reads the Supabase settings and `lib/api.ts` uses
+the server and browser FastAPI URLs. All three Supabase
 clients (browser, RSC, proxy) pin one cookie name derived from the
 **public** URL: `sb-<first hostname label>-auth-token`. A separate
 server URL therefore cannot split the session.
@@ -62,3 +63,28 @@ the Supabase stack (`:54321`) to be running. It creates isolated
 afterwards (chat data cascades). Override with `E2E_BASE_URL`,
 `E2E_PUBLIC_SUPABASE_URL`, `E2E_SERVICE_ROLE_KEY`, `E2E_JWT_SECRET`,
 `E2E_CHANNEL` when the defaults do not apply.
+
+### Customer orders and tickets
+
+Products remain public. Customer navigation adds `/orders`, `/tickets`, and
+`/chat`; all three private route families verify the existing session and
+customer role on the server. Order totals are decimal strings with no assumed
+currency. Order chat displays a verified order card and restores owned
+conversation history via `c=`. The AI does not see the order card.
+
+Ticket creation from the form or chat uses a per-attempt UUID. After an
+uncertain result, retry with the original key or explicitly abandon the
+attempt. If the page was refreshed or closed, check My Tickets before
+starting again; drafts are not stored in the browser.
+
+Run commerce Playwright coverage with the disposable runner from the
+repository root. It starts the API and web processes, uses local fixture
+accounts, and cleans up the disposable stack:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -DockerWeb
+```
+
+The host run builds the web app with the disposable endpoints. Run it
+separately from other Next builds or dev servers in the same checkout.
