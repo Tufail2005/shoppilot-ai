@@ -54,6 +54,22 @@ def document_snapshot(conn):
     ).fetchall()
 
 
+def chat_snapshot(conn, conversation_id):
+    return conn.execute(
+        """
+        SELECT to_jsonb(c)::text,
+               (to_jsonb(m) - ARRAY['client_message_id', 'reply_to_message_id'])::text,
+               to_jsonb(f)::text
+        FROM public.conversations c
+        JOIN public.messages m ON m.conversation_id = c.id
+        LEFT JOIN public.feedback f ON f.message_id = m.id
+        WHERE c.id = %s
+        ORDER BY m.id
+        """,
+        (conversation_id,),
+    ).fetchall()
+
+
 def before_claims(conn, snapshot_path):
     with conn.transaction():
         assert conn.execute("SELECT count(*) FROM public.documents").fetchone() == (0,)
@@ -69,8 +85,26 @@ def before_claims(conn, snapshot_path):
             "INSERT INTO public.document_chunks (document_id, content, chunk_index) "
             "SELECT id, title, 0 FROM public.documents"
         )
+        conversation_id = conn.execute(
+            "INSERT INTO public.conversations (user_id, title) "
+            "VALUES (%s, 'Legacy conversation') RETURNING id",
+            (LEGACY_USERS[0][0],),
+        ).fetchone()[0]
+        message_id = conn.execute(
+            "INSERT INTO public.messages (conversation_id, role, content) "
+            "VALUES (%s, 'user', 'Legacy question'), (%s, 'assistant', 'Legacy answer') "
+            "RETURNING id, role",
+            (conversation_id, conversation_id),
+        ).fetchall()
+        assistant_id = next(row[0] for row in message_id if row[1] == "assistant")
+        conn.execute(
+            "INSERT INTO public.feedback (message_id, rating) VALUES (%s, 1)",
+            (assistant_id,),
+        )
         snapshot_path.write_text(json.dumps({
-            "privileges": privilege_snapshot(conn), "documents": document_snapshot(conn)
+            "privileges": privilege_snapshot(conn), "documents": document_snapshot(conn),
+            "conversation_id": str(conversation_id),
+            "chat": chat_snapshot(conn, conversation_id),
         }), encoding="utf-8")
 
 
@@ -115,6 +149,13 @@ def after_claims(conn, snapshot_path):
     check_claim_schema(conn)
     before = json.loads(snapshot_path.read_text(encoding="utf-8"))
     assert [list(row) for row in document_snapshot(conn)] == before["documents"]
+    conversation_id = before["conversation_id"]
+    assert [list(row) for row in chat_snapshot(conn, conversation_id)] == before["chat"]
+    assert conn.execute(
+        "SELECT count(*) FROM public.messages WHERE conversation_id = %s "
+        "AND (client_message_id IS NOT NULL OR reply_to_message_id IS NOT NULL)",
+        (conversation_id,),
+    ).fetchone() == (0,)
     assert conn.execute(
         "SELECT count(*) FROM public.documents "
         "WHERE ingestion_attempt IS NOT NULL OR ingestion_expires_at IS NOT NULL"
@@ -143,23 +184,86 @@ def after_claims(conn, snapshot_path):
         ("postgres", "shoppilot_api", "order_items", column, "SELECT", "NO")
         for column in order_item_columns
     }
-    assert new_columns - old_columns == expected
+    # Phase 7 chat persistence grants. information_schema expands each
+    # table-level SELECT/INSERT grant into one row per column; the two
+    # column-level UPDATE grants add one row each.
+    chat_tables = ("conversations", "messages", "feedback")
+    chat_columns = {
+        table: [
+            row[0]
+            for row in conn.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'public' AND table_name = %s "
+                "ORDER BY ordinal_position",
+                (table,),
+            )
+        ]
+        for table in chat_tables
+    }
+    expected |= {
+        ("postgres", "shoppilot_api", table, column, privilege, "NO")
+        for table, columns in chat_columns.items()
+        for column in columns
+        for privilege in ("SELECT", "INSERT")
+    }
+    expected |= {
+        ("postgres", "shoppilot_api", "conversations", "updated_at", "UPDATE", "NO"),
+        ("postgres", "shoppilot_api", "feedback", "rating", "UPDATE", "NO"),
+    }
+    # The two new message columns inherit every table-level grant that
+    # already covered the other message columns (owner and service_role).
+    # ``content`` is the template: no column-level grant exists on
+    # messages before Phase 7, so the inherited set is uniform.
+    expected |= {
+        (grantor, grantee, "messages", new_column, privilege, grantable)
+        for grantor, grantee, table, column, privilege, grantable in old_columns
+        if table == "messages" and column == "content"
+        for new_column in ("client_message_id", "reply_to_message_id")
+    }
+    unexpected = new_columns - old_columns
+    assert unexpected == expected, (
+        f"unexpected new column privileges: {sorted(unexpected - expected)}; "
+        f"missing: {sorted(expected - unexpected)}"
+    )
     assert not old_columns - new_columns
     assert {row[1] for row in expected} == {"postgres", "service_role", "shoppilot_api"}
     assert {row[4] for row in expected if row[1] == "shoppilot_api"} == {"SELECT", "INSERT", "UPDATE"}
 
-    # Table-level privileges: the only addition is the approved grant.
+    # Table-level privileges: the only additions are the approved grants.
     before_tables = {tuple(row) for row in before["privileges"].pop("tables")}
     after_tables = {tuple(row) for row in after.pop("tables")}
     added = after_tables - before_tables
     assert added and not before_tables - after_tables
-    assert all(
-        json.loads(row[0])["grantee"] == "shoppilot_api"
-        and json.loads(row[0])["table_name"] == "order_items"
-        and json.loads(row[0])["privilege_type"] == "SELECT"
-        and json.loads(row[0])["is_grantable"] == "NO"
-        for row in added
-    ), added
+    approved_table_grants = {
+        ("order_items", "SELECT"),
+        ("conversations", "SELECT"),
+        ("conversations", "INSERT"),
+        ("messages", "SELECT"),
+        ("messages", "INSERT"),
+        ("feedback", "SELECT"),
+        ("feedback", "INSERT"),
+    }
+    actual_table_grants = set()
+    for row in added:
+        payload = json.loads(row[0])
+        assert payload["grantee"] == "shoppilot_api"
+        assert payload["is_grantable"] == "NO"
+        actual_table_grants.add((payload["table_name"], payload["privilege_type"]))
+    assert actual_table_grants == approved_table_grants
+
+    # Phase 7 adds exactly one private trigger function. The migration
+    # revokes PUBLIC EXECUTE and grants nothing to the application or
+    # client roles, so the only new routine privilege is the owner's.
+    before_routines = {tuple(row) for row in before["privileges"].pop("routines")}
+    after_routines = {tuple(row) for row in after.pop("routines")}
+    new_routines = after_routines - before_routines
+    assert not before_routines - after_routines
+    assert len(new_routines) == 1
+    routine = json.loads(new_routines.pop()[0])
+    assert routine["grantee"] == "postgres"
+    assert routine["routine_schema"] == "private"
+    assert routine["routine_name"] == "enforce_message_reply_target"
+    assert routine["privilege_type"] == "EXECUTE"
 
     assert json.loads(json.dumps(after)) == before["privileges"]
     assert conn.execute(
@@ -168,11 +272,11 @@ def after_claims(conn, snapshot_path):
         (list(CLAIM_COLUMNS),),
     ).fetchone() == (0,)
     print(
-        f"Populated upgrade preserved 3 legacy documents and chunks; "
-        f"only {len(expected)} inherited column entries added ({len(old_columns)} -> {len(new_columns)}) "
-        f"and {len(added)} table grant(s); 6 shoppilot_api, 8 service_role, 8 owner, 0 client. "
-        "No explicit ACL or RLS changes."
+        "Populated upgrade preserved legacy documents, chunks, conversation, messages, and feedback. "
+        f"Exact privilege delta: {len(expected)} column entries, {len(added)} table grants, "
+        "one owner-only routine grant; no changes to client privileges or RLS."
     )
+    conn.execute("DELETE FROM public.conversations WHERE id = %s", (conversation_id,))
     conn.execute("DELETE FROM public.documents WHERE id = ANY(%s::uuid[])", (
         [json.loads(row[0])["id"] for row in before["documents"]],
     ))
@@ -226,15 +330,18 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
                    (SELECT count(*) FROM public.audit_logs a
                     WHERE a.resource = 'public.tickets' AND a.metadata ? 'ticket_id'
                       AND NOT EXISTS (SELECT FROM public.tickets t
-                                      WHERE t.id::text = a.metadata->>'ticket_id'))
+                                       WHERE t.id::text = a.metadata->>'ticket_id')),
+                   (SELECT count(*) FROM public.conversations),
+                   (SELECT count(*) FROM public.messages),
+                   (SELECT count(*) FROM public.feedback)
             """
         ).fetchone()
         rls = conn.execute(
             "SELECT count(*), count(*) FILTER (WHERE relrowsecurity) FROM pg_class "
             "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')"
         ).fetchone()
-        print(f"Disposable documents/chunks/objects/audit rows/orphans: {counts}. RLS: {rls}.")
-        if counts != (0, 0, 0, audit_count, 0) or rls != (14, 14):
+        print(f"Disposable documents/chunks/objects/audit rows/orphans/conversations/messages/feedback: {counts}. RLS: {rls}.")
+        if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (14, 14):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
 
 

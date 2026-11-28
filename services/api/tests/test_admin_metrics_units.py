@@ -46,6 +46,8 @@ _LABEL_KEYS = {
     "claim_event",
     "cleanup_stage",
     "cleanup_outcome",
+    "surface",
+    "rating",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}

@@ -68,11 +68,12 @@ granted and no row is written in this phase.
 Conversation scope
 ------------------
 
-``conversation_id`` is reserved on the context but rejected until a
-verified source exists. Conversation persistence belongs to Phase 7,
-and ticket message persistence to Phase 6.9.7; the backend role has no
-``public.conversations`` privilege today. The field is rejected rather
-than populated speculatively.
+``conversation_id`` is a lookup input, not proof of ownership. Phase 7
+adds a verified source: :func:`build_customer_request_context` re-reads
+``public.conversations`` through the conversation repository with a
+``user_id`` filter and fails closed when the customer does not own the
+conversation. The context itself is still a snapshot, not an
+authorization boundary: every later tool must re-check ownership.
 """
 
 import uuid
@@ -83,6 +84,7 @@ from typing import ClassVar
 from psycopg import AsyncCursor
 
 from app.core.observability import current_request_id
+from app.repositories import conversations as conversations_repository
 from app.repositories import profiles as profiles_repository
 from app.repositories import tickets as tickets_repository
 
@@ -149,6 +151,10 @@ class AIContextError(Exception):
     """
 
 
+class ConversationScopeDenied(AIContextError):
+    """The requested conversation is unknown or owned by another customer."""
+
+
 class CapabilityDenied(AIContextError):
     """Raised when a capability is missing, unknown or not enum-typed."""
 
@@ -187,12 +193,12 @@ class AIContext:
         ):
             raise AIContextError("AI context ticket identity is invalid")
 
-        # No verified conversation source exists in this phase. Refuse a
-        # scope that was never validated instead of trusting a caller.
-        if self.conversation_id is not None:
-            raise AIContextError(
-                "Conversation-scoped AI execution is not available"
-            )
+        # A conversation scope is only accepted as a UUID here; the
+        # builder proves ownership through a server-side lookup.
+        if self.conversation_id is not None and not isinstance(
+            self.conversation_id, uuid.UUID
+        ):
+            raise AIContextError("AI context conversation identity is invalid")
 
         if not isinstance(self.mode, AIExecutionMode):
             raise AIContextError("AI execution mode is invalid")
@@ -246,6 +252,7 @@ async def build_customer_request_context(
     *,
     user_id: uuid.UUID,
     ticket_id: uuid.UUID | None = None,
+    conversation_id: uuid.UUID | None = None,
     correlation_id: str | None = None,
 ) -> AIContext:
     """Build the AI context for a customer-initiated execution.
@@ -257,9 +264,10 @@ async def build_customer_request_context(
     ``customer`` — including administrators, so the AI can never act
     with administrative identity.
 
-    `ticket_id` is only a lookup input. The ticket is re-read with a
-    ``customer_id`` filter; a ticket owned by another customer, or one
-    that does not exist, fails closed with the same error.
+    `ticket_id` and `conversation_id` are only lookup inputs. Each is
+    re-read with a ``user_id`` filter; a resource owned by another
+    customer, or one that does not exist, fails closed with the same
+    error.
 
     `correlation_id` defaults to the ambient server-side request id and
     is never read from customer or model input.
@@ -270,6 +278,11 @@ async def build_customer_request_context(
 
     if ticket_id is not None and not isinstance(ticket_id, uuid.UUID):
         raise AIContextError("The AI execution ticket is invalid")
+
+    if conversation_id is not None and not isinstance(
+        conversation_id, uuid.UUID
+    ):
+        raise AIContextError("The AI execution conversation is invalid")
 
     role = await profiles_repository.get_profile_role(
         cursor,
@@ -296,6 +309,18 @@ async def build_customer_request_context(
                 "Ticket is not available to this customer"
             )
 
+    if conversation_id is not None:
+        conversation = await conversations_repository.get_conversation(
+            cursor,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
+
+        if conversation is None:
+            raise ConversationScopeDenied(
+                "Conversation is not available to this customer"
+            )
+
     if correlation_id is None:
         correlation_id = current_request_id()
 
@@ -304,7 +329,7 @@ async def build_customer_request_context(
     return AIContext(
         customer_id=user_id,
         ticket_id=ticket_id,
-        conversation_id=None,
+        conversation_id=conversation_id,
         mode=mode,
         capabilities=_MODE_CAPABILITIES[mode],
         correlation_id=correlation_id,

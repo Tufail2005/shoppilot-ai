@@ -203,8 +203,9 @@ def test_chat_history_is_cascade_deleted_with_the_account(conn):
         (user_id,),
     ).fetchone()[0]
     message_id = conn.execute(
-        "insert into public.messages (conversation_id, role, content) "
-        "values (%s, 'user', 'history') returning id",
+        "insert into public.messages "
+        "(conversation_id, role, content, client_message_id) "
+        "values (%s, 'user', 'history', gen_random_uuid()) returning id",
         (conversation_id,),
     ).fetchone()[0]
 

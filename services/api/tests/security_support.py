@@ -30,6 +30,11 @@ LOCAL_SERVICE_ROLE_KEY = (
 
 TEMP_PASSWORD = "Sec-Probe-Password-123!"
 
+# Standard local Supabase CLI JWT secret (development stack only).
+LOCAL_JWT_SECRET = (
+    "super-secret-jwt-token-with-at-least-32-characters-long"
+)
+
 
 @dataclass(frozen=True)
 class TempUser:

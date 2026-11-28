@@ -115,10 +115,11 @@ Completed:
 - phase 6.4 — Added authenticated POST /rag/query with server-derived roles, strict schemas, lazy providers, and sanitized errors.
 - phase 6.5 — Completed the live RAG matrix and verified answers, citations, grounding, and public/internal visibility.
 - phase 6.7 — Added provider concurrency limits, bounded retries, predictable HTTP failures, shutdown handling, and cancellation protection.
+- phase 7 — Customer chat: secured RAG-backed conversations with persistent history, validated-answer SSE, citations, feedback, and a request-identity-safe frontend.
 
 ## Current target:
 
-phase 7 - Conversation memory and LangGraph integration
+Phase 7 — manual customer-chat acceptance on a disposable stack
 
 
 ## Next target:
@@ -525,19 +526,97 @@ Progress: `docs/remediation.md` now separates implemented fixes, accepted limita
 
 ## Phase 7 — Customer Chat
 
-7.1 Build /chat page: message list, input box, send button
+7.1 Build /chat page: message list, input box, send button
 
-7.2 Create conversations + messages endpoints (POST /conversations, GET /conversations/{id}/messages)
+7.2 Create conversations + messages endpoints (POST /conversations, GET /conversations/{id}/messages)
 
-7.3 On first message: create conversation; on each send: save user message → call RAG → save assistant message with citations
+7.3 On first message: create conversation; on each send: save user message → call RAG → save assistant message with citations
 
-7.4 Render citations under assistant messages (clickable → document title)
+7.4 Render citations under assistant messages (clickable → document title)
 
-7.5 Add SSE streaming from FastAPI (StreamingResponse) → render tokens incrementally
+7.5 Add SSE streaming from FastAPI (StreamingResponse) → render tokens incrementally
 
-7.6 Add sidebar listing past conversations (GET /conversations), click to reload history
+7.6 Add sidebar listing past conversations (GET /conversations), click to reload history
 
-7.7 Add thumbs up/down button per message → write to feedback table
+7.7 Add thumbs up/down button per message → write to feedback table
+
+Status: **Complete — functional acceptance passed. Phase 8 may begin.**
+Implemented as one secured vertical slice. The approved deviation from
+the original sketch: conversations are not created by `POST /conversations`;
+the browser generates the conversation UUID and the first `POST
+/conversations/{id}/messages` creates the conversation atomically with the
+user message. SSE streams validated answer events (`conversation`,
+`user_message`, `status`, `assistant_message`, `done`, `error`), not raw
+model tokens, and the validated answer is persisted before delivery.
+Citations are stored as validated snapshots and listed by document title
+(no document download). Feedback is an owner-scoped, assistant-only upsert
+on `POST /messages/{id}/feedback`.
+
+Delivered guarantees:
+
+- Migration `20261128090000_phase_7_1_chat_persistence.sql`: two message
+  columns, NOT VALID shape checks, idempotency and one-reply indexes, a
+  same-conversation composite foreign key, a reply-target trigger, ordering
+  indexes, and exact `SELECT`/`INSERT` (plus two column `UPDATE`) grants.
+  `messages` stays append-only for the application role.
+- `client_message_id` binds an idempotency key to its persisted content;
+  same key + different content is a sanitized 409; a completed replay
+  returns the committed assistant message (including its real rating)
+  without provider calls.
+- Process-local single-flight admission (one active send per conversation,
+  bounded registry, no DB connection held during Gemini). Database
+  uniqueness remains the cross-process backstop.
+- Customer-only endpoints; no admin chat access. Ownership is enforced by
+  server-derived identity in every query, and ambiguous commits are
+  reconciled with ownership, role, content and reply-link verification.
+- Frontend `apps/web/lib/sse.ts` incremental parser (split UTF-8/CRLF,
+  multiple events per chunk, partial JSON, bounded buffers) and a
+  request-identity reducer that ignores stale events, treats EOF without a
+  terminal event as interrupted, retries with the same message ID, and
+  clears state on logout/account switch.
+- Five chat metric series; one bounded terminal outcome per request,
+  including pre-stream failures. No message content or identifiers in
+  labels.
+- `GET /me` returns only the verified caller ID and database role
+  (`Cache-Control: no-store`); the frontend uses it for role-aware login
+  navigation and the `/chat` guard. All Supabase clients pin one auth
+  cookie name derived from the public URL, so browser, RSC and proxy share
+  the session even when the server uses a Docker-reachable Supabase URL.
+- Missing or rejected Supabase sessions redirect to login. An inconclusive
+  Auth check caused by connectivity failure, rate limiting, or an upstream
+  error returns a non-cacheable 503 on protected routes, preserving browser
+  cookies and withholding chat.
+
+Final verification:
+
+| Check | Result |
+| --- | --- |
+| `Invoke-Phase610Tests.ps1 -Mode Fresh` | All 17 migrations and both claim constraints verified; RLS enabled on 14/14 tables. |
+| `-Mode All`: regression | Targeted runs: 3, 29, and 5 passed. Full suite: 1,657 passed (including 6 `/me` tests), 21 skips. Security rerun: 345 passed. Populated upgrade and disposable-stack cleanup verified. |
+| `-Mode All`: live Gemini | RAG: 18 passed, 1 failed, 1 skipped; all 13 RAG matrix cases passed with zero visibility violations. Knowledge-base lifecycle: 18 passed. The command exited 1 because `test_phase_7_live_customer_chat` hit Gemini generation `RateLimitError` (`provider_rate_limited` after one attempt), ending the stream with `error`. The batch was not retried. |
+| Live HTTP acceptance | 6/6 passed against running FastAPI, Supabase and Gemini. Covered real JWTs and `/me`, invalid/expired credentials, conversation creation/list/detail, SSE completion, persisted history and citations, feedback create/update, replay/conflict, customer isolation, and admin rejection. The live customer chat answered the same returns question as the rate-limited case, cited the expected public policy, and persisted the citation. This run replaces Postman acceptance; Postman MCP credentials remain unavailable. |
+| Browser | 11/11 Playwright tests passed in Chrome. A separate controlled transport-outage check also passed: with FastAPI unreachable, authenticated `/chat` showed “Account check unavailable”; with Supabase Auth unreachable, it returned 503 with no login redirect. Restoring each connection brought chat back on reload without signing in again. |
+| Frontend | 52 unit tests passed, including 6 proxy regressions. TypeScript and production build passed. Lint: 0 errors, 4 existing warnings. |
+
+The full backend pass excludes 20 opt-in live RAG/Gemini cases
+(`RAG_ACCEPTANCE=0`) and records one module-level skip for the separate
+live HTTP suite (`LIVE_API_ACCEPTANCE=1` to run it). In the live RAG pass,
+the optional Q2 repeat was skipped because `RAG_ACCEPTANCE_Q2_REPEATS`
+was unset. Repository search found no consumers of the removed `/auth/me`
+route.
+
+To repeat the Postman-equivalent check, set `LIVE_API_ACCEPTANCE=1` and run
+`pytest tests/test_phase_7_live_http_acceptance.py` from `services/api` with
+the local API and Supabase running and the public returns policy seeded.
+Gemini rate limits can still interrupt individual sends or batch verification.
+Docker authentication was verified over HTTP against the web container;
+the full browser suite ran on the host. Changing the public Supabase
+hostname changes the auth cookie name and requires signing in again.
+
+Deferred (unchanged): LangGraph, previous-message injection, memory or
+summarization, order tools, ticket creation through chat, refunds, HITL,
+admin chat access, conversation deletion/editing/regeneration, document
+downloads, evals and analytics.
 
 ## Phase 8 — Customer Pages
 

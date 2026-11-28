@@ -1,6 +1,7 @@
 """Opt-in live RAG acceptance with fixture-owned synthetic evidence."""
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -11,6 +12,7 @@ from dataclasses import replace
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from app.auth import get_current_user
 from app.core.config import get_settings
@@ -35,6 +37,14 @@ from app.services.rag_prompt import (
     build_rag_prompt,
 )
 from tests.conftest import TEST_USERS, _override_get_current_user, assert_empty_rag_corpus
+from tests.security_support import (
+    LOCAL_SERVICE_ROLE_KEY,
+    LOCAL_SUPABASE_URL,
+    create_user,
+    delete_user,
+    require_stack,
+    user_headers,
+)
 from tests.rag_acceptance_matrix import (
     CUSTOMER,
     CUSTOMER_FORBIDDEN_TOKENS,
@@ -976,3 +986,47 @@ def test_zz_phase_6_5_matrix_report(runner: _CaseRunner):
         f"Phase 6.5: {len(CASES)} cases recorded, "
         "0 visibility violations across the run."
     )
+
+
+def test_phase_7_live_customer_chat(client, kb_documents, monkeypatch):
+    require_stack()
+    monkeypatch.delitem(app.dependency_overrides, get_current_user, raising=False)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "supabase_url", LOCAL_SUPABASE_URL)
+    monkeypatch.setattr(
+        settings, "supabase_service_role_key", SecretStr(LOCAL_SERVICE_ROLE_KEY)
+    )
+    customer = create_user()
+    headers = user_headers(customer.access_token)
+    path = f"/conversations/{uuid.uuid4()}/messages"
+    case = QUESTION_MATRIX[0]
+    try:
+        response = client.post(
+            path,
+            headers=headers,
+            json={"client_message_id": str(uuid.uuid4()), "message": case.text},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = [
+            block.split("\n", 1)
+            for block in response.text.strip().split("\n\n")
+            if block.startswith("event: ")
+        ]
+        assert events[-1][0] == "event: done"
+        (reply,) = [
+            json.loads(data.removeprefix("data: "))
+            for event, data in events
+            if event == "event: assistant_message"
+        ]
+        assert matches_fact_groups(normalize(reply["content"]), case.customer.fact_groups)
+        assert {item["chunk_id"] for item in reply["citations"]} == {
+            kb_documents[PUBLIC]["chunk_id"]
+        }
+        history = client.get(path, headers=headers)
+        assert history.status_code == 200
+        user_message, persisted_reply = history.json()["items"]
+        assert reply["reply_to_message_id"] == user_message["id"]
+        assert persisted_reply == reply
+    finally:
+        delete_user(customer)

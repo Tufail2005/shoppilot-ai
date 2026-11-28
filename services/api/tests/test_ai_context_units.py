@@ -198,7 +198,7 @@ class TestValidation:
             {"customer_id": None},
             {"customer_id": True},
             {"ticket_id": "not-a-uuid"},
-            {"conversation_id": uuid.uuid4()},
+            {"conversation_id": "not-a-uuid"},
             {"mode": "customer_request"},
             {"mode": "ticket_worker"},
             {"correlation_id": ""},
@@ -239,6 +239,7 @@ class TestBuilderSignature:
             "cursor",
             "user_id",
             "ticket_id",
+            "conversation_id",
             "correlation_id",
         ]
 
@@ -265,6 +266,7 @@ class TestBuilderInputValidation:
             {"user_id": None},
             {"user_id": 7},
             {"user_id": uuid.uuid4(), "ticket_id": "not-a-uuid"},
+            {"user_id": uuid.uuid4(), "conversation_id": "not-a-uuid"},
         ],
     )
     def test_invalid_lookup_inputs_fail_before_any_database_work(self, kwargs):

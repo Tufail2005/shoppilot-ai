@@ -5,6 +5,7 @@ import uuid
 from fastapi import HTTPException, status
 from psycopg import AsyncCursor
 
+from app.repositories import conversations as conversations_repository
 from app.repositories import orders as orders_repository
 from app.repositories import profiles as profiles_repository
 
@@ -60,3 +61,31 @@ async def assert_can_access_order(
         )
 
     return order
+
+
+async def assert_can_access_conversation(
+    cursor: AsyncCursor,
+    *,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+) -> dict:
+    """Return the conversation when the authenticated customer owns it.
+
+    Phase 7 has no administrator branch: a conversation is only ever
+    visible to its ``user_id``. A foreign and an unknown conversation
+    both raise the same 404 so existence is never disclosed.
+    """
+
+    conversation = await conversations_repository.get_conversation(
+        cursor,
+        conversation_id=conversation_id,
+        user_id=user_id,
+    )
+
+    if conversation is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+
+    return conversation

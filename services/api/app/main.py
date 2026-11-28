@@ -3,12 +3,12 @@ import logging
 from contextlib import aclosing, asynccontextmanager
 
 import psycopg
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
-from app.auth import close_auth_executor, get_current_user, start_auth_executor
+from app.auth import close_auth_executor, start_auth_executor
 from app.core.config import settings, validate_provider_budget
 from app.core.observability import (
     CorrelationMiddleware,
@@ -17,7 +17,7 @@ from app.core.observability import (
 )
 from app.core.provider_concurrency import ProviderLimiters, SHUTDOWN_GRACE_SECONDS
 from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
-from app.routers import admin, orders, products, rag, tickets
+from app.routers import admin, chat, me, orders, products, rag, tickets
 from app.services.document_cleanup import get_cleanup_manager, reset_cleanup_manager
 from app.services.document_recovery import (
     start_document_recovery,
@@ -139,6 +139,9 @@ app.include_router(orders.router)
 app.include_router(tickets.router)
 app.include_router(admin.router)
 app.include_router(rag.router)
+app.include_router(chat.router)
+app.include_router(chat.feedback_router)
+app.include_router(me.router)
 
 
 @app.get("/health")
@@ -169,7 +172,3 @@ async def database_health():
             detail="Database unavailable",
         ) from exc
 
-
-@app.get("/auth/me")
-async def auth_me(user=Depends(get_current_user)):
-    return user

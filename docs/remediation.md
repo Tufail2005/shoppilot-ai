@@ -694,8 +694,104 @@ Regression coverage: `tests/test_ai_context_units.py`, `tests/test_ai_context_in
 
 Regression coverage: `tests/test_phase_6_9_6_ticket_lifecycle.py`, `tests/test_phase_6_9_6_migrations.py`, `tests/test_phase_6_9_7_ticket_messages.py`, `tests/test_phase_6_9_8_ticket_audit.py`, `tests/test_phase_6_9_9_rag_authorization.py`, `tests/test_phase_6_9_10_seed_roles.py`, plus the updated privilege/RLS matrices and the `ai` retrieval case.
 
+### SOLVED-11: Customer chat persistence, idempotency and SSE (Phase 7)
+
+**Status: Implemented and covered by regression tests (local verification).**
+
+- Schema (`20261128090000`): `messages.client_message_id` (per-conversation
+  unique) and `messages.reply_to_message_id` (globally unique, one reply per
+  user message), NOT VALID shape checks so populated databases upgrade while
+  new rows are enforced, a same-conversation composite foreign key with
+  cascade, a narrow reply-target trigger (SECURITY DEFINER, empty
+  `search_path`, `EXECUTE` not granted to the application role), immutable
+  user-message role for stable reply targets, deterministic
+  ordering indexes, and exact grants: `SELECT`/`INSERT` on the three tables,
+  `UPDATE (updated_at)` on `conversations`, `UPDATE (rating)` on `feedback`.
+  No `UPDATE`/`DELETE` on `messages`; account deletion still cascades.
+- Authorization: every conversation/chat/feedback route is
+  `require_role("customer")`; every query filters by the JWT-derived
+  `user_id`. There is no admin chat path, and foreign vs unknown resources
+  are indistinguishable (`404`). Request bodies forbid `user_id`, `role`,
+  citations and assistant content; validation errors never echo input.
+- Idempotency: a replay of the same `client_message_id` with identical
+  persisted content returns the committed exchange without provider calls
+  and preserves the real feedback rating; a different content under the same
+  key is a sanitized `409`. Ambiguous commits are reconciled with ownership,
+  role, content and reply-link verification.
+- Concurrency: process-local single-flight admission (one active send per
+  conversation, bounded registry, immediate `409`, released on every exit
+  path). No database connection is held across Gemini. Database uniqueness
+  is the cross-process backstop; no distributed lock or queue.
+- Delivery: validated-answer SSE only (`conversation`, `user_message`,
+  `status`, `assistant_message`, `done`, `error`), UTF-8 framing, heartbeats,
+  sanitized pre-stream JSON errors vs post-header error events, committed
+  rows only, committed history preserved on delivery failure, cancellation
+  propagated and the generation task tracked/cleaned up.
+- Frontend: typed client, incremental SSE parser (split UTF-8/CRLF, partial
+  JSON, bounded buffers), request-identity reducer (stale events ignored,
+  EOF without terminal event = interrupted, optimistic reconciliation, no
+  duplicate history messages), explicit retry with the original key,
+  customer state cleared on logout/account switch, `/chat` protected by the
+  proxy, same-origin-only login redirects.
+- Observability: five chat series with bounded outcome vocabularies and one
+  terminal observation per request; no content, ids or customer identity in
+  labels.
+
+Accepted Phase 7 limitations: admission is per process (single-worker
+deployment); history pagination is offset-based and the UI deduplicates by
+message id; `system`/`tool` roles remain representable but unwritten;
+conversation deletion/editing/regeneration, memory and agent tools are out
+of scope.
+
+Regression coverage: `tests/test_phase_7_chat_units.py`,
+`tests/test_phase_7_1_migrations.py`,
+`tests/test_phase_7_chat_integration.py`,
+`tests/test_phase_7_chat_sse_network.py`, the opt-in chat check in
+`tests/test_rag_acceptance.py`, `apps/web/lib/sse.test.ts`,
+`apps/web/lib/chat.test.ts` and `apps/web/lib/login-redirect.test.ts`, plus
+the updated privilege matrix, metrics inventory, `AIContext` units and
+account-lifecycle fixture.
+
 
 ## 8. Manual Postman testing summary
+
+### Phase 7 acceptance (pending)
+
+Use a disposable Phase 7 stack, a public returns-policy fixture, two
+customer accounts, and an administrator. Use locally held access tokens.
+
+**Postman**
+
+1. As customer A, send `POST /conversations/{id}/messages` with a fresh path
+   UUID and `{"client_message_id":"<UUID>","message":"How long can I request a return?"}`.
+   Check `text/event-stream`, the committed user and assistant events, a
+   public citation, correct `reply_to_message_id`, and terminal `done`.
+2. Read the conversation and its message history; confirm the IDs match
+   the stream. Post `{"rating":1}` to `/messages/{assistant_id}/feedback`
+   twice, then `{"rating":-1}`. Reload history and replay the original send;
+   both must show one assistant reply rated `-1`. Different content with the
+   same send key must return a sanitized `409`.
+3. Try the owned conversation and feedback with customer B and the
+   administrator. Customer B gets `404`; the administrator gets `403`.
+   Validate `422` responses for invalid UUIDs, blank or over-limit messages,
+   and string or boolean feedback; confirm no submitted content is echoed.
+
+**Browser**
+
+1. Open `/chat` signed out. Check that sign-in returns to `/chat`. Try
+   `/login?redirectTo=//example.com` and a repeated `redirectTo` parameter;
+   both must stay on the ShopPilot origin.
+2. As customer A, send two messages, reload, open a prior conversation,
+   and load older messages. Check for duplicate rows, plain-text rendering,
+   public citation titles, persisted feedback, visible keyboard focus, and
+   usable desktop and narrow layouts.
+3. Interrupt a send using the browser network controls. Restore connectivity
+   and use **Retry last message**; verify the original key is reused and
+   the exchange appears only once. Switch away and back during a slow send,
+   then sign out and sign in as customer B; customer A's history, draft,
+   sidebar and late events must stay cleared.
+
+### Historical checks
 
 | Test | Result | Interpretation |
 |---|---|---|
@@ -727,7 +823,6 @@ Important distinctions:
 - Authentication proxy calls getUser() on every matched request.
 - Authentication network failure may disrupt pages.
 - Proxy guards nonexistent dashboard route.
-- Login ignores redirectTo.
 - Hardcoded localhost API fallback.
 - Default Next.js metadata.
 

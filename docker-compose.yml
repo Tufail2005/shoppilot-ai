@@ -23,6 +23,11 @@ services:
     environment:
       API_URL: http://api:8000
       NEXT_PUBLIC_API_URL: http://localhost:8000
+      # Next.js reads the mounted apps/web/.env itself; only the
+      # server-reachable Supabase URL is overridden inside the container.
+      SUPABASE_SERVER_URL: http://host.docker.internal:54321
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./apps/web:/app
       - /app/node_modules

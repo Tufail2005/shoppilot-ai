@@ -579,9 +579,31 @@ _CLEANUP_OUTCOMES = frozenset(
 
 # The complete series schema: name -> {label name -> bounded vocabulary}.
 # The admission / caller / worker / retry / RAG / ingestion-pipeline /
-# document-lifecycle / claim / recovery / cleanup families are
+# document-lifecycle / claim / recovery / cleanup / chat families are
 # deliberately separate metric names.
-# Inventory: 15 counter + 6 duration series (Phase 6.12: 21 total).
+# Inventory: 19 counter + 7 duration series (Phase 7: 26 total).
+_CHAT_OUTCOMES = frozenset(
+    {
+        "succeeded",
+        "failed",
+        "cancelled",
+        "duplicate_replay",
+        "content_conflict",
+        "conversation_busy",
+        "admission_capacity",
+        "delivery_failed",
+        "persistence_failed",
+        "ownership_denied",
+    }
+)
+_CHAT_PERSISTENCE_STAGES = frozenset(
+    {"user_message", "assistant_message", "feedback"}
+)
+_CHAT_OWNERSHIP_SURFACES = frozenset(
+    {"chat", "conversation", "messages", "feedback"}
+)
+_CHAT_FEEDBACK_RATINGS = frozenset({"positive", "negative"})
+
 _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     # admission family
     "provider_admissions_total": {
@@ -668,6 +690,13 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     # checkout wait and statement-timeout counts stay low-cardinality.
     "db_checkout_seconds": {},
     "db_statement_timeouts_total": {},
+    # chat family (Phase 7). Exactly one terminal chat observation per
+    # request; no message content, ids or customer identity in labels.
+    "chat_requests_total": {"outcome": _CHAT_OUTCOMES},
+    "chat_request_seconds": {"outcome": _CHAT_OUTCOMES},
+    "chat_persistence_failures_total": {"stage": _CHAT_PERSISTENCE_STAGES},
+    "chat_ownership_denials_total": {"surface": _CHAT_OWNERSHIP_SURFACES},
+    "chat_feedback_total": {"rating": _CHAT_FEEDBACK_RATINGS},
 }
 
 _DURATION_SERIES = frozenset(
@@ -678,6 +707,7 @@ _DURATION_SERIES = frozenset(
         "rag_request_seconds",
         "ingestion_pipeline_seconds",
         "db_checkout_seconds",
+        "chat_request_seconds",
     }
 )
 

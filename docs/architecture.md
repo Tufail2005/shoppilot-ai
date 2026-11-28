@@ -343,7 +343,7 @@ Context (`AIContext`: frozen dataclass, `slots`, validated):
 |---|---|
 | `customer_id` | Verified server-side authentication subject (the JWT `sub` resolved by `get_current_user`); never a request value. A UUID alone is not proof of identity. |
 | `ticket_id` | Optional lookup input, re-read from `public.tickets` with a `customer_id` filter. |
-| `conversation_id` | Reserved and rejected until a verified source exists. Conversation persistence is Phase 7; ticket messages are Phase 6.9.7. |
+| `conversation_id` | Optional lookup input, re-read from `public.conversations` with a `user_id` filter (Phase 7). A foreign or unknown conversation raises `ConversationScopeDenied`. |
 | `mode` | `customer_request`. |
 | `capabilities` | `_MODE_CAPABILITIES[mode]`, a code constant. |
 | `correlation_id` | `observability.current_request_id()` or another trusted server-side source; never customer or model input. |
@@ -460,7 +460,7 @@ The FastAPI backend connects as `shoppilot_api`, never as `postgres` or `service
 
 - Attributes: `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `BYPASSRLS`.
 - `BYPASSRLS` is deliberate: the client RLS policies target `anon`/`authenticated`, so application SQL remains the authorization boundary (role-scoped retrieval and ownership filters).
-- Privileges: `select (id, role)` on `profiles`; `select` on `products`, `orders`, `order_items`, `tickets`, `documents`, `document_chunks`; `insert`/`update` on `tickets`; `insert`/`update`/`delete` on `documents`; `insert`/`delete` on `document_chunks`; `insert` on `audit_logs`. `order_items` is read-only (Phase 6.13). No DDL, `TRUNCATE`, sequences, or `auth`/`storage` access.
+- Privileges: `select (id, role)` on `profiles`; `select` on `products`, `orders`, `order_items`, `tickets`, `documents`, `document_chunks`; `insert`/`update` on `tickets`; `insert`/`update`/`delete` on `documents`; `insert`/`delete` on `document_chunks`; `insert` on `audit_logs`; `select`/`insert` on `conversations`, `messages` and `feedback`, plus `update (updated_at)` on `conversations` and `update (rating)` on `feedback` (Phase 7). `order_items` is read-only (Phase 6.13). `messages` history is append-only: no `UPDATE`/`DELETE`. No DDL, `TRUNCATE`, sequences, or `auth`/`storage` access.
 - `search_path = pg_catalog, public, extensions`, with no `$user` entry.
 - The password is provisioned out of band (`alter role shoppilot_api password ...`) and never committed; local `.env`/`.env.docker` hold the DSN.
 - The migration role no longer creates functions with `PUBLIC` `EXECUTE` by default; new tables and functions must be granted explicitly in a migration.
@@ -898,8 +898,11 @@ Retain the existing completed Phase 6.8 Observability section here, including:
   and JSON dependency-failure logs; incoming IDs are ignored.
 - Structured logging.
 - ProviderMetrics registry.
-- The original 16 metric series, plus `db_checkout_seconds` and
-  `db_statement_timeouts_total` (18 total).
+- 26 metric series: 19 counters and seven durations. The pre-chat
+  inventory includes two Phase 6.11 database series and three Phase 6.12
+  claim, recovery and cleanup series. Phase 7 adds `chat_requests_total`,
+  `chat_request_seconds`, `chat_persistence_failures_total`,
+  `chat_ownership_denials_total` and `chat_feedback_total`.
 - Label vocabularies.
 - Measurement boundaries.
 - GET /admin/metrics.
@@ -1127,6 +1130,160 @@ WHERE o.bucket_id = 'documents'
 ORDER BY o.created_at, o.name;
 ROLLBACK;
 ```
+
+## Customer Chat (Phase 7)
+
+Phase 7 turns the existing `public.conversations`, `public.messages` and
+`public.feedback` tables into an append-only, RAG-backed customer chat. No
+table is created and no earlier migration is edited. The LangGraph agent,
+previous-message injection, summarization/memory, order tools, ticket
+creation, refunds and HITL remain out of scope.
+
+### Persistence shape (migration `20261128090000`)
+
+| Column | Meaning |
+|---|---|
+| `messages.client_message_id` | Browser idempotency key for a `user` row; unique per `(conversation_id, client_message_id)`. |
+| `messages.reply_to_message_id` | Explicit link from an `assistant` row to the `user` row it answers; unique, so one reply per user message. |
+
+Constraints:
+
+- Shape checks (`NOT VALID`, so a populated pre-Phase-7 database upgrades
+  without failing, while every new row is still enforced): nonblank content,
+  `client_message_id` only on `user` rows and required there,
+  `reply_to_message_id` only on `assistant` rows and required there, and no
+  self-reply.
+- `messages_reply_same_conversation_fkey` is a composite foreign key
+  `(reply_to_message_id, conversation_id) → (id, conversation_id)` with
+  `ON DELETE CASCADE`, so a reply can never point into another conversation.
+- A `BEFORE INSERT/UPDATE` trigger (`private.enforce_message_reply_target`,
+  `SECURITY DEFINER`, empty `search_path`, `EXECUTE` not granted to
+  `shoppilot_api`) additionally requires the reply target to be a `user`
+  row. Trigger execution does not need runtime `EXECUTE`.
+- Deterministic ordering indexes: `(conversation_id, created_at, id)` and
+  `(user_id, updated_at desc, id desc)`.
+
+Privileges are exactly `SELECT, INSERT` on the three tables plus
+`UPDATE (updated_at)` on `conversations` and `UPDATE (rating)` on
+`feedback`. Message history is append-only at the privilege layer; account
+deletion still cascades conversations → messages → feedback.
+
+### HTTP surface (customer-only)
+
+| Route | Purpose |
+|---|---|
+| `GET /conversations` | Owner-scoped list, newest first. |
+| `GET /conversations/{id}` | Owner-scoped detail. |
+| `GET /conversations/{id}/messages` | History page. `offset=0` is the newest page; items are returned oldest-first. |
+| `POST /conversations/{id}/messages` | Send one message; responds with an SSE stream. |
+| `POST /messages/{id}/feedback` | Upsert a `-1`/`1` rating on an owned assistant message. |
+
+Every endpoint uses `require_role("customer")` and the JWT subject; there
+is no administrator chat path. The request body is `{client_message_id,
+message}` (or `{rating}`), `extra="forbid"`, and never carries `user_id`,
+`role`, citations or assistant content. Validation failures are sanitized:
+the response never echoes the submitted content or identifiers. Messages
+are limited to 3200 UTF-8 bytes with the same rule as `/rag/query`.
+
+There is no `POST /conversations`: the browser generates the conversation
+UUID, and the first send creates the conversation atomically with the user
+message.
+
+### Idempotency and admission
+
+- Replaying the same `client_message_id` with identical persisted content
+  replays the committed user message and assistant reply without any
+  provider call, and preserves the real stored `feedback_rating`.
+- Reusing a key with different content returns a sanitized `409`.
+- A process-local `ChatAdmissionRegistry` allows at most one active send
+  per conversation. Duplicates in flight return `409`; the registry is
+  bounded and the supported deployment is a single Uvicorn worker. The
+  database unique indexes remain the cross-process backstop. No advisory
+  lock, Redis or queue is used.
+- The admission slot is acquired before the user message commits and is
+  released on success, failure and cancellation. No database connection is
+  held while Gemini runs.
+
+### Transactions
+
+1. `prepare_chat`: create/reuse conversation, verify ownership through
+   `build_customer_request_context`, acquire admission, insert the user
+   message, bump recency; commit before any provider call.
+2. `persist_assistant`: insert the validated assistant row and bump
+   recency in one transaction.
+3. `set_feedback`: verify ownership and role, then upsert the single rating.
+
+Ambiguous commits (driver failure after commit) are reconciled on a fresh
+connection by re-reading the row through the owning conversation and
+checking ownership, role, content and reply linkage — row existence alone
+is never accepted as success.
+
+### SSE delivery
+
+`POST /conversations/{id}/messages` emits `conversation`, `user_message`,
+`status`, `assistant_message`, `done`, and `error`, framed as UTF-8
+`event:`/`data:` blocks with `text/event-stream`, `Cache-Control:
+no-cache, no-transform` and `X-Accel-Buffering: no`. Only committed rows
+are emitted. Pre-stream failures (validation, ownership, conflict,
+admission) are sanitized JSON responses; post-header failures become a
+single `error` event. Heartbeat comments keep idle proxies from closing the
+stream. Raw model tokens are never streamed; the validated answer is
+persisted first, so a delivery failure leaves history intact for reload or
+replay. Client disconnect cancels the generation task and releases the
+admission slot while preserving the committed user message.
+
+### RAG and citations
+
+Chat calls the existing `answer_query` in-process with the AI actor type,
+so public-only retrieval, byte limits, evidence budgets, structured
+validation, citation validation, retries, deadlines, concurrency limits and
+cancellation are inherited unchanged. Validated citation snapshots are
+persisted with the assistant row; corrupt stored metadata is rendered as no
+citations rather than a fabricated source. Previously disclosed public
+answers remain visible; new requests respect current document visibility.
+
+### Feedback
+
+Feedback is owner-scoped and assistant-only. One effective rating per
+message (`UNIQUE(message_id)`), identical repeats are idempotent, a changed
+rating updates the row, and the rating is returned by history and by
+idempotent replay. Cross-customer and unknown messages both return `404`.
+There is no delete and no analytics.
+
+### Frontend
+
+`apps/web/app/chat/page.tsx` renders the chat client with a conversation sidebar, plain
+text rendering (`whitespace-pre-wrap`, never HTML), citations listed by
+document title, and per-answer helpful/not-helpful buttons. `apps/web/lib/chat.ts`
+holds the typed contracts, HTTP calls and a request-identity reducer;
+`apps/web/lib/sse.ts` is an incremental SSE parser that tolerates split
+UTF-8 code points, split CRLF, multiple events per chunk, partial JSON,
+unknown events, malformed data and bounded buffers. Events from an older
+request cannot mutate newer state. An EOF without a terminal event is
+reported as interrupted. Retry within the selected conversation reuses
+the original message ID and content with a new request identity.
+Logout and account switch clear customer state and invalidate pending
+responses. `proxy.ts` protects `/chat`; login accepts only same-origin
+`redirectTo` paths.
+
+### Observability
+
+Five chat series (see Observability): `chat_requests_total` and
+`chat_request_seconds` carry one bounded outcome per request, including
+pre-stream failures; `chat_persistence_failures_total`,
+`chat_ownership_denials_total` and `chat_feedback_total` cover the specific
+failures. Labels are bounded vocabularies and never contain message
+content, ids or customer identity.
+
+### Known limitations
+
+- Admission is per process; multiple workers multiply the cap (database
+  uniqueness still prevents duplicate messages).
+- History pagination is offset-based; concurrent inserts while paging can
+  shift the window, and the UI deduplicates by message id.
+- The sidebar shows the newest conversation page; the API supports paging.
+- `system`/`tool` message roles remain representable in the schema but no
+  Phase 7 writer produces them.
 
 ## Testing
 

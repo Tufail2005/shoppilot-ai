@@ -76,6 +76,17 @@ EXPECTED_TABLE_PRIVILEGES = {
     "audit_logs": {"INSERT"},
     # Phase 6.9.7: messages are read-only for the backend this phase.
     "ticket_messages": {"SELECT"},
+    # Phase 7: customer chat history is append-only. Recency and rating
+    # updates are column-level grants asserted separately.
+    "conversations": {"SELECT", "INSERT"},
+    "messages": {"SELECT", "INSERT"},
+    "feedback": {"SELECT", "INSERT"},
+}
+
+# Phase 7 column-level grants: exactly one mutable column per table.
+EXPECTED_CHAT_COLUMN_PRIVILEGES = {
+    "conversations": {"updated_at": {"UPDATE"}},
+    "feedback": {"rating": {"UPDATE"}},
 }
 
 # Only the two columns the backend needs; ``full_name`` is PII the API
@@ -222,6 +233,39 @@ def test_table_privilege_matrix_is_exact():
                     f"{APP_ROLE} {privilege} on public.{table} is {actual}, "
                     f"expected {privilege in expected}"
                 )
+
+
+def test_chat_column_privileges_are_limited_to_mutable_columns():
+    with _connect() as conn:
+        for table, allowed in EXPECTED_CHAT_COLUMN_PRIVILEGES.items():
+            columns = [
+                row[0]
+                for row in conn.execute(
+                    """
+                    select column_name
+                    from information_schema.columns
+                    where table_schema = 'public' and table_name = %s
+                    """,
+                    (table,),
+                ).fetchall()
+            ]
+
+            for column in columns:
+                # Column-level privileges are only SELECT/INSERT/UPDATE/
+                # REFERENCES; table-wide DELETE/TRIGGER are covered by the
+                # exact table matrix above.
+                for privilege in ("UPDATE", "REFERENCES"):
+                    actual = conn.execute(
+                        "select has_column_privilege(%s, %s, %s, %s)",
+                        (APP_ROLE, f"public.{table}", column, privilege),
+                    ).fetchone()[0]
+                    expected = (
+                        privilege in allowed.get(column, set())
+                    )
+                    assert actual is expected, (
+                        f"{APP_ROLE} {privilege} on {table}.{column} is "
+                        f"{actual}, expected {expected}"
+                    )
 
 
 def test_profiles_column_privileges_are_limited_to_id_and_role():

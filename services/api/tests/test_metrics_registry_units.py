@@ -741,7 +741,7 @@ class TestCallerDuration:
 class TestInventoryConsistency:
     """Every metric name, label, value, and boundary in one place."""
 
-    def test_complete_inventory_of_21_series(self):
+    def test_complete_inventory_of_26_series(self):
         import app.core.observability as obs
 
         assert set(obs._SERIES_SCHEMA) == {
@@ -774,8 +774,14 @@ class TestInventoryConsistency:
             # database family (Phase 6.11)
             "db_checkout_seconds",
             "db_statement_timeouts_total",
+            # chat family (Phase 7)
+            "chat_requests_total",
+            "chat_request_seconds",
+            "chat_persistence_failures_total",
+            "chat_ownership_denials_total",
+            "chat_feedback_total",
         }
-        assert len(obs._SERIES_SCHEMA) == 21
+        assert len(obs._SERIES_SCHEMA) == 26
 
         assert obs._DURATION_SERIES == frozenset(
             {
@@ -785,9 +791,10 @@ class TestInventoryConsistency:
                 "rag_request_seconds",
                 "ingestion_pipeline_seconds",
                 "db_checkout_seconds",
+                "chat_request_seconds",
             }
         )
-        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 15
+        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 19
 
     def test_every_bounded_vocabulary_matches_the_contract(self):
         import app.core.observability as obs
