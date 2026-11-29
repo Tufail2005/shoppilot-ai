@@ -32,6 +32,7 @@ from psycopg_pool import AsyncConnectionPool
 from starlette.types import Receive, Scope, Send
 
 from app.auth import require_role
+from app.core.config import get_settings
 from app.core.observability import log_dependency_failure
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
@@ -46,6 +47,7 @@ from app.schemas.chat import (
 )
 from app.services import chat as chat_service
 from app.services import rag as rag_service
+from app.services.chat_graph import ChatGraph
 from app.services.embeddings import EmbeddingProvider
 from app.services.generation import GenerationProvider
 
@@ -155,6 +157,10 @@ feedback_router = APIRouter(
 customer_access = require_role("customer")
 
 
+def get_chat_graph(request: Request) -> ChatGraph:
+    return request.app.state.chat_graph
+
+
 def _message_payloads(rows: list[dict]) -> list[dict]:
     return [chat_service.message_payload(row) for row in rows]
 
@@ -253,6 +259,7 @@ async def send_message(
         ProviderLimiters,
         Depends(get_provider_limiters),
     ],
+    graph: Annotated[ChatGraph, Depends(get_chat_graph)],
 ):
     user_id = uuid.UUID(current_user["id"])
     observation = request.state.chat_observation
@@ -263,13 +270,21 @@ async def send_message(
         message=payload.message,
     )
 
-    prepared = await chat_service.prepare_chat(
-        pool,
-        user_id=user_id,
-        payload=chat_in,
-        admission=chat_service.get_chat_admission(),
-        observation=observation,
-    )
+    deadline_at = asyncio.get_running_loop().time() + get_settings().rag_request_deadline_seconds + 20
+    budget = asyncio.timeout_at(deadline_at)
+    try:
+        async with budget:
+            prepared = await chat_service.prepare_chat(
+                pool,
+                user_id=user_id,
+                payload=chat_in,
+                admission=chat_service.get_chat_admission(),
+                observation=observation,
+            )
+    except TimeoutError:
+        if not budget.expired():
+            raise
+        raise HTTPException(504, "The request exceeded its time limit") from None
 
     return ChatStreamResponse(
         chat_service.stream_chat(
@@ -280,6 +295,8 @@ async def send_message(
             user_id=user_id,
             prepared=prepared,
             observation=observation,
+            graph=graph,
+            deadline_at=deadline_at,
         ),
         prepared.lease,
         observation,

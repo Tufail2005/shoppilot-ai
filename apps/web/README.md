@@ -88,3 +88,11 @@ accounts, and cleans up the disposable stack:
 
 The host run builds the web app with the disposable endpoints. Run it
 separately from other Next builds or dev servers in the same checkout.
+
+### Conversation memory
+
+After reloading an owned conversation, a follow-up can use its recent
+customer topics. Fresh public knowledge is still required for an answer.
+Starting a new conversation does not carry over the previous context.
+No additional browser configuration is needed. The disposable host
+Playwright run includes a reload and follow-up with deterministic evidence.

@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
 from app.auth import close_auth_executor, start_auth_executor
+from app.core.checkpoint_pool import checkpoint_connections
 from app.core.config import settings, validate_provider_budget
 from app.core.observability import (
     CorrelationMiddleware,
@@ -19,6 +20,7 @@ from app.core.provider_concurrency import ProviderLimiters, SHUTDOWN_GRACE_SECON
 from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
 from app.routers import admin, chat, me, orders, products, rag, tickets
 from app.services.document_cleanup import get_cleanup_manager, reset_cleanup_manager
+from app.services.chat_graph import ChatGraph
 from app.services.document_recovery import (
     start_document_recovery,
     stop_document_recovery,
@@ -75,8 +77,12 @@ async def lifespan(app: FastAPI):
     limiters = ProviderLimiters.from_settings(settings)
     app.state.provider_limiters = limiters
 
-    async with aclosing(init_db(app)) as database:
+    async with (
+        aclosing(init_db(app)) as database,
+        checkpoint_connections(str(settings.database_url)) as checkpoint_pool,
+    ):
         await anext(database)
+        app.state.chat_graph = ChatGraph(checkpoint_pool)
         try:
             start_auth_executor()
             start_cpu_executor()
@@ -171,4 +177,3 @@ async def database_health():
             status_code=503,
             detail="Database unavailable",
         ) from exc
-

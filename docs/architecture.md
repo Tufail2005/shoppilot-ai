@@ -780,23 +780,93 @@ The LLM must never supply trusted customer or administrator identity.
 
 ## Conversation Memory
 
-LangGraph uses PostgreSQL-backed checkpoints.
+Phase 9 runs `load_verified_memory → summarize_older_turns_if_due →
+prepare_retrieval_query → answer_with_secured_rag` inside the existing
+customer chat service. FastAPI still owns admission, authorization,
+idempotency, commits and SSE. The graph has no tools, interrupts or retry
+policy. `messages` is the committed transcript. A completed graph
+checkpoint is never evidence that a reply committed.
 
-Conversation and ticket execution require separate checkpoint identifiers.
+The pinned async PostgreSQL saver stores only the graph version, committed
+user-message ID, server attempt ID, stage and LangGraph bookkeeping.
+Authorization, question, memory, evidence and answer are invocation-local.
+Each unanswered retry reauthorizes, checks for a committed reply, resolves
+the owned thread and supplies fresh graph input. Phase 9 supports
+conversation continuity after restart; it does not resume mid-node or
+continue an interrupted workflow. A committed reply replays without memory
+or provider work.
 
-Memory must be isolated by authorized customer and resource.
+The migration-owned `shoppilot_checkpoint` schema is outside the Data API,
+with RLS and no client grants. One opaque server-generated thread belongs to
+each conversation. Conversation deletion cascades to its registry row,
+snapshots, blobs and pending writes; recreating a public conversation UUID
+does not reuse the thread. In the existing single-flight lease, a short
+transaction retains the root head, referenced blobs and required pending
+writes and removes superseded data. Any recognized incompatible head can
+be reset without touching history; transient DB errors fail the send.
+The dedicated pool is 1–2 connections, eight waiters, one-second checkout,
+five-second connect, 1.5-second statement and one-second lock limits. It uses
+the restricted application role, direct or session-mode PostgreSQL, and
+the fixed search path `pg_catalog, shoppilot_checkpoint, pg_temp`. Startup
+validates the migrated schema and does no DDL. With the default app pool,
+the total is 2–12 database connections per process.
 
-Persist:
+Memory selects the newest five explicitly linked, completed pairs strictly
+before the current persisted user row. Eligibility is evaluated by
+`(coalesce(memory_position, 0), created_at, id)`; legacy rows are untouched.
+New positions follow sequence allocation, which can have gaps and is not
+global commit order. The supported deployment has one active chat process
+and per-conversation admission. A late reply only enters future turns after
+it is committed. Only bounded customer snippets reach memory prompts;
+references introduced solely in an earlier assistant response may be
+unresolved. The complete transcript remains available for history.
+Retries of unpositioned legacy questions use recent pairs only: a later
+summary watermark cannot establish the original cutoff within a legacy
+timestamp tie.
 
-- Conversation messages.
-- Ticket messages.
-- Conversation summaries.
-- Workflow checkpoints.
-- Validated tool outcomes.
+After more than 20 eligible prior messages, a bounded prefix older than
+the recent window may be summarized. `conversations.summary` holds
+canonical JSON topic phrases supported by customer snippets or previous
+validated topics; no earlier assistant claims or citations are promoted.
+The assistant-ID watermark denotes processed history, not complete
+information retention. Previously stored topics are carried forward, so a
+later summary that omits them does not erase them; the 12-topic and
+1024-byte bounds can still drop the oldest. The summary is updated by
+owner-scoped compare-and-set, in a
+separate short transaction after confirmed assistant persistence, without
+updating recency. Failed updates do not invalidate replies.
 
-Summaries and restored checkpoint data are untrusted inputs and do not grant authorization.
+For a clearly referential question, the rewrite operation may select one
+literal topic from bounded snippets or the summary. Only the validated
+query is embedded, once, within 3,200 UTF-8 bytes. Answer generation
+receives the original question, current public evidence, and at most a
+corroborated topic hint. Memory is never evidence or system instruction;
+ambiguous or uncorroborated references can abstain. Direct RAG is unchanged.
+Corroboration is evaluated per budgeted chunk, after the evidence budget, on
+NFKC-normalized, case-folded whole-word tokens. A topic is corroborated when
+its normalized phrase appears in a chunk body, when at least two meaningful
+topic terms appear in order within a bounded span of one body, or when its
+phrase matches a document title and its meaningful terms appear in that same
+chunk's body. Underscores and punctuation separate words; singular/plural
+tolerance covers regular English plurals only. Generic-only or numeric-only
+topics, title-only matches, single incidental words, terms spread across
+chunks and substrings inside longer words never corroborate. This establishes
+referential relevance only, never factual entailment.
+Cited documents must still be ready and public, with the cited chunk still
+present. The final assistant transaction locks the current customer
+profile, owned conversation, and qualifying document/chunk rows until
+commit. This is the authorization linearization point. If evidence was
+revoked, the stored result is the canonical abstention without citations.
+Historical committed answers retain the existing disclosure policy.
 
-Revalidate permissions before executing resumed workflows.
+One monotonic deadline covers chat work after authentication (80 seconds by
+default): up to four seconds for optional summarization, three for optional
+rewrite, and a five-second reserve for final database work. RAG receives the
+lesser of its own budget and remaining work time. Optional summary storage
+can wait at most one second. No database checkout or authorization lock
+spans Gemini or SSE. Disconnect drains graph/saver work before releasing
+admission; synchronous Gemini workers retain their permits until they exit.
+The inherited database `TEMP` grant is unchanged.
 
 ## Refund Workflows
 
@@ -1234,8 +1304,8 @@ admission slot while preserving the committed user message.
 
 ### RAG and citations
 
-Chat calls the existing `answer_query` in-process with the AI actor type,
-so public-only retrieval, byte limits, evidence budgets, structured
+Chat calls the existing `answer_query` in-process through the Phase 9 graph
+with the AI actor type, so public-only retrieval, byte limits, evidence budgets, structured
 validation, citation validation, retries, deadlines, concurrency limits and
 cancellation are inherited unchanged. Validated citation snapshots are
 persisted with the assistant row; corrupt stored metadata is rendered as no
@@ -1268,11 +1338,13 @@ responses. `proxy.ts` protects `/chat`; login accepts only same-origin
 
 ### Observability
 
-Five chat series (see Observability): `chat_requests_total` and
+Chat series (see Observability): `chat_requests_total` and
 `chat_request_seconds` carry one bounded outcome per request, including
 pre-stream failures; `chat_persistence_failures_total`,
 `chat_ownership_denials_total` and `chat_feedback_total` cover the specific
-failures. Labels are bounded vocabularies and never contain message
+failures. `chat_memory_steps_total` records bounded stages and outcomes for
+memory, checkpoints, reformulation, graph execution and reconciliation.
+Labels are bounded vocabularies and never contain message
 content, ids or customer identity.
 
 ### Known limitations

@@ -85,7 +85,11 @@ EXPECTED_TABLE_PRIVILEGES = {
 
 # Phase 7 column-level grants: exactly one mutable column per table.
 EXPECTED_CHAT_COLUMN_PRIVILEGES = {
-    "conversations": {"updated_at": {"UPDATE"}},
+    "conversations": {
+        "updated_at": {"UPDATE"},
+        "summary": {"UPDATE"},
+        "summary_through_message_id": {"UPDATE"},
+    },
     "feedback": {"rating": {"UPDATE"}},
 }
 

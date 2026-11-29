@@ -19,6 +19,7 @@ from app.services.rag_prompt import (
     build_rag_prompt,
 )
 from app.core.config import get_settings
+from app.core.observability import provider_metrics
 from app.core.provider_concurrency import (
     ADMISSION_DEADLINE_MARGIN_SECONDS,
     ProviderLimiters,
@@ -173,14 +174,36 @@ class GeminiGenerationProvider:
             TextContent(text=prompt.question),
             TextContent(text=prompt.sources_text),
         ]
+        if prompt.topic_hint is not None:
+            contents.append(TextContent(text=prompt.topic_hint))
 
+        return self._generate_structured(
+            contents, prompt.system_instruction, RESPONSE_FORMAT, MAX_OUTPUT_TOKENS,
+            operation="rag_generation", policy=self._retry_policy,
+            cancel_event=cancel_event, deadline_at=deadline_at,
+        )
+
+    def generate_memory(
+        self, instruction: str, payload: str, response_format: dict, max_tokens: int,
+        operation: str, *, cancel_event=None, deadline_at: float | None = None,
+    ) -> str:
+        return self._generate_structured(
+            [TextContent(text=payload)], instruction, response_format, max_tokens,
+            operation=operation, policy=RetryPolicy(max_attempts=1),
+            cancel_event=cancel_event, deadline_at=deadline_at,
+        )
+
+    def _generate_structured(
+        self, contents, instruction, response_format, max_tokens, *,
+        operation, policy, cancel_event, deadline_at,
+    ) -> str:
         request_kwargs = {
             "model": self._model,
             "input": contents,
-            "system_instruction": prompt.system_instruction,
+            "system_instruction": instruction,
             "store": False,
-            "response_format": RESPONSE_FORMAT,
-            "generation_config": {"max_output_tokens": MAX_OUTPUT_TOKENS},
+            "response_format": response_format,
+            "generation_config": {"max_output_tokens": max_tokens},
         }
 
         def _attempt():
@@ -197,10 +220,10 @@ class GeminiGenerationProvider:
         try:
             response = call_with_retries(
                 _attempt,
-                policy=self._retry_policy,
+                policy=policy,
                 cancel_event=cancel_event,
                 deadline_at=deadline_at,
-                operation="rag_generation",
+                operation=operation,
             )
         except ProviderCallAborted:
             # Must reach the admission layer unwrapped so it maps to a
@@ -383,20 +406,30 @@ async def generate_rag_answer(
     user_role: object,
     limiters: ProviderLimiters | None = None,
     deadline_at: float | None = None,
+    retrieval_query: str | None = None,
+    topic_hint: str | None = None,
+    require_topic: bool = False,
 ) -> RagAnswer:
     """Retrieve authorized evidence, then generate and validate one answer."""
     chunks = await retrieval_service.retrieve(
         pool,
         embedding_provider,
-        query=query,
+        query=retrieval_query if retrieval_query is not None else query,
         user_role=user_role,
         limiters=limiters,
         deadline_at=deadline_at,
     )
 
-    prompt = build_rag_prompt(query, chunks)
+    prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint)
 
-    if not prompt.sources:
+    if require_topic:
+        provider_metrics.record_counter("chat_memory_steps_total", {
+            "stage": "topic_corroborate",
+            "outcome": "ok" if prompt.topic_hint is not None else (
+                "absent" if topic_hint is None else "missing"),
+        })
+
+    if not prompt.sources or (require_topic and prompt.topic_hint is None):
         logger.info(
             "RAG context has no usable evidence; generation skipped."
         )

@@ -830,7 +830,148 @@ Manual acceptance is limited to: a narrow-screen order/detail/order-chat
 journey; editing and confirming an order-linked chat ticket and opening the
 result; and Docker authentication through a protected return path, refresh,
 and sign-out. Functional browser interactions are covered by Playwright.
-These human acceptance checks were not run in the automated verification.
+These human acceptance checks were **not performed**. The developer
+accepted the automated release verification and did not require repeating
+the workflows manually before Phase 9.
+
+### Phase 9 verification
+
+Phase 9 adds memory and checkpoint storage without changing the public
+chat contract. Its deployment and rollback keep the message transcript
+authoritative. Never apply these migrations to the development database as
+part of verification. The runner starts uniquely named disposable stacks,
+compares the populated upgrade with the Phase 8 snapshot and checks cleanup
+of conversations, messages, feedback, checkpoint rows/blobs/writes, and
+the existing document, Storage and audit fixtures.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Targeted -TestPath @(
+    'tests/test_phase_9_memory.py',
+    'tests/test_phase_7_chat_sse_network.py'
+)
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -DockerWeb
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode DockerApi
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode MemoryLive
+```
+
+Fresh replay applied all 20 migrations. The populated upgrade preserved
+Phase 8 conversation, message and feedback rows, all 14 public-table RLS
+protections and the existing client grants. PostgreSQL tests compared the
+private schema with the pinned saver’s stock setup, read retained state
+after compaction, and checked rollback, cascade and grant restrictions.
+The Docker API check also built the committed Phase 8 source and replayed
+an owned committed reply against the upgraded schema. The host browser
+suite passed 18 cases, including follow-up after reload and a fresh
+conversation; the Docker browser suite passed three authentication cases.
+
+The review pass corrected two defects it reproduced. A later summary that
+omitted an already stored topic erased it, so an older reference could never
+resolve again; stored topics are now carried forward within the 12-topic and
+1024-byte bounds. A summary with no topics advanced the watermark past turns
+it never captured; it now leaves the summary unset for a later turn. New
+regression tests cover topic retention, the empty-summary watermark,
+summarization of legacy unpositioned pairs on a new send, cancellation
+during the shielded commit, and checkpoint storage growth. The storage probe
+measured 6 checkpoints, 1 blob, 12 writes and 252 bytes after the first
+send, then 7/1/12/252 for the next five: bounded, not transcript-sized.
+
+Host verification: `pytest` 1682 passed and 23 skipped, the dedicated
+security suite passed 370, Vitest passed 73, `tsc --noEmit` was clean, lint
+reported 0 errors and 4 pre-existing warnings, and `next build` succeeded.
+The development database was inspected read-only and remains at 18 applied
+migrations with no `shoppilot_checkpoint` schema.
+
+`MemoryLive` sends synthetic policy questions and evidence to the configured
+Gemini provider. It records provider rate limits, transport failures and
+semantic failures separately from deterministic verification. A provider
+skip is not a semantic pass. The initial harness run failed before making a
+chat request because an empty metrics series was absent from the snapshot.
+
+The review pass found that the first live run could not show why the
+summary-assisted case abstained. The harness now prints the content-free
+`chat_memory_steps_total` stage/outcome pairs, and answer generation records
+a `topic_corroborate` outcome: `ok` (a validated hint reached the prompt),
+`absent` (memory produced no hint) or `missing` (a hint was produced but no
+current chunk corroborated it). That separates a rewrite refusal from a
+retrieval or corroboration miss without logging question text.
+
+The final controlled run used the fixed code and made no repeat attempt
+afterwards. The recent-context case passed in 2.33 s with no optional
+provider call. The follow-up case passed in 2.72 s with one rewrite
+(`rewrite/ok`, `topic_corroborate/ok`). The summary-assisted case abstained
+in 2.45 s with two optional calls: `summary_generate/ok`,
+`summary_save/ok`, `rewrite/fallback`, `topic_corroborate/absent`. The
+recorded evidence therefore attributes that abstention to the optional
+reformulation declining to resolve the reference, not to summarization,
+storage, retrieval or corroboration. No rate limit, timeout or transport
+failure occurred. The earlier 4.58 s run showed the same canonical
+abstention without stage counters. Semantic acceptance for the
+summary-assisted case is **unresolved**: the conservative abstention was
+not relaxed to turn the live run green, and the deterministic
+summary-assisted case is covered separately.
+
+#### Topic corroboration correction
+
+The exact-phrase gate caused a false abstention: a selected topic such as
+"return policy" was checked only as a literal phrase in chunk bodies, so a
+current public chunk whose title carried the phrase and whose body supported
+it did not corroborate. `topic_corroborate/missing` then skipped generation
+and returned the canonical abstention. A controlled synthetic reproduction
+confirmed the path; the historical request's selected topic and retrieved
+rows were not recoverable.
+
+`app/services/rag_prompt.py` now evaluates corroboration per chunk after the
+evidence budget, on NFKC-normalized, case-folded whole-word tokens. A topic is
+accepted when its normalized phrase appears in the body, when at least two
+meaningful terms appear in order within a 12-token span of one body, or when
+its phrase matches the document title and its meaningful terms appear in that
+same chunk's body. Underscores and punctuation separate words; only regular
+English plurals are tolerated. Generic-only or numeric-only topics,
+title-only matches, a single incidental word, terms spread across chunks and
+substrings inside longer words never corroborate. The hint still supplies
+referential relevance only; public-only retrieval, the evidence budget,
+structured answer validation, exact-quote citation checks, final-commit
+authorization and the provider-call count are unchanged.
+
+Red before the fix: 7 of 14 new prompt tests failed, including the
+title-plus-supporting-body reproduction. Green after: 51 prompt tests, 201
+targeted tests on a disposable stack, the full `Verify` suite (1,698 passed,
+23 skipped) and the dedicated security suite (372 passed). One controlled
+`MemoryLive` run with synthetic public evidence whose body omits the exact
+phrase passed: first answer in 1.85 s with one generation call, follow-up in
+2.16 s with `rewrite/ok`, `topic_corroborate/ok` and one generation call,
+citation to the current synthetic document, and a grounded 30-day answer.
+The summary-assisted case also corroborated and answered in 3.29 s with
+`rewrite/ok`, `summary_generate/ok`, `summary_save/ok` and one generation
+call; that is one run and does not resolve the previously recorded
+rewrite/fallback limitation.
+
+#### Open limitations for Phase 15 evaluation
+
+Two measured limits remain and are deliberately not tuned further in Phase 9:
+
+- Rewrite recall. The optional reformulation can still decline an anaphoric
+  follow-up, which yields the canonical abstention (`rewrite/fallback`,
+  `topic_corroborate/absent`). The summary-assisted live case showed this
+  once; semantic acceptance stays unresolved because the conservative
+  refusal was not relaxed to make the run pass. Recall over paraphrased and
+  multi-turn references needs a scored dataset, not a single live case.
+- Lexical corroboration. Corroboration is token-exact apart from regular
+  English plurals: no stemming, lemmatization, synonyms, abbreviations or
+  typo tolerance, and meaningful terms must appear in order inside a
+  12-token body span or as a title match plus body terms. A legitimate topic
+  phrased differently from the chunk text can therefore miss and abstain.
+  The gate is intentionally conservative; Phase 15 should measure the false
+  negative rate before any widening.
+
+No long conversation needs manual seeding:
+
+1. Ask a policy question and a context-dependent follow-up.
+2. Refresh or restart, reopen the conversation and ask another follow-up.
+3. Start a different conversation and verify the previous topic does not leak.
 
 ### Historical checks
 

@@ -1,4 +1,4 @@
-"""Phase 7 customer chat orchestration.
+"""Customer chat orchestration and committed-message delivery.
 
 The service connects the existing Phase 6 RAG pipeline to the persistent
 ``conversations`` / ``messages`` / ``feedback`` tables. It deliberately
@@ -37,20 +37,25 @@ import uuid
 from dataclasses import dataclass
 from typing import AsyncGenerator
 
+from anyio import CancelScope
 from fastapi import HTTPException, status
 from psycopg import AsyncCursor
-from psycopg_pool import AsyncConnectionPool
+from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from app.core.observability import log_dependency_failure
 from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import conversations as conversations_repository
+from app.repositories import conversation_memory
 from app.repositories import feedback as feedback_repository
 from app.repositories import messages as messages_repository
 from app.schemas.chat import ChatIn, MessageOut, parse_citations
 from app.services import ownership
 from app.services import rag as rag_service
+from app.services.chat_graph import ChatGraph, CheckpointUnavailable, Execution
+from app.services.conversation_memory import MemoryWork, observe
+from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
 from app.services.ai_context import (
     AIContext,
     AIContextError,
@@ -618,6 +623,18 @@ async def persist_assistant(
         async with pool.connection() as conn:
             async with conn.transaction():
                 async with conn.cursor() as cursor:
+                    await cursor.execute("SET LOCAL lock_timeout = '1s'")
+                    authorization = await conversation_memory.lock_authorization(
+                        cursor, {"customer": user_id, "conversation": conversation_id}, citations,
+                    )
+                    if authorization == "role_denied":
+                        raise HTTPException(403, DETAIL_FORBIDDEN)
+                    if authorization == "ownership_denied":
+                        raise HTTPException(404, DETAIL_CONVERSATION_NOT_FOUND)
+                    if authorization == "evidence_denied":
+                        content, citations = INSUFFICIENT_EVIDENCE_MESSAGE, []
+                    elif authorization != "allowed":
+                        raise _PersistenceError()
                     inserted = (
                         await messages_repository.insert_assistant_message(
                             cursor,
@@ -643,6 +660,7 @@ async def persist_assistant(
                             conversation_id=conversation_id,
                             user_message_id=user_message_id,
                             content=content,
+                            citations=citations,
                         ):
                             raise _PersistenceError()
 
@@ -669,13 +687,16 @@ async def persist_assistant(
                 conversation_id=conversation_id,
                 user_message_id=user_message_id,
                 content=content,
+                citations=citations,
             )
         except DATABASE_UNAVAILABLE_ERRORS:
             reconciled = None
 
         if reconciled is None:
+            observe("reconcile", "failed")
             raise _PersistenceError() from None
 
+        observe("reconcile", "ok")
         return reconciled
 
 
@@ -689,6 +710,7 @@ def _reply_matches(
     conversation_id: uuid.UUID,
     user_message_id: uuid.UUID,
     content: str,
+    citations: list[dict],
 ) -> bool:
     return (
         row is not None
@@ -696,6 +718,7 @@ def _reply_matches(
         and row.get("conversation_id", conversation_id) == conversation_id
         and row.get("reply_to_message_id") == user_message_id
         and row.get("content") == content
+        and row.get("citations") == citations
     )
 
 
@@ -706,6 +729,7 @@ async def _reconcile_assistant(
     conversation_id: uuid.UUID,
     user_message_id: uuid.UUID,
     content: str,
+    citations: list[dict],
 ) -> dict | None:
     async with pool.connection() as conn:
         async with conn.cursor() as cursor:
@@ -721,6 +745,7 @@ async def _reconcile_assistant(
         conversation_id=conversation_id,
         user_message_id=user_message_id,
         content=content,
+        citations=citations,
     ):
         return None
 
@@ -846,6 +871,8 @@ async def stream_chat(
     user_id: uuid.UUID,
     prepared: PreparedChat,
     observation: ChatObservation,
+    graph: ChatGraph,
+    deadline_at: float,
 ) -> AsyncGenerator[bytes, None]:
     """Yield the Phase 7 SSE event sequence.
 
@@ -896,16 +923,16 @@ async def stream_chat(
         yield sse_event("status", {"stage": "generating"})
         phase = "generating"
 
-        task = asyncio.create_task(
-            rag_service.answer_query(
-                pool,
-                embedding_provider,
-                generation_provider,
-                query=prepared.user_message["content"],
-                user_role=prepared.context.actor_type,
-                limiters=limiters,
-            )
+        scope = {"customer": user_id, "conversation": conversation["id"]}
+        work = MemoryWork(
+            cutoff=conversation_memory.message_key(prepared.user_message),
+            question=prepared.user_message["content"],
+            deadline_at=deadline_at - 5,
+            limiters=limiters,
+            provider=generation_provider,
         )
+        execution = Execution(pool, embedding_provider, scope, prepared.user_message["id"], work)
+        task = asyncio.create_task(_run_graph(graph, execution))
         task.add_done_callback(_consume_task_exception)
 
         try:
@@ -923,20 +950,28 @@ async def stream_chat(
                 # Abandon the waiter; the Phase 6.11 worker keeps its
                 # permit until the thread actually returns.
                 task.cancel()
+                # Do not release conversation admission while the saver is
+                # unwinding. Synchronous provider workers own their permits.
+                with CancelScope(shield=True):
+                    await asyncio.gather(task, return_exceptions=True)
 
         phase = "persisting"
         citations = [_citation_payload(c) for c in answer.citations]
 
         try:
-            assistant_row = await persist_assistant(
-                pool,
-                user_id=user_id,
-                conversation_id=conversation["id"],
-                user_message_id=prepared.user_message["id"],
-                content=answer.answer,
-                citations=citations,
-            )
-        except (_PersistenceError, *DATABASE_UNAVAILABLE_ERRORS):
+            # Drain a started commit or rollback even if the ASGI task group
+            # cancels delivery. The native deadline still bounds the DB work.
+            with CancelScope(shield=True):
+                async with asyncio.timeout_at(deadline_at):
+                    assistant_row = await persist_assistant(
+                        pool,
+                        user_id=user_id,
+                        conversation_id=conversation["id"],
+                        user_message_id=prepared.user_message["id"],
+                        content=answer.answer,
+                        citations=citations,
+                    )
+        except (_PersistenceError, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests):
             observation.finish(OUTCOME_PERSISTENCE_FAILED)
             _record_persistence_failure("assistant_message")
             yield sse_event(
@@ -950,6 +985,24 @@ async def stream_chat(
             )
             terminal = True
             return
+
+        if work.summary_candidate is not None:
+            key, text = work.summary_candidate
+            try:
+                async with asyncio.timeout_at(min(deadline_at, asyncio.get_running_loop().time() + 1)):
+                    saved = await conversation_memory.save_summary(
+                        pool, scope, work.summary, key=key, cutoff=work.cutoff,
+                        recent_floor=work.recent[0].key, text=text,
+                    )
+                observe("summary_save", "ok" if saved else "stale")
+            except asyncio.CancelledError:
+                observe("summary_save", "cancelled")
+                raise
+            except TimeoutError:
+                observe("summary_save", "timeout")
+            except Exception as exc:
+                observe("summary_save", "failed")
+                log_dependency_failure(logger, "chat_summary_save", exc)
 
         phase = "delivering"
         yield sse_event(
@@ -981,7 +1034,7 @@ async def stream_chat(
                 {"code": code, "message": SSE_ERROR_MESSAGES[code]},
             )
             terminal = True
-    except DATABASE_UNAVAILABLE_ERRORS:
+    except (CheckpointUnavailable, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests):
         observation.finish(OUTCOME_FAILED)
         yield sse_event(
             "error",
@@ -992,6 +1045,14 @@ async def stream_chat(
                 ],
             },
         )
+        terminal = True
+    except TimeoutError:
+        observation.finish(OUTCOME_FAILED)
+        observe("graph" if phase == "generating" else "reconcile", "timeout")
+        yield sse_event("error", {
+            "code": SSE_ERROR_GENERATION_TIMEOUT,
+            "message": SSE_ERROR_MESSAGES[SSE_ERROR_GENERATION_TIMEOUT],
+        })
         terminal = True
     except Exception as exc:
         log_dependency_failure(logger, "chat_stream", exc)
@@ -1019,6 +1080,17 @@ def _consume_task_exception(task: asyncio.Task) -> None:
         task.exception()
     except (asyncio.CancelledError, Exception):
         pass
+
+
+async def _run_graph(graph: ChatGraph, execution: Execution) -> RagAnswer:
+    budget = asyncio.timeout_at(execution.work.deadline_at)
+    try:
+        async with budget:
+            return await graph.run(execution)
+    except TimeoutError:
+        if not budget.expired():
+            raise RuntimeError("Unexpected graph timeout") from None
+        raise
 
 
 def _sse_code_for_http(exc: HTTPException) -> str:

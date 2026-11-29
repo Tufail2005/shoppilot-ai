@@ -741,7 +741,7 @@ class TestCallerDuration:
 class TestInventoryConsistency:
     """Every metric name, label, value, and boundary in one place."""
 
-    def test_complete_inventory_of_26_series(self):
+    def test_complete_inventory_of_27_series(self):
         import app.core.observability as obs
 
         assert set(obs._SERIES_SCHEMA) == {
@@ -780,8 +780,9 @@ class TestInventoryConsistency:
             "chat_persistence_failures_total",
             "chat_ownership_denials_total",
             "chat_feedback_total",
+            "chat_memory_steps_total",
         }
-        assert len(obs._SERIES_SCHEMA) == 26
+        assert len(obs._SERIES_SCHEMA) == 27
 
         assert obs._DURATION_SERIES == frozenset(
             {
@@ -794,13 +795,14 @@ class TestInventoryConsistency:
                 "chat_request_seconds",
             }
         )
-        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 19
+        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 20
 
     def test_every_bounded_vocabulary_matches_the_contract(self):
         import app.core.observability as obs
 
         assert obs._OPERATION_LABELS == frozenset(
-            {"query_embedding", "ingestion_embedding", "rag_generation", "unattributed"}
+            {"query_embedding", "ingestion_embedding", "rag_generation", "memory_summary",
+             "memory_rewrite", "unattributed"}
         )
         assert obs._RESOURCE_LABELS == frozenset(
             {"embedding", "generation", "ingestion_gate"}

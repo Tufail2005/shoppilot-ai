@@ -238,6 +238,12 @@ class LazyGenerationProvider:
         )
 
 
+    def generate_memory(self, *args, **kwargs) -> str:
+        if self._provider is None:
+            self._provider = create_gemini_generation_provider()
+        return self._provider.generate_memory(*args, **kwargs)
+
+
 class LazyQueryEmbeddingProvider:
     """Defer Gemini client configuration until the query passes admission."""
 
@@ -285,6 +291,10 @@ async def answer_query(
     query: str,
     user_role: object,
     limiters: ProviderLimiters | None = None,
+    deadline_at: float | None = None,
+    retrieval_query: str | None = None,
+    topic_hint: str | None = None,
+    require_topic: bool = False,
 ) -> RagAnswer:
     """Answer one knowledge-base question (Phase 6.8: metrics observED).
 
@@ -307,6 +317,10 @@ async def answer_query(
             query=query,
             user_role=user_role,
             limiters=limiters,
+            deadline_at=deadline_at,
+            retrieval_query=retrieval_query,
+            topic_hint=topic_hint,
+            require_topic=require_topic,
         )
     except asyncio.CancelledError:
         _record_rag("caller_cancelled", started)
@@ -331,6 +345,10 @@ async def _answer_query(
     query: str,
     user_role: object,
     limiters: ProviderLimiters | None = None,
+    deadline_at: float | None = None,
+    retrieval_query: str | None = None,
+    topic_hint: str | None = None,
+    require_topic: bool = False,
 ) -> RagAnswer:
     """Answer one knowledge-base question with validated citations.
 
@@ -365,8 +383,12 @@ async def _answer_query(
     # One absolute deadline drives both the outer timeout and provider
     # admission: computed here, from the same clock, so the two cannot
     # drift apart.
-    deadline_at = asyncio.get_running_loop().time() + deadline_seconds
+    rag_limit = asyncio.get_running_loop().time() + deadline_seconds
+    deadline_at = rag_limit if deadline_at is None else min(rag_limit, deadline_at)
     deadline = None
+    memory = {}
+    if retrieval_query is not None or topic_hint is not None or require_topic:
+        memory = {"retrieval_query": retrieval_query, "topic_hint": topic_hint, "require_topic": require_topic}
 
     try:
         async with asyncio.timeout_at(deadline_at) as deadline:
@@ -378,6 +400,7 @@ async def _answer_query(
                 user_role=user_role,
                 limiters=limiters,
                 deadline_at=deadline_at,
+                **memory,
             )
             if asyncio.get_running_loop().time() >= deadline_at:
                 raise HTTPException(status_code=504, detail=DETAIL_REQUEST_TIMEOUT)

@@ -16,6 +16,7 @@ import pytest
 from app.services import rag_prompt
 from app.services.rag_prompt import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
+    MAX_EVIDENCE_BYTES,
     RagPrompt,
     SourceReference,
     SYSTEM_INSTRUCTION,
@@ -285,3 +286,143 @@ class TestValidation:
         prompt = _build(chunks=_chunks(2))
 
         assert [source.number for source in prompt.sources] == [1, 2]
+
+
+def _topic_chunk(*, title: str, content: str, position: int = 0) -> dict:
+    chunk = _raw_chunk(position)
+    chunk["title"] = title
+    chunk["content"] = content
+    return chunk
+
+
+def _hint(topic: str, chunks: list[dict], query: str = "What if it has been 35 days?"):
+    return build_rag_prompt(query, chunks, topic_hint=topic).topic_hint
+
+
+class TestTopicCorroboration:
+    """Referential relevance only; it never proves a factual claim."""
+
+    def test_title_and_supporting_body_without_the_exact_phrase(self):
+        chunk = _topic_chunk(
+            title="Synthetic_Public_Returns_Policy_Test",
+            content="Customers may request a return within 30 calendar days after delivery.",
+        )
+
+        assert json.loads(_hint("return policy", [chunk])) == {
+            "referenced_topic": "return policy"
+        }
+
+    def test_case_and_punctuation_differences(self):
+        chunk = _topic_chunk(
+            title="Shipping guide",
+            content="The Return-Policy covers undamaged goods.",
+        )
+
+        assert _hint("return policy", [chunk]) is not None
+
+    def test_normalized_multiword_topic_with_unicode(self):
+        chunk = _topic_chunk(
+            title="Cafe\u0301 menu",
+            content="Our CAFE\u0301 MENU lists seasonal drinks.",
+        )
+
+        assert _hint("caf\u00e9 menu", [chunk]) is not None
+
+    def test_narrow_singular_plural_difference(self):
+        chunk = _topic_chunk(
+            title="Returns Policies",
+            content="A return may be requested within 30 days.",
+        )
+
+        assert _hint("return policy", [chunk]) is not None
+
+    def test_ordered_meaningful_terms_within_bounded_proximity(self):
+        chunk = _topic_chunk(
+            title="Operations",
+            content="Delivery timing depends on the carrier; a delay is reported after two days.",
+        )
+
+        assert _hint("delivery delay", [chunk]) is not None
+
+    def test_generic_only_topic_is_rejected(self):
+        chunk = _topic_chunk(
+            title="Policy",
+            content="Customer item days policy customer items days.",
+        )
+
+        assert _hint("policy customer items days", [chunk]) is None
+
+    def test_numeric_only_topic_is_rejected(self):
+        chunk = _topic_chunk(title="Policy", content="35 days.")
+
+        assert _hint("35 days", [chunk]) is None
+
+    def test_wrong_topic_document_is_rejected(self):
+        chunk = _topic_chunk(
+            title="Shipping rates",
+            content="Shipping takes five business days.",
+        )
+
+        assert _hint("return policy", [chunk]) is None
+
+    def test_matching_title_with_unrelated_body_is_rejected(self):
+        chunk = _topic_chunk(
+            title="Returns Policy",
+            content="Our warehouse is located in Ohio.",
+        )
+
+        assert _hint("return policy", [chunk]) is None
+
+    def test_incidental_single_word_match_is_rejected(self):
+        chunk = _topic_chunk(
+            title="Operations",
+            content="Returns are accepted at the counter.",
+        )
+
+        assert _hint("return policy", [chunk]) is None
+
+    def test_meaningful_terms_scattered_across_unrelated_passages_are_rejected(self):
+        chunk = _topic_chunk(
+            title="Operations",
+            content="Delivery timing depends on the carrier. " + ("filler words here. " * 20)
+            + "A billing address change needs a phone call.",
+        )
+
+        assert _hint("delivery address", [chunk]) is None
+
+    def test_substring_inside_unrelated_word_is_rejected(self):
+        chunk = _topic_chunk(
+            title="Operations",
+            content="Returnable merchandise is stored in the warehouse.",
+        )
+
+        assert _hint("return", [chunk]) is None
+
+    def test_evidence_excluded_by_the_final_budget_cannot_corroborate(self):
+        corroborating = _topic_chunk(
+            title="Returns policy",
+            content="Customers may request a return within 30 days.",
+            position=0,
+        )
+        corroborating["content"] = "x" * (MAX_EVIDENCE_BYTES + 1)
+        unrelated = _topic_chunk(
+            title="Warehouse", content="Pallets are stacked by size.", position=1
+        )
+
+        prompt = build_rag_prompt(
+            "What if it has been 35 days?",
+            [corroborating, unrelated],
+            topic_hint="return policy",
+        )
+
+        assert [source.number for source in prompt.sources] == [1]
+        assert prompt.topic_hint is None
+
+    def test_no_topic_hint_keeps_the_base_instruction(self):
+        chunk = _topic_chunk(title="Returns policy", content="A return is possible.")
+
+        prompt = build_rag_prompt(_QUERY, [chunk])
+
+        assert prompt.topic_hint is None
+        assert prompt.system_instruction is SYSTEM_INSTRUCTION
+

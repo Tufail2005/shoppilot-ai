@@ -21,6 +21,7 @@ _MESSAGE_COLUMNS = """
     content,
     citations,
     created_at,
+    memory_position,
     client_message_id,
     reply_to_message_id
 """
@@ -114,7 +115,7 @@ async def get_owned_message(
     await cursor.execute(
         """
         SELECT m.id, m.conversation_id, m.role, m.content, m.citations,
-               m.created_at, m.client_message_id, m.reply_to_message_id,
+               m.created_at, m.memory_position, m.client_message_id, m.reply_to_message_id,
                f.rating AS feedback_rating
         FROM public.messages m
         JOIN public.conversations c ON c.id = m.conversation_id

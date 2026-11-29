@@ -343,6 +343,15 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
         print(f"Disposable documents/chunks/objects/audit rows/orphans/conversations/messages/feedback: {counts}. RLS: {rls}.")
         if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (14, 14):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
+        if conn.execute("SELECT to_regnamespace('shoppilot_checkpoint')").fetchone()[0]:
+            assert conn.execute(
+                """
+                SELECT (SELECT count(*) FROM shoppilot_checkpoint.threads),
+                       (SELECT count(*) FROM shoppilot_checkpoint.checkpoints),
+                       (SELECT count(*) FROM shoppilot_checkpoint.checkpoint_blobs),
+                       (SELECT count(*) FROM shoppilot_checkpoint.checkpoint_writes)
+                """
+            ).fetchone() == (0, 0, 0, 0), "Disposable checkpoint residue"
 
 
 def phase8_upgrade(conn, stage, snapshot_path):
@@ -382,11 +391,80 @@ def phase8_upgrade(conn, stage, snapshot_path):
     print("Populated Phase 7 ticket upgrade preserved every ticket, RLS, and all existing role grants.")
 
 
+def phase9_upgrade(conn, stage, path):
+    fixture_id = "889ea8c7-70f8-4e7c-8aa2-7d8f42d92cad"
+    before = stage == "before-phase9"
+    with conn.transaction():
+        if before:
+            conn.execute(
+                "INSERT INTO public.conversations(id, user_id, title, summary) "
+                "VALUES (%s, %s, 'Phase 8 conversation', 'Unwatermarked legacy summary')",
+                (fixture_id, LEGACY_USERS[0][0]),
+            )
+            user_message = conn.execute(
+                "INSERT INTO public.messages(conversation_id, role, content, client_message_id) "
+                "VALUES (%s, 'user', 'Legacy question', gen_random_uuid()) RETURNING id",
+                (fixture_id,),
+            ).fetchone()[0]
+            answer = conn.execute(
+                "INSERT INTO public.messages(conversation_id, role, content, reply_to_message_id) "
+                "VALUES (%s, 'assistant', 'Legacy answer', %s) RETURNING id",
+                (fixture_id, user_message),
+            ).fetchone()[0]
+            conn.execute("INSERT INTO public.feedback(message_id, rating) VALUES (%s, 1)", (answer,))
+        rows = conn.execute(
+            """
+            SELECT (to_jsonb(c) - 'summary_through_message_id')::text,
+                   (to_jsonb(m) - 'memory_position')::text, to_jsonb(f)::text
+            FROM public.conversations c JOIN public.messages m ON m.conversation_id = c.id
+            LEFT JOIN public.feedback f ON f.message_id = m.id WHERE c.id = %s
+            ORDER BY m.id
+            """, (fixture_id,),
+        ).fetchall()
+        privileges = privilege_snapshot(conn)
+        if before:
+            path.write_text(json.dumps({"rows": rows, "privileges": privileges}), encoding="utf-8")
+            return
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        assert len(rows) == 2 and [list(row) for row in rows] == snapshot["rows"]
+        assert conn.execute(
+            "SELECT count(*) FROM public.messages WHERE conversation_id = %s AND memory_position IS NOT NULL",
+            (fixture_id,),
+        ).fetchone() == (0,)
+        old = {tuple(row) for row in snapshot["privileges"].pop("columns")}
+        current = set(privileges.pop("columns"))
+        expected = {
+            (grantor, grantee, table, added, privilege, grantable)
+            for grantor, grantee, table, column, privilege, grantable in old
+            for name, added in (
+                ("conversations", "summary_through_message_id"),
+                ("messages", "memory_position"),
+            )
+            if table == name and column == "id"
+        } | {
+            ("postgres", "shoppilot_api", "conversations", name, "UPDATE", "NO")
+            for name in ("summary", "summary_through_message_id")
+        }
+        assert current == old | expected
+        assert json.loads(json.dumps(privileges)) == snapshot["privileges"]
+        with connect(os.environ["TEST_DATABASE_URL"], connect_timeout=5) as writer:
+            position = writer.execute(
+                "INSERT INTO public.messages(conversation_id, role, content, client_message_id) "
+                "VALUES (%s, 'user', 'Phase 8 writer uses the default', gen_random_uuid()) "
+                "RETURNING memory_position", (fixture_id,),
+            ).fetchone()[0]
+            assert position > 0
+            writer.rollback()
+        conn.execute("DELETE FROM public.conversations WHERE id = %s", (fixture_id,))
+    print("Populated Phase 8 upgrade preserved transcript, feedback, RLS and exact public grant delta.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
         "before-m4", "before-claims", "after-claims", "after-migrations", "fresh-replay", "check",
         "before-phase8", "after-phase8",
+        "before-phase9", "after-phase9",
     ))
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
@@ -434,6 +512,8 @@ def main():
             after_claims(conn, args.snapshot)
         elif args.stage in ("before-phase8", "after-phase8"):
             phase8_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase9", "after-phase9"):
+            phase9_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "

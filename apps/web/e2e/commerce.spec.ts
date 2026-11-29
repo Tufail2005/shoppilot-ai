@@ -29,6 +29,41 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     for (const user of users.splice(0)) await deleteCommerceUser(user);
   });
 
+  test("a follow-up uses committed conversation memory after reload", async ({ page }) => {
+    const owner = await customer();
+    const doc = await commerceFixture<{ id: string }>("documents", "POST", {
+      title: "Synthetic return policy", storage_path: "phase9/browser.pdf",
+      status: "ready", visibility: "public",
+    });
+    try {
+      await commerceFixture("document_chunks", "POST", {
+        document_id: doc.id, chunk_index: 0,
+        content: "The return policy requires customers to request a return within 30 days.",
+        embedding: `[1,${Array(767).fill(0).join(",")}]`,
+      });
+      await visit(page, "/chat", owner);
+      const editor = page.locator("#chat-message");
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      const answers = page.getByRole("article").filter({ hasText: "The return window is 30 days." });
+      await editor.fill("What is the return policy?");
+      await send.click();
+      await expect(answers).toHaveCount(1);
+      await expect(page).toHaveURL(/\/chat\?c=[a-f0-9-]{36}$/);
+      await page.reload();
+      await expect(answers).toHaveCount(1);
+      await editor.fill("What if it has been 35 days?");
+      await send.click();
+      await expect(answers).toHaveCount(2);
+      await page.getByRole("button", { name: "New conversation", exact: true }).click();
+      await expect(answers).toHaveCount(0);
+      await editor.fill("What if it has been 35 days?");
+      await send.click();
+      await expect(page.getByRole("article").filter({ hasText: "I don't have enough information." })).toBeVisible();
+    } finally {
+      await commerceFixture("documents", "DELETE", `id=eq.${doc.id}`);
+    }
+  });
+
   test("narrow order journey restores verified chat history and keeps a foreign order unavailable", async ({ page }) => {
     const owner = await customer();
     const other = await customer();

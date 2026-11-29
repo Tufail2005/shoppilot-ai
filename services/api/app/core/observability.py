@@ -490,6 +490,8 @@ _OPERATION_LABELS = frozenset(
         "query_embedding",       # embed_query path
         "ingestion_embedding",   # embed_documents path
         "rag_generation",        # generation path
+        "memory_summary",
+        "memory_rewrite",
         _UNATTRIBUTED,
     }
 )
@@ -697,6 +699,17 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     "chat_persistence_failures_total": {"stage": _CHAT_PERSISTENCE_STAGES},
     "chat_ownership_denials_total": {"surface": _CHAT_OWNERSHIP_SURFACES},
     "chat_feedback_total": {"rating": _CHAT_FEEDBACK_RATINGS},
+    "chat_memory_steps_total": {
+        "stage": frozenset({
+            "memory_load", "checkpoint_read", "checkpoint_write", "checkpoint_compact",
+            "summary_generate", "summary_save", "rewrite", "topic_corroborate",
+            "graph", "reconcile",
+        }),
+        "outcome": frozenset({
+            "ok", "fallback", "invalid", "rate_limited", "capacity",
+            "timeout", "failed", "cancelled", "stale", "reset", "absent", "missing",
+        }),
+    },
 }
 
 _DURATION_SERIES = frozenset(

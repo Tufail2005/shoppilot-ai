@@ -3,23 +3,32 @@
 import argparse
 import asyncio
 from contextlib import contextmanager
+import io
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+from urllib.parse import urlsplit
+import uuid
 
 import httpx
+import psycopg
 import uvicorn
 
-from tests.conftest import _require_isolated_stack, assert_empty_rag_corpus
-from tests.test_phase_7_chat_integration import _NoGeneration, _StubEmbedding
+from tests.conftest import ADMIN_DATABASE_URL, _require_isolated_stack, assert_empty_rag_corpus
+from tests.security_support import create_user, delete_user, user_headers
+from tests.test_phase_7_chat_integration import _StubEmbedding
+from tests.test_phase_9_memory import Providers
 from app.main import app
 from app.services import rag
 
 
 WEB = Path(__file__).resolve().parents[3] / "apps" / "web"
+PHASE_8_BASELINE = "81ea40ba0001503c0d543825209821fe06b53f98"
 
 
 def free_port():
@@ -59,7 +68,7 @@ def wait_for(url, process):
 def serve_api(port):
     _require_isolated_stack()
     app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
-    app.dependency_overrides[rag.get_generation_provider] = _NoGeneration
+    app.dependency_overrides[rag.get_generation_provider] = Providers
     for middleware in app.user_middleware:
         if "allow_origins" in middleware.kwargs:
             middleware.kwargs["allow_origins"] = [os.environ["E2E_BASE_URL"]]
@@ -135,12 +144,88 @@ def run_browser(docker_web):
             subprocess.run(["docker", "image", "rm", image], check=False)
 
 
+@contextmanager
+def docker_api(api_dir):
+    stack = os.environ["TEST_STACK_ID"]
+    name = f"{stack}_api"
+    image = f"{name}:verify"
+    dsn = urlsplit(os.environ["TEST_DATABASE_URL"])
+    port = free_port()
+    container_env = {
+        "DATABASE_URL": dsn._replace(netloc=f"{dsn.username}:{dsn.password}@supabase_db_{stack}:5432").geturl(),
+        "SUPABASE_URL": f"http://supabase_kong_{stack}:8000",
+        "SUPABASE_SERVICE_ROLE_KEY": os.environ["TEST_SUPABASE_SERVICE_ROLE_KEY"],
+        "INGESTION_RECOVERY_INTERVAL_SECONDS": "3600",
+    }
+    subprocess.run(["docker", "build", "-t", image, str(api_dir)], check=True)
+    try:
+        params = [arg for key in container_env for arg in ("-e", key)]
+        with server(["docker", "run", "--rm", "--name", name,
+                     "--network", f"supabase_network_{stack}",
+                     "-p", f"127.0.0.1:{port}:8000", *params, image],
+                    env=os.environ | container_env) as api:
+            try:
+                wait_for(f"http://127.0.0.1:{port}/health/db", api)
+                yield f"http://127.0.0.1:{port}"
+            finally:
+                subprocess.run(["docker", "stop", name], check=False)
+                api.wait(timeout=20)
+    finally:
+        subprocess.run(["docker", "image", "rm", image], check=False)
+
+
+def run_docker_api():
+    _require_isolated_stack()
+    api_dir = Path(__file__).resolve().parents[1]
+    with docker_api(api_dir):
+        print("Frozen Docker API started with the restricted role and direct checkpoint connections.")
+
+    with tempfile.TemporaryDirectory(prefix="shoppilot_phase9_rollback_") as exported:
+        archive = subprocess.check_output(
+            ["git", "archive", PHASE_8_BASELINE, "services/api"], cwd=api_dir.parents[1],
+        )
+        with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+            source.extractall(exported, filter="data")
+        user = create_user()
+        conversation, client_message, prompt = uuid.uuid4(), uuid.uuid4(), "Rollback verification"
+        try:
+            with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+                conn.execute(
+                    "INSERT INTO public.conversations (id, user_id, title) VALUES (%s,%s,'Rollback')",
+                    (conversation, user.id),
+                )
+                question = conn.execute(
+                    "INSERT INTO public.messages(conversation_id,role,content,client_message_id) "
+                    "VALUES (%s,'user',%s,%s) RETURNING id",
+                    (conversation, prompt, client_message),
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO public.messages(conversation_id,role,content,reply_to_message_id) "
+                    "VALUES (%s,'assistant','Committed Phase 9 reply',%s)",
+                    (conversation, question),
+                )
+            with docker_api(Path(exported) / "services" / "api") as url:
+                response = httpx.post(
+                    f"{url}/conversations/{conversation}/messages",
+                    headers=user_headers(user.access_token),
+                    json={"message": prompt, "client_message_id": str(client_message)}, timeout=10,
+                )
+                if response.status_code != 200 or "Committed Phase 9 reply" not in response.text or "event: done" not in response.text:
+                    raise RuntimeError("Phase 8 Docker rollback could not replay a committed exchange")
+            print("Phase 8 Docker API started on the additive schema and replayed an owned committed reply.")
+        finally:
+            delete_user(user)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--api", type=int)
     parser.add_argument("--docker-web", action="store_true")
+    parser.add_argument("--docker-api", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
+    elif args.docker_api:
+        run_docker_api()
     else:
         run_browser(args.docker_web)

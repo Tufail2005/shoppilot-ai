@@ -124,7 +124,7 @@ Phase 8 — Customer Orders and Tickets
 
 ## Next target:
 
-Phase 9 — Memory, after Phase 8 acceptance
+Phase 9 — Memory, after Phase 8 automated release verification is accepted
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -640,17 +640,27 @@ downloads, evals and analytics.
 
 ## Phase 9 — Memory
 
-9.1 Install langgraph + langgraph-checkpoint-postgres
+9.1 Pin `langgraph` and `langgraph-checkpoint-postgres`. Use the async
+PostgreSQL saver and the existing Google GenAI SDK.
 
-9.2 Create PostgresSaver checkpointer pointed at Supabase DB
+9.2 Migrate a private checkpoint schema and registry, retention and a
+restricted lifecycle-managed pool. Checkpoints hold execution markers;
+fresh attempts rebuild from the committed transcript.
 
-9.3 Define AgentState TypedDict: messages, user_id, role, order_context
+9.3 Run the four-node graph inside FastAPI chat. Keep authorization,
+conversation content and provider data outside checkpoint state.
 
-9.4 On each turn, pass last N=10 messages as context
+9.4 Select five prior completed pairs using stable message order and the
+persisted current-question cutoff. Use bounded customer-topic snippets
+for optional follow-up reformulation; use only current evidence to answer.
 
-9.5 When message count > 20: call Gemini to summarize older messages → store in conversations.summary → inject as system context
+9.5 Consider summarization after 20 eligible prior messages. Store validated
+topics with a monotonic coverage watermark, after assistant commit. Keep
+the full transcript and handle unavailable memory conservatively.
 
-9.6 Test: multi-turn conversation referencing earlier messages works; long conversation still coherent
+9.6 Verify restart continuity, ownership, bounded storage, authorization at
+assistant commit, cancellation and unchanged chat/SSE contracts. See
+`docs/remediation.md` for verification and acceptance.
 
 ## Phase 10 — Agent Core
 
@@ -666,7 +676,7 @@ downloads, evals and analytics.
 
 10.6 Response node: formats final answer with citations
 
-10.7 Replace chat endpoint: chat now runs the graph instead of raw RAG
+10.7 Extend the Phase 9 chat graph with the approved agent routes while preserving the existing chat contract
 
 10.8 Log intent + route taken into tool_runs / conversation metadata
 
@@ -793,6 +803,11 @@ get_order → check_return_policy → calculate_refund → decision
 15.8 Write run_evals.py → outputs markdown/JSON report with pass rates
 
 15.9 Add npm/uv script make eval for one-command runs
+
+15.10 Measure the Phase 9 memory limits recorded in `docs/remediation.md`
+under "Open limitations for Phase 15 evaluation": rewrite recall over
+paraphrased and multi-turn references, and the false-negative rate of the
+token-exact topic corroboration gate.
 
 ## Phase 16 — Employee/Admin UI
 

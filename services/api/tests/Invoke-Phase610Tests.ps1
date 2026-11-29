@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -34,7 +34,7 @@ $envKeys = @(
     'TEST_SUPABASE_DB_PORT', 'TEST_SUPABASE_HTTP_PORT', 'TEST_STACK_ID',
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
-    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY'
+    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -79,6 +79,7 @@ try {
     $m4 = '20261125120000_phase_6_9_3_m4_remove_legacy_support_agent.sql'
     $claims = '20261126120000_phase_6_12_ingestion_claims.sql'
     $phase8 = '20261128100000_phase_8_ticket_creation_idempotency.sql'
+    $phase9 = '20261129090000_phase_9_checkpoints.sql'
     $migrations = Get-ChildItem -LiteralPath (Join-Path $repo 'supabase\migrations') -Filter '*.sql' -File
     if ($m4 -notin $migrations.Name) { throw 'The existing M4 migration is required.' }
     if ($claims -notin $migrations.Name) { throw 'The Phase 6.12 migration is required.' }
@@ -95,6 +96,7 @@ try {
     $env:PYTHONDONTWRITEBYTECODE = '1'
     $env:RAG_ACCEPTANCE = '0'
     $env:KB_LIVE_GEMINI = '0'
+    $env:MEMORY_LIVE = '0'
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -136,11 +138,18 @@ try {
     Invoke-TestPython -B $prep after-migrations
     $ticketSnapshot = Join-Path $scratch 'before-phase8.json'
     Invoke-TestPython -B $prep before-phase8 --snapshot $ticketSnapshot
-    foreach ($migration in ($migrations | Where-Object Name -ge $phase8)) {
+    foreach ($migration in ($migrations | Where-Object { $_.Name -ge $phase8 -and $_.Name -lt $phase9 })) {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
     }
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep after-phase8 --snapshot $ticketSnapshot
+    $chatSnapshot = Join-Path $scratch 'before-phase9.json'
+    Invoke-TestPython -B $prep before-phase9 --snapshot $chatSnapshot
+    foreach ($migration in ($migrations | Where-Object Name -ge $phase9)) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+    }
+    Invoke-IsolatedSupabase migration up --local
+    Invoke-TestPython -B $prep after-phase9 --snapshot $chatSnapshot
 
     Push-Location -LiteralPath $apiDir
     try {
@@ -155,6 +164,17 @@ try {
             if ($DockerWeb) { $browserArgs += '--docker-web' }
             Invoke-TestPython @browserArgs
         }
+        if ($Mode -eq 'DockerApi') {
+            Invoke-TestPython -B -m tests.run_phase8_browser --docker-api
+        }
+        if ($Mode -eq 'MemoryLive') {
+            $env:RAG_ACCEPTANCE = '1'
+            $env:MEMORY_LIVE = '1'
+            & $python @pytest -v -s 'tests/test_phase_9_live.py'
+            $memoryExit = $LASTEXITCODE
+            Invoke-TestPython -B $prep check
+            if ($memoryExit -ne 0) { throw "Live conversation memory acceptance exit code: $memoryExit." }
+        }
         if ($Mode -in @('Verify', 'All')) {
             Invoke-TestPython @pytest `
                 'tests/test_rag_query_integration.py::TestEmptyRetrieval::test_no_chunks_returns_exact_message_without_generation_call' `
@@ -168,7 +188,8 @@ try {
                 'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
-                'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py'
+                'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
+                'tests/test_phase_9_memory.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

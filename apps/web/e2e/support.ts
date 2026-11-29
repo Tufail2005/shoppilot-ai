@@ -139,7 +139,7 @@ export function disposableCommerceStack(): boolean {
 }
 
 export async function commerceFixture<T>(
-  resource: "orders" | "order_items" | "tickets" | "ticket_messages" | "audit_logs",
+  resource: "orders" | "order_items" | "tickets" | "ticket_messages" | "audit_logs" | "documents" | "document_chunks",
   method: "POST" | "DELETE",
   data: string | Record<string, unknown>,
 ): Promise<T> {

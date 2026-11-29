@@ -19,12 +19,15 @@ import pytest
 import uvicorn
 
 from app.auth import get_current_user
+from app.core.checkpoint_pool import checkpoint_connections
 from app.core.config import settings
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
 from app.db import create_pool, get_db
 from app.main import app
+from app.routers.chat import get_chat_graph
 from app.services import chat as chat_service
 from app.services import rag as rag_service
+from app.services.chat_graph import ChatGraph
 from tests.conftest import ADMIN_DATABASE_URL, assert_empty_rag_corpus
 
 
@@ -114,7 +117,16 @@ def live_server():
     def _serve() -> None:
         # uvicorn 0.52's Server.run picks ProactorEventLoop on Windows,
         # which psycopg's async connections cannot use.
-        asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
+        async def serve():
+            async with checkpoint_connections(str(settings.database_url)) as checkpoint_pool:
+                graph = ChatGraph(checkpoint_pool)
+                app.dependency_overrides[get_chat_graph] = lambda: graph
+                try:
+                    await server.serve()
+                finally:
+                    app.dependency_overrides.pop(get_chat_graph, None)
+
+        asyncio.run(serve(), loop_factory=asyncio.SelectorEventLoop)
 
     thread = threading.Thread(target=_serve, daemon=True)
     thread.start()

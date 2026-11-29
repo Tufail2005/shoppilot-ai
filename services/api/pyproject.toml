@@ -10,6 +10,8 @@ requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.141.1",
     "google-genai>=2.33.0",
+    "langgraph==1.2.24",
+    "langgraph-checkpoint-postgres==3.2.1",
     "psycopg[binary,pool]>=3.3.5",
     "pydantic-settings>=2.15.0",
     "pyjwt[crypto]>=2.14.0",
