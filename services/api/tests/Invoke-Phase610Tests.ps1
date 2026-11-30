@@ -1,12 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
     [switch]$Offline,
     [string[]]$TestPath = @(),
-    [switch]$DockerWeb
+    [switch]$DockerWeb,
+    [switch]$ToolRecheck
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,7 +35,8 @@ $envKeys = @(
     'TEST_SUPABASE_DB_PORT', 'TEST_SUPABASE_HTTP_PORT', 'TEST_STACK_ID',
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
-    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE'
+    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE', 'TOOLS_LIVE',
+    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -85,6 +87,7 @@ try {
     $claims = '20261126120000_phase_6_12_ingestion_claims.sql'
     $phase8 = '20261128100000_phase_8_ticket_creation_idempotency.sql'
     $phase9 = '20261129090000_phase_9_checkpoints.sql'
+    $phase11 = '20261130100000_phase_11_chat_tools.sql'
     $migrations = Get-ChildItem -LiteralPath (Join-Path $repo 'supabase\migrations') -Filter '*.sql' -File
     if ($m4 -notin $migrations.Name) { throw 'The existing M4 migration is required.' }
     if ($claims -notin $migrations.Name) { throw 'The Phase 6.12 migration is required.' }
@@ -151,11 +154,16 @@ try {
     Invoke-TestPython -B $prep after-phase8 --snapshot $ticketSnapshot
     $chatSnapshot = Join-Path $scratch 'before-phase9.json'
     Invoke-TestPython -B $prep before-phase9 --snapshot $chatSnapshot
-    foreach ($migration in ($migrations | Where-Object Name -ge $phase9)) {
+    foreach ($migration in ($migrations | Where-Object { $_.Name -ge $phase9 -and $_.Name -lt $phase11 })) {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
     }
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep after-phase9 --snapshot $chatSnapshot
+    $toolsSnapshot = Join-Path $scratch 'before-phase11.json'
+    Invoke-TestPython -B $prep before-phase11 --snapshot $toolsSnapshot
+    Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$phase11") -Destination $scratchMigrations
+    Invoke-IsolatedSupabase migration up --local
+    Invoke-TestPython -B $prep after-phase11 --snapshot $toolsSnapshot
 
     Push-Location -LiteralPath $apiDir
     try {
@@ -173,13 +181,20 @@ try {
         if ($Mode -eq 'DockerApi') {
             Invoke-TestPython -B -m tests.run_phase8_browser --docker-api
         }
-        if ($Mode -in @('MemoryLive', 'AgentLive')) {
+        if ($Mode -in @('MemoryLive', 'AgentLive', 'ToolsLive')) {
             $env:RAG_ACCEPTANCE = '1'
             $env:MEMORY_LIVE = '1'
             $livePaths = @('tests/test_phase_9_live.py')
             if ($Mode -eq 'AgentLive') {
                 $env:AGENT_LIVE = '1'
                 $livePaths = @('tests/test_phase_10_live.py')
+                if ($TestPath) { $livePaths = $TestPath }
+            }
+            if ($Mode -eq 'ToolsLive') {
+                $env:TOOLS_LIVE = '1'
+                $env:TOOLS_LIVE_RECHECK = if ($ToolRecheck) { '1' } else { '0' }
+                $env:PYTHONIOENCODING = 'utf-8'
+                $livePaths = @('tests/test_phase_11_live.py')
                 if ($TestPath) { $livePaths = $TestPath }
             }
             & $python @pytest -v -s @livePaths
@@ -201,7 +216,7 @@ try {
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
                 'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
-                'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py'
+                'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py', 'tests/test_phase_11_postgres.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

@@ -493,6 +493,7 @@ _OPERATION_LABELS = frozenset(
         "memory_summary",
         "memory_rewrite",
         "intent_classification",
+        "business_selection",
         _UNATTRIBUTED,
     }
 )
@@ -607,6 +608,15 @@ _CHAT_OWNERSHIP_SURFACES = frozenset(
 )
 _CHAT_FEEDBACK_RATINGS = frozenset({"positive", "negative"})
 
+_TOOL_NAMES = frozenset({
+    "search_products", "list_orders", "get_order", "list_tickets", "get_ticket",
+    "create_ticket", "check_return_policy", "calculate_refund",
+})
+_TOOL_OUTCOMES = frozenset({
+    "ok", "empty", "incomplete", "created", "replayed", "invalid_input", "denied", "not_found",
+    "ambiguous", "unsupported", "unavailable", "timeout", "cancelled",
+})
+
 _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     # admission family
     "provider_admissions_total": {
@@ -700,6 +710,15 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     "chat_persistence_failures_total": {"stage": _CHAT_PERSISTENCE_STAGES},
     "chat_ownership_denials_total": {"surface": _CHAT_OWNERSHIP_SURFACES},
     "chat_feedback_total": {"rating": _CHAT_FEEDBACK_RATINGS},
+    "ai_tool_calls_total": {"tool": _TOOL_NAMES, "outcome": _TOOL_OUTCOMES},
+    "ai_tool_execution_seconds": {"tool": _TOOL_NAMES},
+    "ai_tool_result_truncated_total": {"tool": _TOOL_NAMES},
+    "ai_tool_log_failures_total": {"tool": _TOOL_NAMES},
+    "chat_tool_selection_total": {
+        "outcome": frozenset({"selected", "invalid", "ambiguous", "unsupported", "capacity",
+                              "timeout", "provider_failure", "cancelled", "no_selection",
+                              "deterministic", "model_selected", "insufficient_budget", "uncorroborated"}),
+    },
     "chat_intent_classification_total": {
         "outcome": frozenset({
             "classified", "fast_path", "clarify", "invalid", "provider_failure",
@@ -710,6 +729,7 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
         "route": frozenset({"knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"}),
         "outcome": frozenset({
             "grounded", "abstained", "limited", "clarified", "chitchat", "failed", "cancelled",
+            "business", "business_incomplete", "business_unavailable",
         }),
     },
     "chat_memory_steps_total": {
@@ -734,6 +754,7 @@ _DURATION_SERIES = frozenset(
         "ingestion_pipeline_seconds",
         "db_checkout_seconds",
         "chat_request_seconds",
+        "ai_tool_execution_seconds",
     }
 )
 

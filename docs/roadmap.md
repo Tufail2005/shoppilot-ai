@@ -118,15 +118,16 @@ Completed:
 - phase 7 — Customer chat: secured RAG-backed conversations with persistent history, validated-answer SSE, citations, feedback, and a request-identity-safe frontend.
 - Phase 8 — Customer orders and tickets, with display-only order context and customer-confirmed ticket creation.
 - Phase 9 — Verified conversation memory, private checkpoints, and corrected topic corroboration.
+- Phase 10 — Agent core at `9280c8b518219ce0f76ccada439fe8543f18f9dc`. Automated and controlled live evidence accepted (including the corrected policy follow-up); manual acceptance remains unconfirmed and its repetition is not a Phase 11 prerequisite.
 
 ## Current target:
 
-Phase 10 — Agent Core
+Phase 11 — Typed customer tools and deterministic business execution
 
 
 ## Next target:
 
-Phase 11 — Tools, after Phase 10 release verification is accepted
+Phase 12 — Multi-step workflows, after Phase 11 acceptance and the prerequisites below
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -686,31 +687,42 @@ assistant commit, cancellation and unchanged chat/SSE contracts. See
 
 ## Phase 11 — Tools
 
-11.1 Define each tool as a typed Pydantic schema (params + result)
+11.1 Register eight strict, bounded operations: `search_products`, `list_orders`,
+`get_order`, `list_tickets`, `get_ticket`, `create_ticket`, `check_return_policy`,
+and `calculate_refund`. Rebuild `AIContext` and enforce capability, ownership,
+and visibility before querying or writing.
 
-11.2 search_products(query, category) → product list
+11.2 Run at most one read or calculation in the single selected Phase 10
+handler. Use a narrow intent contract, keep catalog selection in the intent
+call, and resolve ordinary business reads deterministically. At most one
+additional intent-scoped selection is available when needed; corroborate the
+proposal before execution and render database facts deterministically.
 
-11.3 get_order(order_id) — with user authorization check inside
+11.3 Register creation only for explicit authenticated keyed `POST /tickets`.
+Preserve the legacy unkeyed HTTP contract, replay fingerprint, and atomic audit.
 
-11.4 get_ticket(ticket_id) — with ownership/RBAC check
+11.4 Preserve verified order facts and report order-specific eligibility as
+undetermined. General policy remains secured RAG. Calculate exact historical
+merchandise subtotal only with a complete basis; neither order total nor subtotal
+is a refundable balance. No approval, execution, or currency assumption.
 
-11.5 `create_ticket(subject, description, order_id)` — derive the customer exclusively from trusted `AIContext`.
+11.5 Confirm final disclosure with authorization locks, persist bounded references
+atomically, and keep immutable conversation ownership. Keep V2 checkpoints free of
+business content and record only sanitized best-effort terminal tool telemetry.
 
-11.6 check_return_policy(order_id) → RAG call scoped to policy docs + order data
-
-11.7 calculate_refund(order_id) → deterministic business logic (price, window, condition)
-
-11.8 Wrap every tool call: log to tool_runs (params, result, latency, status)
-
-11.9 Add validation layer: reject invalid params, cap result sizes
-
-11.10 Add authorization layer: tool result stripped if user lacks access
-
-11.11 Bind tools to LangGraph agent; test each tool individually via agent
-
-11.12 Add `list_orders` and `list_tickets` with typed inputs and outputs, bounded customer-scoped filtering and pagination, and trusted `AIContext` identity. Recheck capability and ownership per call, execute through deterministic services, and record sanitized tool-run results.
+11.6 Record deterministic security, upgrade, browser, Docker, exact Phase 10
+rollback, controlled live, and three manual workflows before release acceptance.
 
 ## Phase 12 — Multi-step Workflows
+
+**Mandatory prerequisites for actual return eligibility and autonomous refund
+decisions:** business-approved structured and versioned return rules, verified
+delivery and return facts (including condition and restrictions), historical
+purchase-to-policy applicability, currency and payment/settlement data,
+previous-refund accounting, and approved deterministic refund-allocation
+rules covering relevant discounts, taxes, shipping and adjustments. The Phase 11
+historical subtotal is informational. Do not start autonomous refund decisions
+until these inputs and rules are independently approved and verified.
 
 12.1 Build refund workflow subgraph:
 

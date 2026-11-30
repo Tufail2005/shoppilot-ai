@@ -769,6 +769,7 @@ def test_concurrent_conversations_keep_independent_runtime_contexts(client, cust
 def test_delivery_cancellation_keeps_the_shielded_commit(monkeypatch):
     async def exercise():
         import anyio
+        from contextlib import asynccontextmanager
 
         from app.services import chat as chat_service
         from app.services.generation import RagAnswer
@@ -804,26 +805,48 @@ def test_delivery_cancellation_keeps_the_shielded_commit(monkeypatch):
             is_new_user_message=True, context=None, lease=lease,
         )
 
-        async def persist(*_args, **_kwargs):
-            outer.cancel()  # The client disconnects while the commit is in flight.
-            await anyio.sleep(0.05)
-            persisted.append(True)
+        class Connection:
+            @asynccontextmanager
+            async def cursor(self):
+                yield self
+
+            async def execute(self, *_args):
+                pass
+
+            async def commit(self):
+                outer.cancel()  # Disconnect during the actual shielded boundary.
+                await anyio.sleep(0.05)
+                persisted.append(True)
+
+        class Pool:
+            @asynccontextmanager
+            async def connection(self):
+                yield Connection()
+
+        async def allow(*_args, **_kwargs):
+            return "allowed"
+
+        async def insert(*_args, **_kwargs):
             return assistant_row
 
-        monkeypatch.setattr(chat_service, "persist_assistant", persist)
+        monkeypatch.setattr(chat_service.conversation_memory, "lock_authorization", allow)
+        monkeypatch.setattr(chat_service.messages_repository, "insert_assistant_message", insert)
+        monkeypatch.setattr(chat_service.conversations_repository, "touch", allow)
+        delivered = []
 
         async def consume():
             with outer:
-                async for _ in chat_service.stream_chat(
-                    None, None, None, None, user_id=uuid.uuid4(), prepared=prepared,
+                async for event in chat_service.stream_chat(
+                    Pool(), None, None, None, user_id=uuid.uuid4(), prepared=prepared,
                     observation=observation, graph=Graph(),
                     deadline_at=asyncio.get_running_loop().time() + 30,
                 ):
-                    pass
+                    delivered.append(event)
 
         async with anyio.create_task_group() as group:
             group.start_soon(consume)
         assert persisted == [True]
+        assert all(b"event: assistant_message" not in event for event in delivered)
         assert lease.released and observation.finished
 
     asyncio.run(exercise(), loop_factory=asyncio.SelectorEventLoop)

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -32,6 +33,7 @@ from app.services import rag
 WEB = Path(__file__).resolve().parents[3] / "apps" / "web"
 PHASE_8_BASELINE = "81ea40ba0001503c0d543825209821fe06b53f98"
 PHASE_9_BASELINE = "7a1a3c52104959cdd5ae729816f756410e0bfd7d"
+PHASE_10_BASELINE = "9280c8b518219ce0f76ccada439fe8543f18f9dc"
 
 
 def free_port():
@@ -73,7 +75,7 @@ def serve_api(port):
     app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
     class BrowserProvider(Providers):
         def classify_intent(self, instruction, question, history, *args, **kwargs):
-            if question == "Show me my orders.":
+            if question in {"Show me my orders.", "Show me the first one."}:
                 return '{"intent":"order"}'
             return super().classify_intent(instruction, question, history, *args, **kwargs)
 
@@ -225,7 +227,106 @@ def run_docker_api():
         finally:
             delete_user(user)
 
-    verify_phase9_rollback(api_dir)
+    verify_phase10_rollback(api_dir)
+
+
+def verify_phase10_rollback(api_dir):
+    """Run the archived Phase 10 container with Phase 11 data and V2 heads intact."""
+    stack_env = os.environ | {"E2E_BASE_URL": "http://127.0.0.1"}
+    customer, other = create_user(), create_user()
+    headers = user_headers(customer.access_token)
+    conversation_ids = [uuid.uuid4() for _ in range(3)]
+    cases = {}
+    question = "Show me my orders."
+
+    def post(url, conversation, key, text):
+        response = httpx.post(f"{url}/conversations/{conversation}/messages", headers=headers,
+                              json={"message": text, "client_message_id": str(key)}, timeout=15)
+        assert response.status_code == 200 and "event: done" in response.text, "Rollback chat send failed"
+        return dict(_parse_sse(response.text))["assistant_message"]
+
+    try:
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            order = conn.execute(
+                "INSERT INTO public.orders(customer_id,total) VALUES (%s,31.23) RETURNING id", (customer.id,),
+            ).fetchone()[0]
+            for conversation in conversation_ids:
+                watermark = seed_pairs(conn, customer.id, conversation, 11)[0]
+                conn.execute("UPDATE public.conversations SET summary=%s,summary_through_message_id=%s WHERE id=%s",
+                             ('{"topics":["return policy"]}', watermark, conversation))
+                cases[conversation] = {"watermark": watermark, "key": uuid.uuid4(), "retry": uuid.uuid4()}
+        port = free_port()
+        url = f"http://127.0.0.1:{port}"
+        payload = {"subject": "Synthetic Phase 11 rollback ticket", "client_request_id": str(uuid.uuid4())}
+        with server([sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(port)],
+                    cwd=api_dir, env=stack_env) as phase11:
+            wait_for(f"{url}/health/db", phase11)
+            for conversation, case in cases.items():
+                case["reply"] = post(url, conversation, case["key"], question)
+                assert str(order) in case["reply"]["content"]
+                feedback = httpx.post(f"{url}/messages/{case['reply']['id']}/feedback", headers=headers,
+                                      json={"rating": 1}, timeout=10)
+                assert feedback.status_code == 200
+            creation = httpx.post(f"{url}/tickets", headers=headers, json=payload, timeout=10)
+            assert creation.status_code == 201
+            ticket = creation.json()["id"]
+
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            for index, (conversation, case) in enumerate(cases.items()):
+                case["user_message"] = conn.execute(
+                    "INSERT INTO public.messages(conversation_id,role,content,client_message_id) "
+                    "VALUES (%s,'user','Thank you',%s) RETURNING id", (conversation, case["retry"]),
+                ).fetchone()[0]
+                if index:
+                    thread = conn.execute("SELECT thread_id FROM shoppilot_checkpoint.threads WHERE conversation_id=%s",
+                                          (conversation,)).fetchone()[0]
+                    checkpoints = conn.execute(
+                        "SELECT checkpoint_id FROM shoppilot_checkpoint.checkpoints "
+                        "WHERE thread_id=%s AND metadata->>%s='2' ORDER BY checkpoint_id",
+                        (thread, GRAPH_VERSION_KEY),
+                    ).fetchall()
+                    last = checkpoints[0 if index == 1 else -2][0]
+                    conn.execute("DELETE FROM shoppilot_checkpoint.checkpoints WHERE thread_id=%s AND checkpoint_id>%s",
+                                 (thread, last))
+
+        with tempfile.TemporaryDirectory(prefix="shoppilot_phase11_rollback_") as exported:
+            archive = subprocess.check_output(
+                ["git", "archive", PHASE_10_BASELINE, "services/api"], cwd=api_dir.parents[1],
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+                source.extractall(exported, filter="data")
+            with docker_api(Path(exported) / "services" / "api") as phase10_url:
+                for conversation, case in cases.items():
+                    replay = post(phase10_url, conversation, case["key"], question)
+                    assert replay["id"] == case["reply"]["id"] and replay["feedback_rating"] == 1
+                    assert replay["content"] == case["reply"]["content"]
+                    fresh = post(phase10_url, conversation, case["retry"], "Thank you")
+                    assert fresh["reply_to_message_id"] == str(case["user_message"]) and fresh["content"] == "You’re welcome!"
+                other_response = httpx.get(f"{phase10_url}/conversations/{conversation_ids[0]}/messages",
+                                           headers=user_headers(other.access_token), timeout=10)
+                assert other_response.status_code == 404
+                replay = httpx.post(f"{phase10_url}/tickets", headers=headers, json=payload, timeout=10)
+                assert replay.status_code == 201 and replay.json()["id"] == ticket
+
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            for conversation, case in cases.items():
+                assert conn.execute("SELECT summary,summary_through_message_id FROM public.conversations WHERE id=%s",
+                                    (conversation,)).fetchone() == ('{"topics":["return policy"]}', case["watermark"])
+                assert conn.execute("SELECT business_reference_kind,business_reference_ids FROM public.messages WHERE id=%s",
+                                    (case["reply"]["id"],)).fetchone() == ("order_list", [order])
+                try:
+                    with conn.transaction():
+                        conn.execute("UPDATE public.conversations SET user_id=%s WHERE id=%s", (other.id, conversation))
+                except psycopg.errors.CheckViolation as exc:
+                    assert exc.diag.constraint_name == "conversations_immutable_owner"
+                else:
+                    raise AssertionError("Privileged transfer exposed Phase 11 history")
+            assert conn.execute("SELECT count(*) FROM public.audit_logs WHERE action='ticket.created' AND metadata->>'ticket_id'=%s",
+                                (ticket,)).fetchone() == (1,)
+        print(f"Exact Phase 10 Docker binary ({PHASE_10_BASELINE}) served Phase 11 history, feedback, fresh V2 retries and ticket replay.")
+    finally:
+        delete_user(other)
+        delete_user(customer)
 
 
 def verify_phase9_rollback(api_dir):
@@ -334,10 +435,14 @@ if __name__ == "__main__":
     parser.add_argument("--api", type=int)
     parser.add_argument("--docker-web", action="store_true")
     parser.add_argument("--docker-api", action="store_true")
+    parser.add_argument("--phase9-rollback", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
     elif args.docker_api:
         run_docker_api()
+    elif args.phase9_rollback:
+        _require_isolated_stack()
+        verify_phase9_rollback(Path(__file__).resolve().parents[1])
     else:
         run_browser(args.docker_web)

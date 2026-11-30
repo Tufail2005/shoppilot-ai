@@ -47,6 +47,13 @@ class TicketListOut(BaseModel):
     offset: int
 
 
+def validate_ticket_text(value: str) -> str:
+    if "\x00" in value:
+        raise ValueError("Ticket text contains an invalid character")
+    value.encode("utf-8")
+    return value
+
+
 class TicketCreateIn(BaseModel):
     # Clients must not be allowed to submit customer_id or role.
     model_config = ConfigDict(extra="forbid")
@@ -72,6 +79,11 @@ class TicketCreateIn(BaseModel):
         if isinstance(value, str):
             return value.strip() or None
         return value
+
+    @field_validator("subject", "description")
+    @classmethod
+    def validate_text(cls, value: str | None) -> str | None:
+        return validate_ticket_text(value) if value is not None else None
 
 
 class TicketPatchIn(BaseModel):

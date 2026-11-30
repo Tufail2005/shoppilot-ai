@@ -144,6 +144,20 @@ async def lock_authorization(cursor, scope: dict, citations: list[dict]) -> str:
     return (await cursor.fetchone())[0]
 
 
+async def previous_business_reference(cursor, scope: dict, cutoff: MemoryKey):
+    await cursor.execute(
+        f"""
+        SELECT a.business_reference_kind, a.business_reference_ids
+        {_ELIGIBLE}
+          AND {_ASSISTANT_KEY} < {_CUTOFF} AND {_USER_KEY} < {_CUTOFF}
+        ORDER BY coalesce(a.memory_position, 0) DESC, a.created_at DESC, a.id DESC
+        LIMIT 1
+        """,
+        scope | _key_parameters("cutoff", cutoff),
+    )
+    return await cursor.fetchone()
+
+
 async def save_summary(pool, scope: dict, old: SummaryRow, *, key: MemoryKey,
                        cutoff: MemoryKey, recent_floor: MemoryKey, text: str) -> bool:
     if not key < recent_floor < cutoff or (old.key is not None and key <= old.key):

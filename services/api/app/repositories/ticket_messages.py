@@ -74,3 +74,17 @@ async def list_messages(
     ]
 
     return items, total
+
+
+async def visible_excerpts(cursor: AsyncCursor, *, ticket_id: uuid.UUID, limit: int) -> list[dict]:
+    await cursor.execute(
+        """
+        SELECT id, sender_type, left(content, 401) AS excerpt, created_at
+        FROM public.ticket_messages
+        WHERE ticket_id = %s AND NOT is_internal
+        ORDER BY created_at, id LIMIT %s
+        """,
+        (ticket_id, limit),
+    )
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]

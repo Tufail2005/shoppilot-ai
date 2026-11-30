@@ -86,7 +86,57 @@ To roll back Phase 10 to Phase 9:
    `7a1a3c52104959cdd5ae729816f756410e0bfd7d`. Verify an owned committed
    replay and a fresh unanswered retry. Do not run a reverse migration.
 
-For disposable verification, `Invoke-Phase610Tests.ps1 -Mode DockerApi`
-includes the exact Phase 9 rollback exercise; `-Mode AgentLive` is opt-in and
+The Phase 9 rollback exercise is available in `tests.run_phase8_browser`
+with `--phase9-rollback` on a marked disposable stack; `-Mode AgentLive` is opt-in and
 sends synthetic data to Gemini. See `docs/remediation.md` for results and
 manual acceptance.
+
+## Phase 11 customer tools
+
+The FastAPI chat and SSE contracts are unchanged. One bounded Gemini call
+classifies intent and handles catalog selection. The selected business handler
+uses a deterministic proposal for ordinary reads or one bounded, intent-scoped
+selection call. It can execute one allowlisted read and renders the result
+deterministically.
+The registry, inputs, outputs, and authorization rules are documented in
+[`docs/architecture.md`](../../docs/architecture.md#agent-tools). Only the
+keyed, authenticated `POST /tickets` can call `create_ticket`; retain the same
+key and normalized content after a connection failure or 503. A key reused
+with different content still returns `409`. Unkeyed requests retain their
+existing non-idempotent HTTP behavior.
+
+Deploy with chat and ticket writers drained and the old API stopped. Run the
+additive migration as the deployment role, verify 21 versions, 14/14 public
+tables with RLS, and the Phase 11 function ACLs, then start one API writer.
+For an intentionally selected local stack (from the repository root):
+
+```powershell
+npx.cmd --yes supabase@3.4.0 migration list --local
+npx.cmd --yes supabase@3.4.0 migration up --local
+npx.cmd --yes supabase@3.4.0 migration list --local
+```
+
+For verification use the disposable harness, which uses temporary project
+identities and offset ports:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh -PortOffset 2361 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify -PortOffset 2411 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Targeted -PortOffset 2421 -Offline -TestPath @('tests/test_phase_11_tools.py','tests/test_phase_11_postgres.py','tests/test_phase_10_postgres.py','tests/test_phase_6_13_isolation.py','tests/test_phase_10_graph.py','tests/test_phase_10_intent.py','tests/test_admin_metrics_units.py','tests/test_metrics_registry_units.py','tests/test_phase_9_memory.py::test_delivery_cancellation_keeps_the_shielded_commit')
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -PortOffset 2331 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -DockerWeb -PortOffset 2341 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode DockerApi -PortOffset 2351 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode ToolsLive -PortOffset 2371 -Offline
+```
+
+`ToolsLive` uses Gemini with synthetic data and configured credentials and
+prints raw selection output and serialized schemas for those synthetic cases.
+Run the original and held-out cases together once after deterministic Verify;
+report semantic failures and stop for review.
+`DockerApi` rehearses rollback to `9280c8b518219ce0f76ccada439fe8543f18f9dc`.
+To roll back Phase 11, drain both kinds of writers, stop the Phase 11 API and
+start only that exact Phase 10 binary. Keep the additive schema, the V2
+checkpoints, and all authoritative data. **Do not run the Phase 9 purge**.
+Verify owned committed replay, history/feedback, unanswered retry, and
+same-key ticket replay. Conversation ownership remains immutable through
+rollback; previous disclosures remain snapshots for the original owner.

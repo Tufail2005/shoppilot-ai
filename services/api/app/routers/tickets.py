@@ -1,6 +1,7 @@
 import uuid
 from typing import Annotated
 
+from anyio import CancelScope, create_task_group
 from fastapi import APIRouter, Depends, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -9,6 +10,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from app.auth import get_current_user
 from app.db import get_db
+from app.schemas.chat_tools import ConfirmTicket
 from app.schemas.tickets import (
     TicketCreateIn,
     TicketListOut,
@@ -17,6 +19,7 @@ from app.schemas.tickets import (
     TicketPatchIn,
 )
 from app.services import tickets as tickets_service
+from app.services.chat_tools import execute_confirmation
 
 
 class TicketRoute(APIRoute):
@@ -91,11 +94,36 @@ async def list_tickets(
     responses={409: {"description": "Creation key reused with different validated details"}},
 )
 async def create_ticket(
+    request: Request,
     payload: TicketCreateIn,
     current_user: Annotated[dict, Depends(get_current_user)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
+
+    if payload.client_request_id is not None:
+        async def watch_disconnect(scope):
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+            scope.cancel()
+
+        # Keep HTTP exception handling outside the task group and stop the
+        # watcher after this request, including validation and database errors.
+        error = None
+        with CancelScope() as scope:
+            async with create_task_group() as tasks:
+                tasks.start_soon(watch_disconnect, scope)
+                try:
+                    return await execute_confirmation(
+                        pool, user_id=user_id, args=ConfirmTicket.model_validate(payload.model_dump()),
+                    )
+                except Exception as exc:
+                    error = exc
+                finally:
+                    tasks.cancel_scope.cancel()
+        if error is not None:
+            raise error
+        return JSONResponse(status_code=499, content={"detail": "Client disconnected"})
 
     async with pool.connection() as conn:
         async with conn.cursor() as cursor:

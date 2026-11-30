@@ -32,6 +32,7 @@ async def get_order(
     user_id: uuid.UUID,
     order_id: uuid.UUID,
     customer_view: bool = False,
+    item_limit: int | None = None,
 ) -> dict:
     # Ownership or authorized admin access is enforced first and the
     # returned row is the authorized identity. The item query then uses
@@ -43,9 +44,7 @@ async def get_order(
         customer_view=customer_view,
     )
 
-    order["items"] = await orders_repository.list_order_items(
-        cursor,
-        order_id=order["id"],
-    )
+    options = {"limit": item_limit} if item_limit is not None else {}
+    order["items"] = await orders_repository.list_order_items(cursor, order_id=order["id"], **options)
 
     return order

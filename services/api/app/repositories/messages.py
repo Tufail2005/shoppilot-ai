@@ -23,7 +23,9 @@ _MESSAGE_COLUMNS = """
     created_at,
     memory_position,
     client_message_id,
-    reply_to_message_id
+    reply_to_message_id,
+    business_reference_kind,
+    business_reference_ids
 """
 
 
@@ -57,12 +59,15 @@ async def insert_assistant_message(
     content: str,
     citations: list[dict],
     reply_to_message_id: uuid.UUID,
+    business_reference_kind: str | None = None,
+    business_reference_ids: tuple[uuid.UUID, ...] = (),
 ) -> dict | None:
     await cursor.execute(
         f"""
         INSERT INTO public.messages
-            (conversation_id, role, content, citations, reply_to_message_id)
-        VALUES (%s, 'assistant', %s, %s, %s)
+            (conversation_id, role, content, citations, reply_to_message_id,
+             business_reference_kind, business_reference_ids)
+        VALUES (%s, 'assistant', %s, %s, %s, %s, %s)
         ON CONFLICT (reply_to_message_id)
             WHERE reply_to_message_id IS NOT NULL
             DO NOTHING
@@ -73,6 +78,8 @@ async def insert_assistant_message(
             content,
             Jsonb(citations),
             reply_to_message_id,
+            business_reference_kind,
+            list(business_reference_ids) if business_reference_ids else None,
         ],
     )
 
@@ -143,6 +150,7 @@ async def get_owned_reply(
         """
         SELECT m.id, m.conversation_id, m.role, m.content, m.citations,
                m.created_at, m.client_message_id, m.reply_to_message_id,
+               m.business_reference_kind, m.business_reference_ids,
                f.rating AS feedback_rating
         FROM public.messages m
         JOIN public.conversations c ON c.id = m.conversation_id

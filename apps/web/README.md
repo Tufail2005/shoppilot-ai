@@ -97,8 +97,15 @@ Starting a new conversation does not carry over the previous context.
 No additional browser configuration is needed. The disposable host
 Playwright run includes a reload and follow-up with deterministic evidence.
 
-Phase 10 can switch from a policy answer to order, ticket, or refund
-guidance within the same conversation. Page directions in assistant messages
-are plain text. The order card still stays outside the model, and an explicit
-ticket draft still opens and submits only through the existing confirmation
-form.
+Phase 11 chat can look up catalog items, your orders, and your tickets. Ask
+for a displayed order by position (for example, “show me the second one”)
+in the same conversation after reloading. The order card itself stays outside
+the model; include an order ID in the chat if you want to refer to it directly.
+Old replies are snapshots and a new lookup rechecks current access.
+
+Opening or editing a ticket draft creates no ticket. The existing form
+creates it only on submission and retries an uncertain submission with the
+same request key and content. Chat can discuss general return policy, but
+cannot establish eligibility for an individual order or determine, approve,
+or issue a refund. Historical order totals and merchandise subtotals are
+informational.

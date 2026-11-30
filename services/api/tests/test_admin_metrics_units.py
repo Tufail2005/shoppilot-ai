@@ -49,6 +49,7 @@ _LABEL_KEYS = {
     "surface",
     "rating",
     "route",
+    "tool",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}
@@ -232,6 +233,8 @@ class TestRouteContract:
         registry.record_counter("chat_intent_classification_total", {"outcome": "classified"})
         registry.record_counter("chat_agent_handler_total", {"route": "refund", "outcome": "limited"})
         registry.record_counter("chat_agent_handler_total", {"route": "customer-private-text", "outcome": "limited"})
+        registry.record_counter("ai_tool_calls_total", {"tool": "get_order", "outcome": "ok"})
+        registry.record_counter("ai_tool_calls_total", {"tool": "customer-private-text", "outcome": "ok"})
 
         app.dependency_overrides[
             admin_router.metrics_access
@@ -248,6 +251,10 @@ class TestRouteContract:
         assert "customer-private-text" not in response.text
         assert payload["recording_failures"]["rag_requests_total"] == 1
         assert payload["recording_failures"]["chat_agent_handler_total"] == 1
+        assert payload["recording_failures"]["ai_tool_calls_total"] == 1
+        assert payload["counters"]["ai_tool_calls_total"] == [
+            {"labels": {"tool": "get_order", "outcome": "ok"}, "value": 1}
+        ]
         assert payload["counters"]["chat_agent_handler_total"] == [
             {"labels": {"route": "refund", "outcome": "limited"}, "value": 1}
         ]

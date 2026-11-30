@@ -38,16 +38,26 @@ class Pool:
 
 
 class Provider:
-    def __init__(self, pool, result):
+    def __init__(self, pool, result, selection=None):
         self.pool = pool
         self.result = result
         self.calls = []
+        self.selection = selection
+        self.scoped_calls = []
 
     def classify_intent(self, _instruction, question, history, _format, tokens, **kwargs):
         assert not self.pool.checked_out
-        assert tokens == 128
+        assert tokens == 384
         self.calls.append((question, json.loads(history)))
         return self.result
+
+    def generate_memory(self, _instruction, payload, response_format, tokens, operation, **kwargs):
+        assert not self.pool.checked_out
+        assert operation == "business_selection" and tokens == 256
+        assert response_format is chat_intent.SCOPED_FORMATS[json.loads(self.result)["intent"]]
+        self.scoped_calls.append(json.loads(payload))
+        assert self.selection is not None
+        return self.selection
 
 
 class Authorization:
@@ -88,7 +98,7 @@ def compiled(monkeypatch):
     monkeypatch.setattr(chat_graph.checkpoints, "compact", compact)
     monkeypatch.setattr(chat_graph.conversation_memory, "load", read_memory)
 
-    async def run(question, classification):
+    async def run(question, classification, selection=None, *, budget=20):
         message = uuid.uuid4()
         when = datetime.now(UTC)
 
@@ -98,8 +108,8 @@ def compiled(monkeypatch):
 
         monkeypatch.setattr(chat_graph.messages, "get_owned_message", owned_message)
         pool = Pool()
-        provider = Provider(pool, classification)
-        work = MemoryWork((0, when, message), question, asyncio.get_running_loop().time() + 20,
+        provider = Provider(pool, classification, selection)
+        work = MemoryWork((0, when, message), question, asyncio.get_running_loop().time() + budget,
                           limiters(), provider)
         execution = chat_graph.Execution(pool, None, {"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
                                          message, work)
@@ -110,14 +120,87 @@ def compiled(monkeypatch):
     return run, saver, memory_reads
 
 
+@pytest.mark.parametrize(("question", "intent", "selection", "budget", "scoped", "tool"), [
+    ("Hi, what orders do I have?", "order", None, 20, False, "list_orders"),
+    ("I’d like to view my order history", "order", '{"tool":"list_orders","arguments":{}}', 20, True, "list_orders"),
+    ("I’d like to see my support requests", "ticket", '{"tool":"list_tickets","arguments":{}}', 20, True, "list_tickets"),
+    ("I’d like to check eligibility for my last order", "refund",
+     '{"tool":"check_return_policy","arguments":{"selector":{"by":"latest"}}}', 20, True, "check_return_policy"),
+    ("I’d like to view my order history", "order", '{"tool":null}', 20, True, None),
+    ("I’d like to view my order history", "order", '{"tool":"list_orders","arguments":null}', 20, True, None),
+    ("I’d like to view my order history", "order", '{"tool":"list_tickets","arguments":{}}', 20, True, None),
+    ("I’d like to view my order history", "order", None, 8, False, None),
+    ("I'd like to see my shipped orders", "order", '{"tool":"list_orders","arguments":{"status":null}}', 20, True, None),
+    ("Could you cancel my latest order?", "order", None, 20, False, None),
+    ("Approve a refund for this order", "refund", None, 20, False, None),
+    ("Change my last ticket status to closed", "ticket", None, 20, False, None),
+    ("Show my orders and check my latest ticket", "order", None, 20, False, None),
+])
+def test_business_resolution_uses_one_handler_and_at_most_one_read(
+    compiled, monkeypatch, question, intent, selection, budget, scoped, tool,
+):
+    run, _, _ = compiled
+    invocations = []
+
+    async def execute(pool, *, tool, **kwargs):
+        invocations.append(tool)
+        return chat_graph.chat_tools.failure(tool, "empty")
+
+    monkeypatch.setattr(chat_graph.chat_tools, "execute_read", execute)
+
+    async def exercise():
+        _, provider, _ = await run(question, json.dumps({"intent": intent}), selection, budget=budget)
+        assert len(provider.calls) == 1
+        assert len(provider.scoped_calls) == int(scoped)
+        assert invocations == ([tool] if tool else [])
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(("question", "prior_kind", "count", "tool"), [
+    ("Show the second order", "order_list", 2, "get_order"),
+    ("Show the second order", "ticket_list", 2, None),
+    ("Show the third one", "order_list", 2, None),
+    ("Tell me about that one", "order_list", 1, None),
+    ("Tell me about that one", "order", 1, "get_order"),
+    ("Tell me about that one", None, 0, None),
+    ("Show my latest order", "ticket_list", 2, "get_order"),
+])
+def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, question, prior_kind, count, tool):
+    run, _, _ = compiled
+    ids = [uuid.uuid4() for _ in range(count)]
+    calls = []
+
+    async def prior(*args):
+        return (prior_kind, ids) if prior_kind else None
+
+    async def execute(pool, *, tool, **kwargs):
+        calls.append(tool)
+        return chat_graph.chat_tools.failure(tool, "empty")
+
+    monkeypatch.setattr(chat_graph.conversation_memory, "previous_business_reference", prior)
+    monkeypatch.setattr(chat_graph.chat_tools, "execute_read", execute)
+
+    async def exercise():
+        _, provider, _ = await run(question, '{"intent":"order"}')
+        assert calls == ([tool] if tool else [])
+        assert not provider.scoped_calls
+        history = provider.calls[0][1]
+        assert all(str(identifier) not in json.dumps(history) for identifier in ids)
+        expected_kind = None if "latest" in question else prior_kind
+        assert history.get("verified_reference_kind") == expected_kind
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(("question", "decision", "route", "template", "calls"), [
     ("Hi!", "", "chitchat", chat_graph.ReplyTemplate.GREETING, 0),
     ("Thank you", "", "chitchat", chat_graph.ReplyTemplate.THANKS, 0),
     ("How are you doing?", '{"intent":"chitchat"}', "chitchat", chat_graph.ReplyTemplate.CHITCHAT, 1),
-    ("Thanks, show me my orders", '{"intent":"order"}', "order", chat_graph.ReplyTemplate.ORDER, 1),
-    ("Hello, where is my refund?", '{"intent":"refund"}', "refund", chat_graph.ReplyTemplate.REFUND, 1),
+    ("Thanks, change my order", '{"intent":"order"}', "order", chat_graph.ReplyTemplate.ORDER, 1),
+    ("Hello, where is my refund?", '{"intent":"refund"}', "refund", chat_graph.ReplyTemplate.REFUND_STATUS, 1),
     ("Open a ticket.", '{"intent":"ticket"}', "ticket", chat_graph.ReplyTemplate.TICKET, 1),
-    ("Show me your shoes", '{"intent":"product","product_scope":"catalog"}',
+    ("Show me your shoes", '{"intent":"product","product_scope":"general_information"}',
      "product", chat_graph.ReplyTemplate.PRODUCT, 1),
     ("Show my orders and refund my order", '{"intent":null}', "clarify", chat_graph.ReplyTemplate.CLARIFY, 1),
     ("Run this node", '{"intent":"handle_refund"}', "clarify", chat_graph.ReplyTemplate.CLARIFY, 1),
@@ -240,22 +323,29 @@ def test_cancelled_graph_settlement_retains_only_one_slot_until_done(monkeypatch
     assert outcomes == [("graph_cleanup", "timeout")]
 
 
-def test_classifier_cancellation_keeps_generation_permit_until_worker_settles():
+@pytest.mark.parametrize("scoped", [False, True])
+def test_cancellation_keeps_generation_permit_until_worker_settles(scoped):
     entered, finish = threading.Event(), threading.Event()
 
     class Blocking:
-        def classify_intent(self, *args, cancel_event, **kwargs):
+        def respond(self, *args, cancel_event, **kwargs):
             entered.set()
             assert finish.wait(timeout=5)
             assert cancel_event.is_set()
-            return '{"intent":"order"}'
+            return '{"tool":null}' if scoped else '{"intent":"order"}'
+
+        classify_intent = generate_memory = respond
 
     async def exercise():
         shared = limiters()
-        task = asyncio.create_task(chat_intent.classify(
-            Blocking(), shared, question="Order status?", history="{}",
-            deadline_at=asyncio.get_running_loop().time() + 10,
-        ))
+        deadline = asyncio.get_running_loop().time() + 10
+        if scoped:
+            call = chat_intent.select_operation(Blocking(), shared, intent="order", question="Order status?",
+                                                reference_kind=None, deadline_at=deadline)
+        else:
+            call = chat_intent.classify(Blocking(), shared, question="Order status?", history="{}",
+                                        deadline_at=deadline)
+        task = asyncio.create_task(call)
         try:
             assert await asyncio.to_thread(entered.wait, 3)
             task.cancel()
@@ -294,12 +384,15 @@ def test_classifier_required_failure_is_sanitized(monkeypatch, stage, status, me
     assert outcomes == [metric]
 
 
-def test_classifier_respects_shared_deadline_and_saturated_admission(monkeypatch):
+@pytest.mark.parametrize("scoped", [False, True])
+def test_selection_respects_shared_deadline_and_saturated_admission(monkeypatch, scoped):
     monkeypatch.setattr(chat_intent, "ADMISSION_DEADLINE_MARGIN_SECONDS", 0.01)
 
     class Never:
         def classify_intent(self, *args, **kwargs):
             pytest.fail("Admission or expired deadline unexpectedly dispatched a worker")
+
+        generate_memory = classify_intent
 
     async def exercise():
         shared = limiters()
@@ -307,8 +400,12 @@ def test_classifier_respects_shared_deadline_and_saturated_admission(monkeypatch
         loop = asyncio.get_running_loop()
         for deadline, status in [(loop.time() - 0.01, 504), (loop.time() + 0.05, 503)]:
             with pytest.raises(HTTPException) as failure:
-                await chat_intent.classify(Never(), shared, question="Synthetic", history="{}",
-                                           deadline_at=deadline)
+                if scoped:
+                    await chat_intent.select_operation(Never(), shared, intent="order", question="Synthetic",
+                                                       reference_kind=None, deadline_at=deadline)
+                else:
+                    await chat_intent.classify(Never(), shared, question="Synthetic", history="{}",
+                                               deadline_at=deadline)
             assert failure.value.status_code == status
         shared.generation.release()
 

@@ -72,6 +72,7 @@ async def get_ticket(
     *,
     ticket_id: uuid.UUID,
     customer_id: uuid.UUID | None = None,
+    summary_only: bool = False,
 ) -> dict | None:
     params: list = [ticket_id]
     where_sql = "WHERE id = %s"
@@ -82,7 +83,7 @@ async def get_ticket(
 
     await cursor.execute(
         f"""
-        SELECT {_TICKET_COLUMNS}
+        SELECT {_TICKET_SUMMARY if summary_only else _TICKET_COLUMNS}
         FROM public.tickets
         {where_sql}
         """,
@@ -97,6 +98,23 @@ async def get_ticket(
     column_names = [column.name for column in cursor.description]
 
     return dict(zip(column_names, row, strict=True))
+
+
+_TICKET_SUMMARY = "id, left(subject, 201) AS subject, status, created_at, updated_at"
+
+
+async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
+                             status: str | None, limit: int, offset: int) -> list[dict]:
+    await cursor.execute(
+        f"""
+        SELECT {_TICKET_SUMMARY} FROM public.tickets
+        WHERE customer_id = %s AND (%s::public.ticket_status IS NULL OR status = %s)
+        ORDER BY created_at DESC, id ASC LIMIT %s OFFSET %s
+        """,
+        (customer_id, status, status, limit, offset),
+    )
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
 
 
 async def get_ticket_for_update(

@@ -748,7 +748,7 @@ Application code validates and executes them.
 
 Agent execution must have bounded steps, duration and tool-call limits.
 
-### Phase 10 chat graph
+### Phase 10 chat graph (baseline)
 
 `START → load_verified_memory → prepare_conversational_context → classify_intent`
 dispatches to exactly one of `handle_knowledge`, `handle_product`, `handle_order`,
@@ -812,33 +812,135 @@ requires the checkpoint-only cleanup described in `services/api/README.md`.
 
 ## Agent Tools
 
-Tools require:
+Phase 11 retains the graph above, including node names, edges and V2 saver.
+The classifier returns `{intent}` for knowledge, order, ticket, refund,
+chitchat or null, and `{intent:"product", product_scope:"general_information"}`
+for generic product care. Only the catalog branch proposes an operation:
+`{intent:"product", product_scope:"catalog", tool:"search_products", arguments:…}`.
+It has one transport attempt, six seconds including up to one second of
+admission, 384 output tokens and a 2 KiB parser limit.
 
-- Typed Pydantic parameters and results.
-- Input validation.
-- Authorization.
-- Resource ownership checks.
-- Bounded result sizes.
-- Sanitized error handling.
-- Audit logging.
+The business handler resolves complete ordinary reads using the request grammar.
+It normalizes NFKC, case, whitespace, and outer greetings, courtesy and terminal
+punctuation; the rest of the request must match. List forms include order
+history, purchases, and support requests, with exact status and pagination.
+Detail forms identify a current UUID, explicit latest or sole-open selector,
+or verified positional or singular reference. Return eligibility and refund
+basis each have distinct read forms. The request must establish what to do;
+reference metadata gives only the target. Unsupported mutations terminate with
+fixed guidance. Order status lookups can still run when a tracking, delivery
+date or arrival estimate is requested; unavailable fields are stated explicitly.
 
-Planned tools include:
+If deterministic resolution cannot safely select an operation, a single
+intent-scoped call can propose `{tool, arguments}` or `{tool:null}`. Only that
+intent's two reads are described; creation is never offered. The proposal must
+match the current request and pass independent argument corroboration. The call
+has one transport attempt, five seconds including up to one second of
+admission, 256 output tokens, and a 2 KiB parser limit. It starts only with at
+least nine seconds left in the graph deadline (five for selection, three for
+the read, one for cleanup and validation), outside the reserved final database
+window. No repair calls. The handler invokes at most one registry entry, with no
+business-answer generation, embedding, or agent loop.
 
-- search_products
-- get_order
-- get_ticket
-- create_ticket
-- check_return_policy
-- calculate_refund
-- get_ticket_history
-- reply_to_ticket
-- request_customer_input
-- resolve_ticket
-- escalate_ticket
+The exact wire schemas are `RESPONSE_FORMAT` and `SCOPED_FORMATS` in
+`services/api/app/services/chat_intent.py`; real-SDK mock transport tests assert
+the serialized payloads. All object variants are closed. Required fields and
+tagged selector variants retain their strict shapes. Optional nullable
+catalog filters, list status and ordinal position are omission-only on the
+wire. The model adapter can omit a legacy explicit null on those specific
+fields only when corroboration confirms the omission does not lose requested
+input. Required selectors, IDs, tool names and arguments, unknown keys,
+duplicate keys, non-JSON numbers, type coercion, forged identity or confirmation
+fields, and cross-intent tools fail closed. Registry input models are unchanged.
 
-The backend supplies authorization-sensitive context.
+| Intent / entry | Operations | Required capability |
+|---|---|---|
+| Catalog / chat | `search_products` | `SEARCH_PRODUCTS` |
+| Order / chat | `list_orders`, `get_order` | `READ_ORDER` |
+| Ticket / chat | `list_tickets`, `get_ticket` | `READ_TICKET` |
+| Refund / chat | `check_return_policy`, `calculate_refund` | `READ_ORDER` |
+| Explicit authenticated keyed `POST /tickets` | `create_ticket` | `CREATE_TICKET` |
 
-The LLM must never supply trusted customer or administrator identity.
+| Registry entry | Strict arguments | Result projection and byte cap |
+|---|---|---|
+| `search_products` | page; optional `query`, `category`, `min_price:{amount,comparison:gt\|gte}`, `max_price:{amount,comparison:lt\|lte}` | Ordered product UUID, name, SKU, category, recorded price and stock; `has_more`; 8 KiB |
+| `list_orders` | page; optional order `status` | Ordered UUID, status, recorded total and `created_at`; `has_more`; 8 KiB |
+| `get_order` | `selector:{by:"id",id}`, `{by:"latest"}`, or `{by:"reference",position?}` | Summary plus historical unit price, quantity, extended total, item and product UUIDs, current product name/SKU and item lookahead; 12 KiB |
+| `list_tickets` | page; optional ticket `status` | Ordered UUID, subject, status, `created_at`, `updated_at`; `has_more`; 8 KiB |
+| `get_ticket` | same detail selector or `{by:"sole_open"}`; optional `include_messages` (default `false`) | Summary, optional chronological visible message sender type, excerpt, creation time and visible-only lookahead; 12 KiB |
+| `create_ticket` | normalized `subject`, nullable `description` and `order_id`, keyed `client_request_id`; only the authenticated explicit HTTP action supplies these | Internal UUID, status, creation time and `created`/`replayed`; 2 KiB. Existing `TicketOut` remains the HTTP response |
+| `check_return_policy` | order selector | Order UUID/status, `undetermined` eligibility, fixed missing-information reason codes; 2 KiB |
+| `calculate_refund` | order selector | Order UUID/status, recorded total, optional historical subtotal, fixed reasons, null estimate/max/currency; 2 KiB |
+
+Read outcomes are `ok`, `empty`, `incomplete`, `invalid_input`, `denied`,
+`not_found`, `ambiguous`, `unsupported`, `unavailable`, `timeout`, and
+`cancelled`. Only successful or incomplete results carry a typed payload.
+The public rendered assistant reply is capped at 8 KiB. Resource
+denials and nonexistent IDs are indistinguishable to the customer.
+
+Identity and current role come from verified server sources. Detail arguments
+select a current-turn UUID token, explicit latest, or a verified prior reference;
+ticket detail also accepts an explicit sole `open` ticket. Lists accept limit
+1–10 (default 5), offset 0–1,000 and the resource's closed status vocabulary.
+Catalog uses case-insensitive literal name/SKU matching, exact `category: name`
+(quote names containing spaces), and Decimal price bounds. “Over/under” are
+strict, “at least/at most” and “between” inclusive, without currency. Pagination
+overrides must use explicit `limit N` or `offset N`. Unsupported or
+uncorroborated terms fail closed. Recent lists use `created_at DESC, id ASC`.
+Order detail shows up to 20 items using historical prices and labeled current
+product metadata. Ticket detail can show up to 10 chronological customer-visible
+messages when requested. Neither tool exposes foreign or internal data.
+
+`BusinessResponse` validates projections, route, outcome, and disclosure evidence
+and renders fixed plain text from read-time snapshots with empty citations.
+The final assistant transaction locks current customer role and the owned
+conversation plus disclosed order/ticket parents and relevant child rows
+(including detail lookahead); it rechecks ticket-message visibility. A resource
+denial commits a fixed unavailable reply without references; a role or conversation
+denial emits no reply. An uncertain commit gets a fresh authorization and
+exact reply/linkage/content/citation/reference comparison. Replay after a
+confirmed commit does no graph, provider, or tool work.
+
+`messages.business_reference_kind` and ordered UUIDs are committed atomically.
+Kinds `order`/`ticket` are singular and `order_list`/`ticket_list` require an
+ordinal even with one record. Only rendered primary records qualify. Resolve from
+the immediately preceding completed turn only when both linked messages precede
+the original user-message cutoff. An unrelated intervening answer breaks the
+reference. Re-fetch and reauthorize it. Immutable conversation ownership is a
+database invariant; previously authorized snapshots remain in history for the
+original authorized owner and are not retroactively removed after order deletion,
+resource transfer, or a ticket-message visibility change.
+
+Keyed confirmation rechecks and locks the current role and, on a fresh linked
+write, the owned order before insert. The existing SHA-256 content fingerprint,
+key, concurrency rules, linked-order deletion replay, human-customer audit and
+server-owned initial status/priority/AI assignment remain. A disconnect is
+monitored only within the request. An uncertain commit gets a read-only
+key/fingerprint lookup. Assignment indicates no work in progress.
+
+Order-specific return eligibility is undetermined. No verified delivery date,
+historical policy applicability, item condition/packaging, restrictions or
+prior returns are available. General policy uses secured public RAG, without
+tool results. Refund calculation returns recorded order total and, only for
+1–20 complete valid lines, the exact historical subtotal of unit price times
+quantity. It reports an undetermined refundable amount and no currency, payment,
+estimate, or maximum; no refund action is available.
+
+The additive Phase 11 migration grants the runtime EXECUTE only on
+`lock_commerce_authorization` and `record_tool_run`, without direct `tool_runs`
+table access. Telemetry uses one best-effort terminal row per attempted tool,
+server attempt ID, closed outcome, elapsed time/count/truncation, and the owned
+chat scope where applicable. Standalone confirmation rows contain no customer
+or resource IDs. The write audit remains atomic and independent. Chat reads
+consume at most 3 seconds, with 500 ms checkout and SQL up to 1 second;
+telemetry gets 250 ms. Within the 80-second default shared deadline, 5 seconds
+are reserved for final authorization, persistence and reconciliation. The
+keyed confirmation request gets its own 5-second budget after authentication.
+
+All tool content and disclosure metadata are request-local during graph
+execution. V2 stores only the existing application fields and graph-version
+metadata. A Phase 11 rollback leaves its migration, tool logs, business history
+and V2 state intact and runs exact Phase 10. See `services/api/README.md`.
 
 ## Conversation Memory
 

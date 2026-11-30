@@ -116,6 +116,7 @@ async def list_order_items(
     cursor: AsyncCursor,
     *,
     order_id: uuid.UUID,
+    limit: int | None = None,
 ) -> list[dict]:
     """Return one order's line items in deterministic order.
 
@@ -130,15 +131,23 @@ async def list_order_items(
     foreign key is ON DELETE RESTRICT.
     """
 
+    columns = _ORDER_ITEM_COLUMNS
+    pagination = ""
+    params = [order_id]
+    if limit is not None:
+        columns = columns.replace("p.name", "left(p.name, 201)").replace("p.sku", "left(p.sku, 81)")
+        pagination = "LIMIT %s"
+        params.append(limit)
     await cursor.execute(
         f"""
-        SELECT {_ORDER_ITEM_COLUMNS}
+        SELECT {columns}
         FROM public.order_items oi
         JOIN public.products p ON p.id = oi.product_id
         WHERE oi.order_id = %s
         ORDER BY oi.created_at, oi.id
+        {pagination}
         """,
-        [order_id],
+        params,
     )
 
     rows = await cursor.fetchall()
@@ -148,3 +157,17 @@ async def list_order_items(
         dict(zip(column_names, row, strict=True))
         for row in rows
     ]
+
+
+async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
+                             status: str | None, limit: int, offset: int) -> list[dict]:
+    await cursor.execute(
+        """
+        SELECT id, status, total, created_at FROM public.orders
+        WHERE customer_id = %s AND (%s::public.order_status IS NULL OR status = %s)
+        ORDER BY created_at DESC, id ASC LIMIT %s OFFSET %s
+        """,
+        (customer_id, status, status, limit, offset),
+    )
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]

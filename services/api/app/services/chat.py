@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import AsyncGenerator
 
 from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
 from fastapi import HTTPException, status
 from psycopg import AsyncCursor
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
@@ -47,11 +48,11 @@ from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import conversations as conversations_repository
-from app.repositories import conversation_memory
+from app.repositories import conversation_memory, tool_runs
 from app.repositories import feedback as feedback_repository
 from app.repositories import messages as messages_repository
 from app.schemas.chat import ChatIn, MessageOut, parse_citations
-from app.services import ownership
+from app.services import chat_tools, ownership
 from app.services import rag as rag_service
 from app.services.chat_graph import ChatGraph, CheckpointUnavailable, Execution
 from app.services.conversation_memory import MemoryWork, observe
@@ -637,80 +638,70 @@ async def persist_assistant(
     user_message_id: uuid.UUID,
     content: str,
     citations: list[dict],
+    business_evidence: chat_tools.Evidence | None = None,
+    business_reference_kind: str | None = None,
+    business_reference_ids: tuple[uuid.UUID, ...] = (),
+    deadline_at: float | None = None,
 ) -> dict:
     """Persist the validated answer and bump recency atomically."""
 
+    loop = asyncio.get_running_loop()
+    write_deadline = min(deadline_at, loop.time() + 3) if deadline_at is not None else None
     try:
-        async with pool.connection() as conn:
-            async with conn.transaction():
-                async with conn.cursor() as cursor:
-                    await cursor.execute("SET LOCAL lock_timeout = '1s'")
-                    authorization = await conversation_memory.lock_authorization(
-                        cursor, {"customer": user_id, "conversation": conversation_id}, citations,
+        async with asyncio.timeout_at(write_deadline), pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                await cursor.execute("SET LOCAL lock_timeout = '1s'")
+                authorization = await _lock_assistant_scope(
+                    cursor, user_id, conversation_id, citations, business_evidence,
+                )
+                if authorization == "role_denied":
+                    raise HTTPException(403, DETAIL_FORBIDDEN)
+                if authorization == "ownership_denied":
+                    raise HTTPException(404, DETAIL_CONVERSATION_NOT_FOUND)
+                if authorization == "evidence_denied":
+                    content, citations = INSUFFICIENT_EVIDENCE_MESSAGE, []
+                elif authorization == "resource_denied":
+                    content, citations = chat_tools.RESOURCE_UNAVAILABLE, []
+                    business_evidence, business_reference_kind, business_reference_ids = None, None, ()
+                elif authorization != "allowed":
+                    raise _PersistenceError()
+                references = (
+                    dict(business_reference_kind=business_reference_kind, business_reference_ids=business_reference_ids)
+                    if business_reference_ids else {}
+                )
+                await checkpoint_if_cancelled()
+                reply = await messages_repository.insert_assistant_message(
+                    cursor, conversation_id=conversation_id, content=content,
+                    citations=citations, reply_to_message_id=user_message_id, **references,
+                )
+                if reply is None:
+                    reply = await messages_repository.get_owned_reply(
+                        cursor, conversation_id=conversation_id, reply_to_message_id=user_message_id, user_id=user_id,
                     )
-                    if authorization == "role_denied":
-                        raise HTTPException(403, DETAIL_FORBIDDEN)
-                    if authorization == "ownership_denied":
-                        raise HTTPException(404, DETAIL_CONVERSATION_NOT_FOUND)
-                    if authorization == "evidence_denied":
-                        content, citations = INSUFFICIENT_EVIDENCE_MESSAGE, []
-                    elif authorization != "allowed":
+                    if not _reply_matches(
+                        reply, conversation_id=conversation_id, user_message_id=user_message_id,
+                        content=content, citations=citations, **references,
+                    ):
                         raise _PersistenceError()
-                    inserted = (
-                        await messages_repository.insert_assistant_message(
-                            cursor,
-                            conversation_id=conversation_id,
-                            content=content,
-                            citations=citations,
-                            reply_to_message_id=user_message_id,
-                        )
-                    )
-
-                    if inserted is None:
-                        existing = (
-                            await messages_repository.get_owned_reply(
-                                cursor,
-                                conversation_id=conversation_id,
-                                reply_to_message_id=user_message_id,
-                                user_id=user_id,
-                            )
-                        )
-
-                        if not _reply_matches(
-                            existing,
-                            conversation_id=conversation_id,
-                            user_message_id=user_message_id,
-                            content=content,
-                            citations=citations,
-                        ):
-                            raise _PersistenceError()
-
-                        return existing
-
-                    touched = await conversations_repository.touch(
-                        cursor,
-                        conversation_id=conversation_id,
-                        user_id=user_id,
-                    )
-
-                    if touched == 0:
-                        raise _PersistenceError()
-
-                    return inserted
+                elif not await conversations_repository.touch(cursor, conversation_id=conversation_id, user_id=user_id):
+                    raise _PersistenceError()
+            await checkpoint_if_cancelled()
+            with CancelScope(shield=True):
+                await conn.commit()
+            return reply
     except _PersistenceError:
         raise
-    except DATABASE_UNAVAILABLE_ERRORS:
+    except (TimeoutError, *DATABASE_UNAVAILABLE_ERRORS):
         # Ambiguous commit: verify ownership, role, content and linkage.
         try:
-            reconciled = await _reconcile_assistant(
-                pool,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                user_message_id=user_message_id,
-                content=content,
-                citations=citations,
-            )
-        except DATABASE_UNAVAILABLE_ERRORS:
+            async with asyncio.timeout_at(deadline_at):
+                reconciled = await _reconcile_assistant(
+                    pool, user_id=user_id, conversation_id=conversation_id,
+                    user_message_id=user_message_id, content=content, citations=citations,
+                    business_evidence=business_evidence, business_reference_kind=business_reference_kind,
+                    business_reference_ids=business_reference_ids,
+                )
+        except (TimeoutError, *DATABASE_UNAVAILABLE_ERRORS):
             reconciled = None
 
         if reconciled is None:
@@ -725,6 +716,16 @@ class _PersistenceError(Exception):
     """Sanitized internal marker: the assistant row was not confirmed."""
 
 
+async def _lock_assistant_scope(cursor, user_id, conversation_id, citations, evidence):
+    if evidence is not None:
+        if citations:
+            raise _PersistenceError()
+        return await tool_runs.lock_commerce(cursor, user_id, conversation_id, **evidence.lock_arguments())
+    return await conversation_memory.lock_authorization(
+        cursor, {"customer": user_id, "conversation": conversation_id}, citations,
+    )
+
+
 def _reply_matches(
     row: dict | None,
     *,
@@ -732,6 +733,8 @@ def _reply_matches(
     user_message_id: uuid.UUID,
     content: str,
     citations: list[dict],
+    business_reference_kind: str | None = None,
+    business_reference_ids: tuple[uuid.UUID, ...] = (),
 ) -> bool:
     return (
         row is not None
@@ -740,6 +743,8 @@ def _reply_matches(
         and row.get("reply_to_message_id") == user_message_id
         and row.get("content") == content
         and row.get("citations") == citations
+        and row.get("business_reference_kind") == business_reference_kind
+        and tuple(row.get("business_reference_ids") or ()) == business_reference_ids
     )
 
 
@@ -751,12 +756,15 @@ async def _reconcile_assistant(
     user_message_id: uuid.UUID,
     content: str,
     citations: list[dict],
+    business_evidence: chat_tools.Evidence | None = None,
+    business_reference_kind: str | None = None,
+    business_reference_ids: tuple[uuid.UUID, ...] = (),
 ) -> dict | None:
     async with pool.connection() as conn:
         async with conn.transaction(), conn.cursor() as cursor:
             await cursor.execute("SET LOCAL lock_timeout = '1s'")
-            authorization = await conversation_memory.lock_authorization(
-                cursor, {"customer": user_id, "conversation": conversation_id}, [],
+            authorization = await _lock_assistant_scope(
+                cursor, user_id, conversation_id, citations, business_evidence,
             )
             if authorization == "role_denied":
                 raise HTTPException(403, DETAIL_FORBIDDEN)
@@ -777,6 +785,8 @@ async def _reconcile_assistant(
         user_message_id=user_message_id,
         content=content,
         citations=citations,
+        business_reference_kind=business_reference_kind,
+        business_reference_ids=business_reference_ids,
     ):
         return None
 
@@ -986,18 +996,19 @@ async def stream_chat(
         citations = [_citation_payload(c) for c in answer.citations]
 
         try:
-            # Drain a started commit or rollback even if the ASGI task group
-            # cancels delivery. The native deadline still bounds the DB work.
-            with CancelScope(shield=True):
-                async with asyncio.timeout_at(deadline_at):
-                    assistant_row = await persist_assistant(
-                        pool,
-                        user_id=user_id,
-                        conversation_id=conversation["id"],
-                        user_message_id=prepared.user_message["id"],
-                        content=answer.answer,
-                        citations=citations,
-                    )
+            await checkpoint_if_cancelled()
+            assistant_row = await persist_assistant(
+                pool,
+                user_id=user_id,
+                conversation_id=conversation["id"],
+                user_message_id=prepared.user_message["id"],
+                content=answer.answer,
+                citations=citations,
+                deadline_at=deadline_at,
+                business_evidence=execution.business_evidence,
+                business_reference_kind=execution.business_reference_kind,
+                business_reference_ids=execution.business_reference_ids,
+            )
         except (_PersistenceError, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests):
             observation.finish(OUTCOME_PERSISTENCE_FAILED)
             _record_persistence_failure("assistant_message")
@@ -1013,6 +1024,7 @@ async def stream_chat(
             terminal = True
             return
 
+        await checkpoint_if_cancelled()
         if work.summary_candidate is not None:
             key, text = work.summary_candidate
             try:

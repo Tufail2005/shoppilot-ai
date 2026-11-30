@@ -9,6 +9,7 @@ from app.repositories import audit as audit_repository
 from app.repositories import profiles as profiles_repository
 from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
+from app.repositories.tool_runs import lock_commerce
 
 from app.services import ownership
 
@@ -63,15 +64,18 @@ async def get_ticket(
     user_id: uuid.UUID,
     ticket_id: uuid.UUID,
     customer_view: bool = False,
+    summary_only: bool = False,
 ) -> dict:
     customer_id = await ownership.commerce_owner(
         cursor, user_id=user_id, customer_view=customer_view
     )
 
+    options = {"summary_only": True} if summary_only else {}
     ticket = await tickets_repository.get_ticket(
         cursor,
         ticket_id=ticket_id,
         customer_id=customer_id,
+        **options,
     )
 
     if ticket is None:
@@ -92,6 +96,7 @@ async def create_ticket(
     description: str | None,
     order_id: uuid.UUID | None,
     client_request_id: uuid.UUID | None = None,
+    confirmation: bool = False,
 ) -> dict:
     role = await _get_role(cursor, user_id=user_id)
 
@@ -100,23 +105,23 @@ async def create_ticket(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only customers can create tickets",
         )
+    if confirmation and (client_request_id is None or await lock_commerce(cursor, user_id, None) != "allowed"):
+        raise HTTPException(403, "Only customers can create tickets")
 
     fingerprint = None
     if client_request_id is not None:
-        # Compact ASCII JSON array: ordered fields, explicit nulls and canonical UUID.
-        canonical = json.dumps(
-            [subject, description, str(order_id) if order_id else None],
-            ensure_ascii=True, separators=(",", ":"),
-        )
-        fingerprint = hashlib.sha256(canonical.encode("ascii")).digest()
+        fingerprint = creation_fingerprint(subject, description, order_id)
         existing = await tickets_repository.get_creation_attempt(
             cursor, customer_id=user_id, client_request_id=client_request_id
         )
         if existing is not None:
-            return _replay_creation(existing, fingerprint)
+            replay = _replay_creation(existing, fingerprint)
+            return replay | {"disposition": "replayed"} if confirmation else replay
 
     # A fresh link always uses the authenticated customer's owner predicate.
     if order_id is not None:
+        if confirmation and await lock_commerce(cursor, user_id, None, orders=(order_id,)) != "allowed":
+            raise HTTPException(404, "Order not found")
         await ownership.require_order(
             cursor,
             customer_id=user_id,
@@ -143,7 +148,8 @@ async def create_ticket(
                 cursor, customer_id=user_id, client_request_id=client_request_id
             )
             if existing is not None:
-                return _replay_creation(existing, fingerprint)
+                replay = _replay_creation(existing, fingerprint)
+                return replay | {"disposition": "replayed"} if confirmation else replay
         raise RuntimeError("Ticket creation returned no row")
 
     # Same transaction as the insert: an audit failure rolls the ticket
@@ -163,7 +169,27 @@ async def create_ticket(
         },
     )
 
-    return ticket
+    return ticket | {"disposition": "created"} if confirmation else ticket
+
+
+def creation_fingerprint(subject, description, order_id) -> bytes:
+    # Compact ASCII JSON array: ordered fields, explicit nulls and canonical UUID.
+    canonical = json.dumps(
+        [subject, description, str(order_id) if order_id else None],
+        ensure_ascii=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("ascii")).digest()
+
+
+async def reconcile_creation(cursor, *, user_id, subject, description, order_id, client_request_id):
+    if await lock_commerce(cursor, user_id, None) != "allowed":
+        raise HTTPException(403, "Only customers can create tickets")
+    existing = await tickets_repository.get_creation_attempt(
+        cursor, customer_id=user_id, client_request_id=client_request_id,
+    )
+    if existing is None:
+        return None
+    return _replay_creation(existing, creation_fingerprint(subject, description, order_id))
 
 
 def _replay_creation(ticket: dict, fingerprint: bytes | None) -> dict:

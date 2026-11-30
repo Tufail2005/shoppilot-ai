@@ -31,6 +31,7 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
 
   test("a follow-up uses committed conversation memory after reload", async ({ page }) => {
     const owner = await customer();
+    const owned = await order(owner);
     const doc = await commerceFixture<{ id: string }>("documents", "POST", {
       title: "Synthetic return policy", storage_path: "phase9/browser.pdf",
       status: "ready", visibility: "public",
@@ -57,9 +58,15 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
       await editor.fill("Show me my orders.");
       await send.click();
       await expect(page.getByRole("article").filter({
-        hasText: "See Orders (/orders) for your order details.",
+        hasText: `Order ${owned.id}`,
       })).toBeVisible();
       await expect(answers).toHaveCount(2);
+      await page.reload();
+      await editor.fill("Show me the first one.");
+      await send.click();
+      await expect(page.getByRole("article").filter({
+        hasText: `Order ${owned.id}`,
+      })).toHaveCount(2);
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       await expect(answers).toHaveCount(0);
       await editor.fill("What if it has been 35 days?");

@@ -459,12 +459,92 @@ def phase9_upgrade(conn, stage, path):
     print("Populated Phase 8 upgrade preserved transcript, feedback, RLS and exact public grant delta.")
 
 
+def check_phase11_schema(conn):
+    rows = conn.execute(
+        """
+        SELECT p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner),
+               ARRAY(SELECT coalesce(r.rolname, 'PUBLIC')::text
+                     FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                     LEFT JOIN pg_roles r ON r.oid = a.grantee
+                     WHERE a.privilege_type = 'EXECUTE' ORDER BY r.rolname)
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'shoppilot_checkpoint' AND p.proname IN (
+            'lock_commerce_authorization', 'record_tool_run', 'valid_business_ids', 'prevent_conversation_transfer'
+        )
+        ORDER BY p.proname
+        """
+    ).fetchall()
+    assert rows == [
+        (name, definer, ['search_path=""'], "postgres", ["postgres", "shoppilot_api"] if definer else ["postgres"])
+        for name, definer in (
+            ("lock_commerce_authorization", True), ("prevent_conversation_transfer", False),
+            ("record_tool_run", True), ("valid_business_ids", False),
+        )
+    ]
+    assert not conn.execute(
+        "SELECT has_table_privilege('shoppilot_api', 'public.tool_runs', 'SELECT,INSERT,UPDATE,DELETE')"
+    ).fetchone()[0]
+
+
+def phase11_upgrade(conn, stage, path):
+    before = stage == "before-phase11"
+    fixture = "8fad8b75-bfe2-4dfc-9bc4-f47aeb63cc78"
+    with conn.transaction():
+        if before:
+            conn.execute("INSERT INTO public.conversations(id, user_id) VALUES (%s, %s)", (fixture, LEGACY_USERS[0][0]))
+            user = conn.execute(
+                "INSERT INTO public.messages(conversation_id, role, content, client_message_id) "
+                "VALUES (%s, 'user', 'Phase 10 question', gen_random_uuid()) RETURNING id", (fixture,),
+            ).fetchone()[0]
+            answer = conn.execute(
+                "INSERT INTO public.messages(conversation_id, role, content, reply_to_message_id) "
+                "VALUES (%s, 'assistant', 'Phase 10 answer', %s) RETURNING id", (fixture, user),
+            ).fetchone()[0]
+            conn.execute("INSERT INTO public.feedback(message_id, rating) VALUES (%s, 1)", (answer,))
+            conn.execute(
+                "INSERT INTO public.tool_runs(conversation_id, tool_name) VALUES (%s, 'historical_tool')",
+                (fixture,),
+            )
+        rows = conn.execute(
+            """
+            SELECT to_jsonb(c)::text, (to_jsonb(m) - 'business_reference_kind' - 'business_reference_ids')::text,
+                   to_jsonb(f)::text, to_jsonb(t)::text
+            FROM public.conversations c JOIN public.messages m ON m.conversation_id = c.id
+            LEFT JOIN public.feedback f ON f.message_id = m.id
+            JOIN public.tool_runs t ON t.conversation_id = c.id
+            WHERE c.id = %s ORDER BY m.id
+            """,
+            (fixture,),
+        ).fetchall()
+        privileges = privilege_snapshot(conn)
+        version_count = conn.execute("SELECT count(*) FROM supabase_migrations.schema_migrations").fetchone()[0]
+        assert version_count == (20 if before else 21)
+        if before:
+            path.write_text(json.dumps({"rows": rows, "privileges": privileges}), encoding="utf-8")
+            return
+        old = json.loads(path.read_text(encoding="utf-8"))
+        assert [list(row) for row in rows] == old["rows"] and len(rows) == 2
+        old_columns = {tuple(row) for row in old["privileges"].pop("columns")}
+        current = set(privileges.pop("columns"))
+        expected = {
+            (grantor, grantee, table, added, privilege, grantable)
+            for grantor, grantee, table, column, privilege, grantable in old_columns
+            for added in ("business_reference_kind", "business_reference_ids")
+            if table == "messages" and column == "id"
+        }
+        assert current == old_columns | expected
+        assert json.loads(json.dumps(privileges)) == old["privileges"]
+        check_phase11_schema(conn)
+        conn.execute("DELETE FROM public.conversations WHERE id = %s", (fixture,))
+    print("Populated Phase 10 upgrade preserved transcript, feedback and logs; verified exact privilege delta.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
         "before-m4", "before-claims", "after-claims", "after-migrations", "fresh-replay", "check",
         "before-phase8", "after-phase8",
-        "before-phase9", "after-phase9",
+        "before-phase9", "after-phase9", "before-phase11", "after-phase11",
     ))
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
@@ -502,6 +582,7 @@ def main():
             actual = {row[0] for row in conn.execute("SELECT version FROM supabase_migrations.schema_migrations")}
             assert actual == expected
             check_claim_schema(conn)
+            check_phase11_schema(conn)
             check_clean_database(conn, audit_count=0)
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:
@@ -514,6 +595,8 @@ def main():
             phase8_upgrade(conn, args.stage, args.snapshot)
         elif args.stage in ("before-phase9", "after-phase9"):
             phase9_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase11", "after-phase11"):
+            phase11_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "

@@ -1,4 +1,7 @@
+from decimal import Decimal
+
 from psycopg import AsyncCursor
+from psycopg.rows import dict_row
 
 _PRODUCT_COLUMNS = """
     id,
@@ -70,4 +73,28 @@ async def get_product_by_id(
 
     column_names = [desc.name for desc in cursor.description]
     return dict(zip(column_names, row, strict=True))
- 
+
+
+async def search_catalog(cursor: AsyncCursor, *, query: str | None, category: str | None,
+                         minimum: Decimal | None, maximum: Decimal | None,
+                         lower_inclusive: bool, upper_inclusive: bool,
+                         limit: int, offset: int) -> list[dict]:
+    lower_operator = ">=" if lower_inclusive else ">"
+    upper_operator = "<=" if upper_inclusive else "<"
+    cursor.row_factory = dict_row
+    await cursor.execute(
+        f"""
+        SELECT id, left(sku, 81) AS sku, left(name, 201) AS name, price, stock,
+               left(category, 81) AS category
+        FROM public.products
+        WHERE (%(query)s::text IS NULL OR strpos(lower(name), lower(%(query)s)) > 0
+               OR strpos(lower(sku), lower(%(query)s)) > 0)
+          AND (%(category)s::text IS NULL OR category = %(category)s)
+          AND (%(minimum)s::numeric IS NULL OR price {lower_operator} %(minimum)s)
+          AND (%(maximum)s::numeric IS NULL OR price {upper_operator} %(maximum)s)
+        ORDER BY created_at DESC, id ASC
+        LIMIT %(limit)s OFFSET %(offset)s
+        """,
+        dict(query=query, category=category, minimum=minimum, maximum=maximum, limit=limit, offset=offset),
+    )
+    return await cursor.fetchall()

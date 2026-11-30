@@ -71,7 +71,7 @@ def test_same_send_summary_and_explicit_intent_change(
     assert first["assistant_message"]["citations"][0]["document_id"] == str(title_topic_policy[0])
     assert [operation for operation, _ in fake_providers.memory] == ["memory_summary", "memory_rewrite"]
     order = success(send(client, owner, conversation, "Show me my orders."))
-    assert order["assistant_message"]["content"] == ReplyTemplate.ORDER.value
+    assert order["assistant_message"]["content"] == "No matching records were found."
     assert order["assistant_message"]["citations"] == []
     assert len(fake_providers.embedded) == len(fake_providers.prompts) == 1
     assert len(fake_providers.memory) == 2
@@ -146,7 +146,7 @@ def test_incompatible_head_starts_fresh_and_preserves_history(
 
 
 @pytest.mark.parametrize(("change", "expected_status"), [
-    ("none", None), ("role", 403), ("owner", 404), ("deleted", 404),
+    ("none", None), ("role", 403), ("immutable_owner", None), ("deleted", 404),
 ])
 @pytest.mark.parametrize("grounded", [False, True])
 def test_ambiguous_commit_reconciliation_reauthorizes(
@@ -183,8 +183,10 @@ def test_ambiguous_commit_reconciliation_reauthorizes(
                     with database() as db:
                         if change == "role":
                             db.execute("UPDATE public.profiles SET role='admin' WHERE id=%s", (owner.id,))
-                        elif change == "owner":
-                            db.execute("UPDATE public.conversations SET user_id=%s WHERE id=%s", (other.id, conversation))
+                        elif change == "immutable_owner":
+                            with pytest.raises(psycopg.errors.CheckViolation, match="ownership is immutable"), db.transaction():
+                                db.execute("UPDATE public.conversations SET user_id=%s WHERE id=%s", (other.id, conversation))
+                            assert db.execute("SELECT user_id FROM public.conversations WHERE id=%s", (conversation,)).fetchone() == (uuid.UUID(owner.id),)
                         elif change == "deleted":
                             db.execute("DELETE FROM public.conversations WHERE id=%s", (conversation,))
                     raise psycopg.OperationalError("simulated lost commit acknowledgement")

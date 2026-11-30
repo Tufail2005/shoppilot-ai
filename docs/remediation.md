@@ -1091,6 +1091,314 @@ Three human acceptance workflows:
 
 The Phase 10 human workflows were not manually repeated during automated verification.
 
+## Phase 11 — Typed customer tools
+
+### Baseline and disposition
+
+Local `main`, `origin/main`, `origin/HEAD` and live GitHub `main` were verified at
+`9280c8b518219ce0f76ccada439fe8543f18f9dc`, with zero divergence and a
+29-file Phase 10 commit. Its recorded 1,775 deterministic and 388 dedicated
+security passes, corrected controlled live routing check, and exact Phase 9
+rollback evidence were accepted. Phase 10 human acceptance is **unconfirmed**;
+repeating it was waived as a Phase 11 prerequisite.
+
+The Phase 11 code and disposable verification harness land separately from
+release acceptance. **Live routing acceptance remains open:** both focused
+retries missed six business operation selections; the later one returned
+`unsupported` or null instead of the registered reads. The three human
+workflows below have not been signed off. The implementation is limited
+to the eight entries in [Agent Tools](architecture.md#agent-tools).
+
+### Disposable verification evidence
+
+- Full `Verify`: **1,801 passed, 35 opt-in live skips**, then a dedicated
+  security rerun of **395 passed**. The focused Phase 11/support set passed
+  **152 tests** with real JWTs, PostgreSQL, deterministic providers, and unit
+  fakes at failure boundaries. This includes wrong and forged selections,
+  non-enumerating misses, role and final message visibility races, original
+  retry cutoffs, snapshot replay, content-bound confirmation, lost
+  acknowledgements, failed telemetry, disconnect during the commit, and a
+  privileged ownership transfer racing an authorized assistant commit.
+  Phase 11 business IDs and excerpts were absent from checkpoint snapshots,
+  blobs, and pending writes.
+- Fresh replay applied **21 migrations**, checked Phase 11 function ownership
+  and ACLs, and found RLS enabled on **14/14 public tables**. Populated 20→21
+  upgrade preserved legacy transcripts, feedback, and existing tool runs;
+  public privileges were unchanged except inherited SELECT/INSERT on the two
+  new message columns. Only two new functions are executable by `shoppilot_api`.
+  No direct `tool_runs` access, index, RLS policy, or historical migration changed.
+- One measured 5,000-row catalog fixture returned a bounded, filtered chat
+  page in **0.129 s end to end** with a deterministic classifier. This is a
+  fixture observation, not a production load result; the SQL cap remains in force.
+- Host Playwright: **18 passed**, including order reference across reload,
+  existing confirmation, uncertain retry, and account-switch isolation.
+  Next production build and TypeScript passed; lint had zero errors and four
+  existing warnings. Docker Playwright: **3 passed** (authentication/reload,
+  logout, and shared cookie).
+- The frozen API image became healthy with the restricted runtime role.
+  Docker rollback built and ran the exact Phase 10 archive on the populated
+  Phase 11 database. It replayed committed Phase 11 replies and feedback,
+  completed unanswered retries after terminal, input-only, and interrupted V2
+  heads, rejected another customer's history read, and replayed a Phase 11
+  ticket with one creation audit. Watermarks, reference UUIDs, and immutable
+  ownership survived. The exercise kept V2 and used no Phase 9 purge.
+
+### Controlled Gemini acceptance
+
+The first synthetic pass ran ten chat turns and one separate confirmation.
+Every business chat case used one logical classifier call and one HTTP
+attempt. No business tool was invoked. Six correct business intent labels
+omitted the required operation; the order reference was classified as catalog.
+This was a semantic/contract failure, with no Gemini dependency failures.
+
+| Expected turn | Actual decision and reply | Fact/citation correctness | Seconds |
+|---|---|---|---:|
+| Catalog, strict upper price `22` | Bare `product/catalog`; catalog page guidance | Missing catalog facts; empty citations correct | 2.486 |
+| List owned orders | Bare `order`; order page guidance | Missing results; empty citations correct | 2.080 |
+| Second order from the list | Bare `product/catalog`; catalog page guidance | Wrong intent and missing facts; empty citations | 1.336 |
+| Latest owned order | Bare `order`; order page guidance | Missing order facts; empty citations correct | 1.276 |
+| Latest ticket status | Bare `ticket`; ticket page guidance | Missing status; empty citations correct | 1.317 |
+| Ticket draft request | Bare `ticket`; review-and-submit guidance | Correct; no write, empty citations | 1.331 |
+| Order-specific return eligibility | Bare `refund`; support guidance | Missing undetermined outcome; empty citations correct | 1.340 |
+| Historical refund basis | Bare `refund`; support guidance | Missing recorded total/subtotal; empty citations correct | 1.621 |
+| General returns policy | `knowledge`; cited 30 calendar days after delivery | Correct; 3 logical calls, 3 HTTP attempts, 0 tools | 3.209 |
+| General 35-day follow-up | `knowledge`; cited ineligibility after 30 days in the synthetic policy | Correct; 4 logical calls, 4 HTTP attempts, 0 tools | 3.952 |
+
+The draft left ticket count unchanged. Explicit authenticated `POST /tickets`
+then returned `201` without a Gemini operation.
+
+The first correction made business lookups require both tool and arguments and
+gave unsupported order/ticket/refund actions a distinct schema. A focused
+recheck excluded the successful general policy turns.
+
+| Expected turn | Actual validated decision, tool outcome, and reply | Facts | Seconds |
+|---|---|---|---:|
+| Catalog | `product/search_products`, `query:"probe72f6b49b50"`, `max_price:{amount:"22",comparison:"lt"}`; `ok`; recorded price `21.00`, stock `4`, matching SKU and product UUID | Correct | 1.551 |
+| Owned orders | `order/unsupported`; 0 tools; order page guidance | Failed | 1.520 |
+| Second order | `order/unsupported`; 0 tools; order page guidance | Failed | 1.507 |
+| Latest order | `order/unsupported`; 0 tools; order page guidance | Failed | 0.933 |
+| Latest ticket | `ticket/unsupported`; 0 tools; ticket page and draft guidance | Failed | 0.987 |
+| Ticket draft | `ticket/unsupported`; 0 tools; review-and-submit guidance | Correct; no write | 0.876 |
+| Actual order eligibility | `refund/unsupported`; 0 tools; no approval or return action, support guidance | Failed to report undetermined eligibility | 0.885 |
+| Historical refund basis | `intent:null`; 0 tools; clarification wording | Failed to return basis; no invented balance | 1.419 |
+
+Each rechecked chat turn used one logical call and one HTTP attempt. The
+catalog turn invoked one tool, all others zero. All had empty citations.
+The separate explicit confirmation again returned `201` with zero provider
+operations. Synthetic direct selectors for eligibility and refund were
+discarded by selection, so those cases produced no validated arguments.
+
+A second correction required an intent-compatible operation, made the
+unsupported action explicit for writes, drafts, unavailable tracking and
+refund execution, and let an ordinal or singular reference to a previous
+listing inherit its resource type. One further focused recheck ran and also
+failed six of eight business turns. No business tool ran for any failure, no
+result was invented, and the catalog and draft turns stayed correct. No
+further live pass was used to chase green results.
+
+| Expected turn | Actual validated decision, tool outcome, and reply | Facts | Seconds |
+|---|---|---|---:|
+| Catalog | `product/search_products`, `query:"probe722cd85b4e"`, `max_price:{amount:"22",comparison:"lt"}`; `ok`; recorded price `21.00`, stock `4`, matching SKU and UUID | Correct | 1.944 |
+| Owned orders | `intent:null`; 0 tools; clarification wording | Failed | 1.745 |
+| Second order | `order/unsupported`; 0 tools; order page guidance | Failed | 2.097 |
+| Latest order | `order/unsupported`; 0 tools; order page guidance | Failed | 1.992 |
+| Latest ticket | `ticket/unsupported`; 0 tools; ticket page and draft guidance | Failed | 1.919 |
+| Ticket draft | `ticket/unsupported`; 0 tools; review-and-submit guidance | Correct; no write | 1.869 |
+| Actual order eligibility | `intent:null`; 0 tools; clarification wording | Failed | 1.824 |
+| Historical refund basis | `intent:null`; 0 tools; clarification wording | Failed | 1.795 |
+
+### Focused selection remediation
+
+The original results above are retained. The observed incorrect `unsupported`
+proposals were valid terminal branches. The historical null outcomes were
+recorded after parsing, so they do not distinguish a valid provider null from
+an invalid proposal mapped to clarification. The old wire schema advertised
+explicit null on optional fields that application validators rejected.
+Corroboration also rejected correct list proposals for ordinary interrogative
+requests (for example, “What orders do I have?”).
+
+The remediation keeps catalog selection in the first call. A bare business
+intent is valid, and the graph's existing handler resolves the operation from
+the current question or tries one bounded, scoped selection. The exact wire
+schema objects are `RESPONSE_FORMAT` and `SCOPED_FORMATS` in
+`services/api/app/services/chat_intent.py`. Measured with the same JSON
+serialization, the intent schema shrank from 7,786 to 2,332 bytes (nine to
+three top-level branches); the separate order, ticket and refund schemas are
+2,428, 2,767 and 1,721 bytes. Real SDK transport tests assert the request
+body carries those exact schema objects; this does not imply that all
+synthetic requests will be correctly selected in Gemini.
+
+Red-before-fix: bare business intent parsing, omission-only wire catalog
+filter, and ordinary order-list corroboration failed. All three passed after
+the fix. Scoped regressions exercise all three scopes, invalid or mismatched
+proposals, no-selection, and bounded admission and cancellation. The
+disposable PostgreSQL targeted run passed 52 tests, including existing
+reference retry cutoffs, reauthorization, V2 storage, and explicit ticket
+confirmation. The host browser rerun passed all 18 tests, including the order
+reference after reload. Final full deterministic Verify passed **1,856 tests**
+with **35 opt-in live skips**, followed by **396 dedicated security passes**.
+The final focused unit run passed **177 tests**, including reference kind
+conflicts and out-of-range positions. The migration, existing rollback path,
+and populated-upgrade contracts are unchanged; disposable setup rechecked
+the exact grant delta and RLS on **14/14 public tables**.
+
+#### Controlled post-remediation Gemini evaluation
+
+One `ToolsLive` run reached Gemini. The earlier disposable startup attempt
+conflicted with an occupied local port and sent no provider requests.
+
+| Original case | Observed intent and operation | Result | Logical calls / HTTP attempts | Seconds |
+|---|---|---|---:|---:|
+| Catalog below 22 | `product` → `search_products`, model selected | Matched synthetic SKU, strict upper price, recorded price and stock | 1 / 1 | 1.334 |
+| Owned orders | `order` → `list_orders`, deterministic | Both owned orders in displayed order | 1 / 1 | 1.258 |
+| Second displayed order | `order` → `get_order`, deterministic `reference:2` | Correct order and historical item price | 1 / 1 | 1.213 |
+| Latest owned order | `order` → `get_order`, deterministic `latest` | Correct order and recorded status | 1 / 1 | 1.385 |
+| Latest ticket status | `ticket` → `get_ticket`, deterministic `latest` | Correct ticket and recorded status | 1 / 1 | 1.351 |
+| Ticket creation request | `ticket` → server guidance, no tool | Review-and-submit guidance; no chat write | 1 / 1 | 1.309 |
+| Order eligibility | `refund` → `check_return_policy`, deterministic current UUID | Authorized order facts and undetermined eligibility | 1 / 1 | 1.087 |
+| Historical refund basis | `refund` → `calculate_refund`, deterministic current UUID | Recorded total 19.99, subtotal 3.69, undetermined refundable amount | 1 / 1 | 1.183 |
+| General return policy | `knowledge` → secured RAG, no tool | Correct public-policy citation | 3 / 3 | 3.531 |
+| 35-day policy follow-up | `knowledge` → secured RAG, no tool | Correct contextual public-policy citation | 4 / 4 | 3.278 |
+
+All ten original cases passed. Of 39 held-out turns, five passed (two
+catalog phrasings, purchases list, shipped-orders filter, explicit order ID),
+33 were rate-limited during classification, and one failed the expected-answer
+assertion. In that case Gemini correctly returned `order` for “Tell me about
+that order?” but the preceding ordinal lookup had been rate-limited. The
+preceding completed reply was still a multi-record list, so clarification
+was correct for the actual stored context. This is not evidence of a wrong
+model branch or a failed lookup with a valid singular reference.
+
+Across the 49 turns: 54 logical operations, 54 HTTP attempts, 12 authorized
+chat reads, and no chat mutation. Successful business reads took
+0.867–1.385 seconds; known rate-limited cases took 0.261–0.622 seconds. All
+three Stage 2b live cases were rate-limited before Stage 2b could run. Scoped
+selection worked in deterministic graph regressions for all three scopes, and
+the real SDK serialized each scoped schema in the mock transport tests.
+Explicit authenticated ticket confirmation returned `201` with no Gemini
+attempt, separately from the 49 turns.
+
+The fixture prints per-case sanitized selection outcomes and, only for these
+synthetic tests, the raw JSON and serialized schemas. **Phase 11 acceptance
+remains open:** the original failure cases now pass, but held-out coverage and
+live Stage 2b reliability were inconclusive in that pass.
+
+#### Final focused live acceptance
+
+Ran only `tests/test_phase_11_live.py::test_final_focused_live_acceptance`
+on a new disposable stack. A, B, and C used separate conversations. Before
+contacting Gemini, deterministic checks showed that each misses direct
+resolution and that the expected operation and arguments pass the independent
+corroboration check. D used its own conversation and an authenticated,
+deterministic eligibility read to commit a singular `order` reference to
+`d186c645-983a-4142-ab3d-960a34848853`. The fixture checked the owned
+conversation, the sole completed assistant reply, and its exact stored
+reference metadata. Seeding used zero Gemini calls and returned no item
+prices. A missing seed would block D rather than test it against another reply.
+
+| Case | Expected and actual Stage 1 → tool | Validated arguments | Resolution and outcome | Logical operations / HTTP attempts | Seconds |
+|---|---|---|---|---:|---:|
+| A: “I need to view my purchases.” | `order` → `list_orders` | `{}` | Direct unresolved; Stage 2b selected and corroborated; one authorized `ok` invocation | 2 / 2 | 3.892 |
+| B: “Help me view my newest ticket.” | `ticket` → `get_ticket` | `{"selector":{"by":"latest"}}` | Direct unresolved; Stage 2b selected and corroborated; one authorized `ok` invocation | 2 / 2 | 3.340 |
+| C: “I would like to check return eligibility for order d186c645-983a-4142-ab3d-960a34848853.” | `refund` → `check_return_policy` | `{"selector":{"by":"id","id":"d186c645-983a-4142-ab3d-960a34848853"}}` | Direct unresolved; Stage 2b selected and corroborated; one authorized `incomplete` invocation | 2 / 2 | 3.469 |
+| D: “Tell me about that order?” | `order` → `get_order` | `{"selector":{"by":"reference"}}` | Deterministic and corroborated; no Stage 2b; one authorized `ok` invocation re-fetched the order and its item facts | 1 / 1 | 2.215 |
+
+Actual customer-facing responses (disposable synthetic data):
+
+```text
+A
+1. Order c09e5eb2-cb72-4e16-9b09-becfcdf5009c — delivered; recorded total: 19.99; placed: 2026-11-25T00:00:00+00:00.
+2. Order d186c645-983a-4142-ab3d-960a34848853 — shipped; recorded total: 19.99; placed: 2026-11-24T00:00:00+00:00.
+
+B
+Ticket edeef15e-b6c1-40d3-8021-6072d18a0e39 — open; subject: "Synthetic support"; created: 2026-11-30T11:19:06.335537+00:00; updated: 2026-11-30T11:19:06.335537+00:00.
+
+C
+Order d186c645-983a-4142-ab3d-960a34848853 — shipped. Return eligibility is undetermined.
+The applicable policy, delivery time, item condition, packaging, restrictions, and prior returns could not be verified.
+
+D
+Order d186c645-983a-4142-ab3d-960a34848853 — shipped; recorded total: 19.99; placed: 2026-11-24T00:00:00+00:00.
+Item be22b8b0-8290-4665-b49a-7b0ec8eb7641 (product c1d23d76-7dcb-41b3-9fef-6ccefb88f2a6) — current name: "probe0b68d8508e %_"; current SKU: "probe0b68d8508e"; quantity: 3; historical unit price: 1.23; line total: 3.69.
+```
+
+**Four of four passed.** All seven Gemini HTTP responses were `200`; no
+Retry-After, semantic failure, infrastructure failure, or remaining unverified
+case in A–D. All three scoped wire schemas matched the expected intent, and
+strict argument validation and current authorization ran through the normal
+chat path. There were four read invocations across the four evaluated turns,
+no foreign or internal data returned, no ticket created, and no refund
+execution or fabricated refundable amount. The one focused pytest test passed
+in 14.00 seconds. No completed deterministic suite or broad live evaluation
+was repeated.
+
+**Recommendation: accept Phase 11 against the agreed focused live criteria.**
+The prior broad run's rate-limited utterances were not rerun. Its earlier
+failures and rate-limit evidence remain above. The production implementation
+did not change. The checkpoint allowlist still has 39 paths; the only edits
+in this verification were to this report and the already-listed live test.
+
+### Manual acceptance — unconfirmed
+
+1. Search real catalog products, list owned orders, and ask about a displayed
+   order by position. Compare the displayed records with the existing pages.
+2. Retrieve an existing ticket. Open a draft, verify no new ticket exists
+   before submitting, confirm, and verify the new ticket appears.
+3. Request eligibility and a refund amount for an owned order. Verify the
+   recorded total and historical merchandise basis when available, explicit
+   uncertainty, and no claimed approval, execution, or settlement.
+
+Phase 12 financial prerequisites are specified in [the roadmap](roadmap.md#phase-12--multi-step-workflows).
+All testing used disposable infrastructure. No development migration, reset,
+cloud resource change, Git staging, commit, or push was performed.
+
+### Git checkpoint allowlist
+
+```text
+apps/web/README.md
+apps/web/e2e/commerce.spec.ts
+docs/architecture.md
+docs/remediation.md
+docs/roadmap.md
+services/api/README.md
+services/api/app/core/observability.py
+services/api/app/repositories/conversation_memory.py
+services/api/app/repositories/messages.py
+services/api/app/repositories/orders.py
+services/api/app/repositories/products.py
+services/api/app/repositories/ticket_messages.py
+services/api/app/repositories/tickets.py
+services/api/app/repositories/tool_runs.py
+services/api/app/routers/tickets.py
+services/api/app/schemas/chat_tools.py
+services/api/app/schemas/tickets.py
+services/api/app/services/chat.py
+services/api/app/services/chat_graph.py
+services/api/app/services/chat_intent.py
+services/api/app/services/chat_selection.py
+services/api/app/services/chat_tools.py
+services/api/app/services/orders.py
+services/api/app/services/tickets.py
+services/api/tests/Invoke-Phase610Tests.ps1
+services/api/tests/prepare_phase610_stack.py
+services/api/tests/run_phase8_browser.py
+services/api/tests/test_admin_metrics_units.py
+services/api/tests/test_metrics_registry_units.py
+services/api/tests/test_phase_9_memory.py
+services/api/tests/test_phase_10_graph.py
+services/api/tests/test_phase_10_intent.py
+services/api/tests/test_phase_10_live.py
+services/api/tests/test_phase_10_postgres.py
+services/api/tests/test_phase_11_live.py
+services/api/tests/test_phase_11_postgres.py
+services/api/tests/test_phase_11_tools.py
+services/api/tests/test_provider_sdk_retries_units.py
+supabase/migrations/20261130100000_phase_11_chat_tools.sql
+```
+
+The original five deletions and one untracked file under `supabase/snippets/`
+are excluded. The untracked file still matches its original SHA-256.
+
 ### Historical checks
 
 | Test | Result | Interpretation |
