@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -34,7 +34,7 @@ $envKeys = @(
     'TEST_SUPABASE_DB_PORT', 'TEST_SUPABASE_HTTP_PORT', 'TEST_STACK_ID',
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
-    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE'
+    'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -49,10 +49,15 @@ function Invoke-TestPython {
 }
 
 function Invoke-IsolatedSupabase {
-    & npx.cmd @cli @args --workdir $scratch
+    $output = & npx.cmd @cli @args --workdir $scratch
     if ($LASTEXITCODE -ne 0) {
+        if ($args[0] -eq 'start') {
+            $output | Select-String -Pattern 'failed to (start|create|pull)|Error response from daemon' |
+                ForEach-Object { Write-Host ($_.Line -replace 'postgres(?:ql)?://\S+', '[redacted DSN]') }
+        }
         throw "Disposable Supabase command failed with exit code $LASTEXITCODE."
     }
+    $output
 }
 
 $ownsScratch = $false
@@ -97,6 +102,7 @@ try {
     $env:RAG_ACCEPTANCE = '0'
     $env:KB_LIVE_GEMINI = '0'
     $env:MEMORY_LIVE = '0'
+    $env:AGENT_LIVE = '0'
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -167,10 +173,16 @@ try {
         if ($Mode -eq 'DockerApi') {
             Invoke-TestPython -B -m tests.run_phase8_browser --docker-api
         }
-        if ($Mode -eq 'MemoryLive') {
+        if ($Mode -in @('MemoryLive', 'AgentLive')) {
             $env:RAG_ACCEPTANCE = '1'
             $env:MEMORY_LIVE = '1'
-            & $python @pytest -v -s 'tests/test_phase_9_live.py'
+            $livePaths = @('tests/test_phase_9_live.py')
+            if ($Mode -eq 'AgentLive') {
+                $env:AGENT_LIVE = '1'
+                $livePaths = @('tests/test_phase_10_live.py')
+                if ($TestPath) { $livePaths = $TestPath }
+            }
+            & $python @pytest -v -s @livePaths
             $memoryExit = $LASTEXITCODE
             Invoke-TestPython -B $prep check
             if ($memoryExit -ne 0) { throw "Live conversation memory acceptance exit code: $memoryExit." }
@@ -189,7 +201,7 @@ try {
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
                 'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
-                'tests/test_phase_9_memory.py'
+                'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

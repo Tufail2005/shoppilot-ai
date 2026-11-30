@@ -4,6 +4,10 @@ from psycopg import AsyncCursor
 from psycopg_pool import AsyncConnectionPool
 
 
+GRAPH_VERSION_KEY = "shoppilot_graph_version"
+GRAPH_VERSION = 2
+
+
 async def owned_thread(cursor: AsyncCursor, *, conversation_id, customer_id) -> str | None:
     params = (conversation_id, customer_id)
     await cursor.execute(
@@ -32,7 +36,7 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
     async with pool.connection() as conn, conn.transaction(), conn.cursor() as cursor:
         await cursor.execute(
             """
-            SELECT checkpoint_id, checkpoint
+            SELECT checkpoint_id, checkpoint, metadata
             FROM shoppilot_checkpoint.checkpoints
             WHERE thread_id = %s AND checkpoint_ns = ''
             ORDER BY checkpoint_id DESC LIMIT 1
@@ -45,14 +49,23 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
         if head:
             values = head["checkpoint"]
             channels = values.get("channel_values") if isinstance(values, dict) else None
-            # Phase 9 writes only v4, with a primitive application state and no
+            # Chat writes only v4, with a primitive application state and no
             # subgraphs or delta channels. Older formats may need parent writes.
-            if (
+            compatible = (
                 isinstance(channels, dict)
                 and values.get("v") == 4
                 and isinstance(values.get("channel_versions"), dict)
                 and channels.get("schema_version", schema_version) == schema_version
-            ):
+            )
+            if schema_version == GRAPH_VERSION:
+                compatible = (
+                    compatible
+                    and isinstance(head["metadata"], dict)
+                    and head["metadata"].get(GRAPH_VERSION_KEY) == GRAPH_VERSION
+                    and channels.get("schema_version") == GRAPH_VERSION
+                    and channels.get("stage") == "validated"
+                )
+            if compatible:
                 keep = head["checkpoint_id"]
             else:
                 reset = True
@@ -95,3 +108,36 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
             (thread_id, keep),
         )
         return reset
+
+
+async def purge_v2_batch(conn) -> int:
+    """Rollback maintenance only: the operator must drain all chat writers first."""
+    async with conn.transaction(), conn.cursor() as cursor:
+        await cursor.execute(
+            """
+            SELECT t.thread_id
+            FROM shoppilot_checkpoint.threads t
+            JOIN public.conversations c ON c.id = t.conversation_id
+            WHERE EXISTS (
+                SELECT 1 FROM shoppilot_checkpoint.checkpoints p
+                WHERE p.thread_id = t.thread_id
+                  AND p.metadata -> %s::text = to_jsonb(%s::int)
+            )
+            ORDER BY t.thread_id LIMIT 100
+            """,
+            (GRAPH_VERSION_KEY, GRAPH_VERSION),
+        )
+        threads = [row[0] for row in await cursor.fetchall()]
+        await cursor.execute(
+            "DELETE FROM shoppilot_checkpoint.checkpoint_writes WHERE thread_id = ANY(%s::text[])",
+            (threads,),
+        )
+        await cursor.execute(
+            "DELETE FROM shoppilot_checkpoint.checkpoint_blobs WHERE thread_id = ANY(%s::text[])",
+            (threads,),
+        )
+        await cursor.execute(
+            "DELETE FROM shoppilot_checkpoint.checkpoints WHERE thread_id = ANY(%s::text[])",
+            (threads,),
+        )
+        return len(threads)

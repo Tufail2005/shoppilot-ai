@@ -95,10 +95,15 @@ def title_topic_policy(clean_rag_corpus):
 class Providers:
     def __init__(self):
         self.embedded = []
+        self.classified = []
         self.memory = []
         self.prompts = []
         self.before_answer = lambda: None
         self.quote = "within 30 days"
+
+    def classify_intent(self, _instruction, question, history, *_args, **_kwargs):
+        self.classified.append((question, json.loads(history)))
+        return '{"intent":"knowledge"}'
 
     def embed_query(self, texts, **_):
         self.embedded.extend(texts)
@@ -231,7 +236,7 @@ def test_summary_coverage_and_previous_answer_not_forwarded(client, customers, p
             "SELECT summary, summary_through_message_id FROM public.conversations WHERE id=%s",
             (conversation,),
         ).fetchone() == ('{"topics":["return policy"]}', replies[5])
-    success(send(client, owner, conversation, "How long does the return policy allow?"))
+    success(send(client, owner, conversation, "What if it has been 40 days?"))
     with database() as conn:
         assert conn.execute(
             "SELECT summary_through_message_id FROM public.conversations WHERE id=%s", (conversation,),
@@ -396,12 +401,12 @@ def test_compaction_preserves_readability_and_cascades(client, customers, fake_p
                         (thread, retained.parent_config["configurable"]["checkpoint_id"]),
                     )
                     with pytest.raises(psycopg.errors.LockNotAvailable):
-                        await checkpoints.compact(checkpoint_pool, thread, schema_version=1)
+                        await checkpoints.compact(checkpoint_pool, thread, schema_version=2)
                     assert lock.execute(
                         "SELECT count(*) FROM shoppilot_checkpoint.checkpoint_blobs "
                         "WHERE thread_id=%s AND channel='orphan'", (thread,),
                     ).fetchone() == (1,), "Compaction must roll back its earlier deletes"
-                assert not await checkpoints.compact(checkpoint_pool, thread, schema_version=1)
+                assert not await checkpoints.compact(checkpoint_pool, thread, schema_version=2)
                 compacted = await saver.aget_tuple(config)
                 assert compacted.checkpoint == retained.checkpoint
                 assert compacted.metadata == retained.metadata
@@ -541,6 +546,11 @@ def test_old_unanswered_retry_excludes_late_reply_and_future_turns(client, custo
     assert operation == "memory_rewrite"
     assert payload["candidates"] == ["What is the return policy?"]
     assert payload["question"] not in payload["candidates"]
+    assert fake_providers.classified == [(payload["question"], {
+        "recent_questions": ["What is the return policy?"],
+        "stored_topics": [],
+        "older_questions": [],
+    })]
     assert len(_snippet("\N{MUSICAL SYMBOL G CLEF}" * 500).encode()) == 768
 
 
@@ -587,17 +597,24 @@ def test_summary_below_threshold_and_failed_summary_preserve_watermark(client, c
     conversation = uuid.uuid4()
     with database() as conn:
         replies = seed_pairs(conn, owner.id, conversation, 10)
-    success(send(client, owner, conversation, "Standalone below summary threshold"))
+    success(send(client, owner, conversation, "What about it?"))
     assert not fake_providers.memory
     original = fake_providers.generate_memory
-    fake_providers.generate_memory = lambda *_args, **_kwargs: '{"topics":["not found in any customer text"]}'
-    success(send(client, owner, conversation, "Standalone above summary threshold"))
+    attempted = []
+
+    def invalid_summary(*args, **kwargs):
+        attempted.append(args[4])
+        return '{"topics":["not found in any customer text"]}'
+
+    fake_providers.generate_memory = invalid_summary
+    success(send(client, owner, conversation, "What about it?"))
+    assert attempted == ["memory_summary"]
     with database() as conn:
         assert conn.execute(
             "SELECT summary,summary_through_message_id FROM public.conversations WHERE id=%s", (conversation,),
         ).fetchone() == (None, None)
     fake_providers.generate_memory = original
-    success(send(client, owner, conversation, "Standalone summary recovery"))
+    success(send(client, owner, conversation, "What about it?"))
     with database() as conn:
         assert conn.execute(
             "SELECT summary_through_message_id FROM public.conversations WHERE id=%s", (conversation,),
@@ -609,7 +626,7 @@ def test_summary_retains_prior_topics_for_older_references(client, customers, po
     conversation = uuid.uuid4()
     with database() as conn:
         seed_pairs(conn, owner.id, conversation, 11)
-    success(send(client, owner, conversation, "Standalone question one"))
+    success(send(client, owner, conversation, "What if it has been two weeks?"))
     with database() as conn:
         assert json.loads(conn.execute(
             "SELECT summary FROM public.conversations WHERE id=%s", (conversation,),
@@ -627,7 +644,7 @@ def test_summary_retains_prior_topics_for_older_references(client, customers, po
         return '{"candidate_index":null,"topic":null}'
 
     fake_providers.generate_memory = memory
-    success(send(client, owner, conversation, "Standalone question two"))
+    success(send(client, owner, conversation, "What if it has been three weeks?"))
     with database() as conn:
         topics = json.loads(conn.execute(
             "SELECT summary FROM public.conversations WHERE id=%s", (conversation,),
@@ -642,8 +659,15 @@ def test_empty_summary_does_not_advance_the_watermark(client, customers, fake_pr
     conversation = uuid.uuid4()
     with database() as conn:
         seed_pairs(conn, owner.id, conversation, 11)
-    fake_providers.generate_memory = lambda *_args, **_kwargs: '{"topics":[]}'
-    success(send(client, owner, conversation, "Standalone empty summary"))
+    attempted = []
+
+    def empty_summary(*args, **kwargs):
+        attempted.append(args[4])
+        return '{"topics":[]}'
+
+    fake_providers.generate_memory = empty_summary
+    success(send(client, owner, conversation, "What about it?"))
+    assert attempted == ["memory_summary"]
     with database() as conn:
         assert conn.execute(
             "SELECT summary, summary_through_message_id FROM public.conversations WHERE id=%s",
@@ -828,9 +852,12 @@ def test_checkpoint_storage_stays_bounded_across_sends(client, customers, fake_p
                 """,
                 (thread,) * 5,
             ).fetchone())
-    print(f"Phase 9 checkpoint growth checkpoints/blobs/writes/bytes: {measurements}")
-    assert all(checkpoints <= 8 and blobs <= 8 and writes <= 12
+    print(f"Chat v2 checkpoint growth checkpoints/blobs/writes/bytes: {measurements}")
+    # The additional graph step adds two fixed bookkeeping writes. Pin their
+    # count and require a steady footprint after the initial compaction.
+    assert all(checkpoints <= 8 and blobs <= 8 and writes == 14
                for checkpoints, blobs, writes, _ in measurements)
+    assert measurements[1:] == [measurements[1]] * 5
     assert max(size for *_, size in measurements) <= 16 * 1024
     assert measurements[-1][3] <= max(size for *_, size in measurements[:2])
 

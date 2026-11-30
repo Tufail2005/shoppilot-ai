@@ -177,12 +177,35 @@ class MemoryWork:
         return None
 
 
-async def summarize(work: MemoryWork) -> None:
+def stored_topics(work: MemoryWork) -> list[str]:
     if work.summary.key is not None and work.recent and work.summary.key < work.recent[0].key:
         try:
-            work.topics = _summary_topics(work.summary.text)
+            return _summary_topics(work.summary.text)
         except (ValueError, RecursionError):
             observe("summary_generate", "invalid")
+    return []
+
+
+def is_referential(question: str) -> bool:
+    return _REFERENCE.search(question) is not None
+
+
+def classification_history(work: MemoryWork) -> str:
+    payload = {
+        "recent_questions": [_snippet(turn.question) for turn in work.recent],
+        "stored_topics": stored_topics(work),
+        "older_questions": [],
+    }
+    for turn in work.older:
+        payload["older_questions"].append(_snippet(turn.question))
+        if len(_serialize(payload).encode("utf-8")) > 16 * 1024:
+            payload["older_questions"].pop()
+            break
+    return _serialize(payload)
+
+
+async def summarize(work: MemoryWork) -> None:
+    work.topics = stored_topics(work)
     if not work.older:
         return
     questions: list[str] = []
@@ -221,7 +244,7 @@ async def summarize(work: MemoryWork) -> None:
 
 
 async def reformulate(work: MemoryWork) -> None:
-    if not _REFERENCE.search(work.question):
+    if not is_referential(work.question):
         return
     work.require_topic = True
     recent = sorted(work.recent, key=lambda turn: turn.question_key)

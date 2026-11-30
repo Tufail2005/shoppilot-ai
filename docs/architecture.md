@@ -748,6 +748,68 @@ Application code validates and executes them.
 
 Agent execution must have bounded steps, duration and tool-call limits.
 
+### Phase 10 chat graph
+
+`START → load_verified_memory → prepare_conversational_context → classify_intent`
+dispatches to exactly one of `handle_knowledge`, `handle_product`, `handle_order`,
+`handle_ticket`, `handle_refund`, `handle_chitchat`, or `handle_clarification`.
+Each handler goes to `validate_response → END`. The conditional edge is a
+code-owned map. There are no chat tools, loops, interrupts or graph retries.
+
+The classifier sends the original question separately from bounded JSON
+history: completed customer snippets, already validated topic phrases, and
+the eligible older prefix only when the Phase 9 reference pattern warrants
+loading it. History is untrusted; an explicit current request takes priority.
+No assistant claims, citations or order cards are included. A schema-valid
+decision grants no authority. The JSON object requires `intent`; it accepts
+exactly `knowledge`, `product`, `order`, `ticket`, `refund`, `chitchat` or
+explicit `null` for clarification. `product_scope` is absent for all other
+decisions and required, non-null, and either `general_information` or
+`catalog` for `product`. Extra fields, invalid types, duplicate keys and
+non-JSON constants fail validation. Invalid output gets a fixed clarification;
+provider failure gets the existing sanitized chat error.
+
+Knowledge and a narrow set of generic product care/sizing questions reuse
+secured RAG. Only referential turns on a RAG-backed path consider summary
+generation and topic rewrite; standalone knowledge uses at most three operations.
+A validated candidate can help the same send before summary CAS runs after
+assistant commit. Catalog, order, ticket and refund requests needing live
+data or action receive plain-text limitations and existing page directions.
+Exact greetings and thanks skip optional memory and provider work after
+message verification; other social replies and clarification use fixed
+templates. Phase 8's ticket draft still requires customer confirmation.
+
+The internal result is a cited `RagAnswer`, canonical abstention or a closed
+server-owned template. The graph validates the route/result pair; FastAPI
+persists and streams the existing public message shape. Every reply checks
+current role and ownership in the final transaction, and cited replies
+recheck current evidence there. Ambiguous assistant commits are independently
+reauthorized on the fresh reconciliation connection.
+
+Classification uses the shared generation permit, at most one second of
+admission and a six-second total cap, shortened by the shared deadline and
+database reserve. It allows one transport attempt, 128 output tokens and
+512 UTF-8 output bytes. Exact chitchat and committed replay use zero provider
+operations; other deterministic routes use one. A RAG route adds one
+embedding and at most one generation, and optionally one summary and one
+rewrite: at most five logical operations. Summary, rewrite and classification
+are single-attempt; embedding and answer generation use the existing bounded
+retry settings (two attempts each by default, up to five each). The default
+transport maxima are five for standalone knowledge, six for a follow-up with
+rewrite alone, and seven with both optional operations. The respective
+configured ceilings are eleven, twelve and thirteen. Direct `POST /rag/query`
+is unchanged.
+
+Checkpoint v2 keeps the same four application fields and tags every snapshot
+in saver metadata, even before the state channels have been written. An
+authorized fresh attempt compacts a compatible terminal v2 head; recognized v1,
+interrupted and incompatible heads are reset within the owned thread. A DB
+failure never triggers reset. The transcript and summaries remain authoritative.
+Disconnect cancels the graph; a short settlement wait may end before saver
+cleanup, in which case the existing conversation slot holds the task until
+settlement. The active-send cap bounds these retained tasks. Phase 9 rollback
+requires the checkpoint-only cleanup described in `services/api/README.md`.
+
 ## Agent Tools
 
 Tools require:
@@ -780,7 +842,7 @@ The LLM must never supply trusted customer or administrator identity.
 
 ## Conversation Memory
 
-Phase 9 runs `load_verified_memory → summarize_older_turns_if_due →
+Phase 9 ran `load_verified_memory → summarize_older_turns_if_due →
 prepare_retrieval_query → answer_with_secured_rag` inside the existing
 customer chat service. FastAPI still owns admission, authorization,
 idempotency, commits and SSE. The graph has no tools, interrupts or retry

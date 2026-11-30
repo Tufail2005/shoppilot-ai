@@ -492,6 +492,7 @@ _OPERATION_LABELS = frozenset(
         "rag_generation",        # generation path
         "memory_summary",
         "memory_rewrite",
+        "intent_classification",
         _UNATTRIBUTED,
     }
 )
@@ -699,11 +700,23 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     "chat_persistence_failures_total": {"stage": _CHAT_PERSISTENCE_STAGES},
     "chat_ownership_denials_total": {"surface": _CHAT_OWNERSHIP_SURFACES},
     "chat_feedback_total": {"rating": _CHAT_FEEDBACK_RATINGS},
+    "chat_intent_classification_total": {
+        "outcome": frozenset({
+            "classified", "fast_path", "clarify", "invalid", "provider_failure",
+            "rate_limited", "capacity", "timeout", "cancelled",
+        }),
+    },
+    "chat_agent_handler_total": {
+        "route": frozenset({"knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"}),
+        "outcome": frozenset({
+            "grounded", "abstained", "limited", "clarified", "chitchat", "failed", "cancelled",
+        }),
+    },
     "chat_memory_steps_total": {
         "stage": frozenset({
             "memory_load", "checkpoint_read", "checkpoint_write", "checkpoint_compact",
             "summary_generate", "summary_save", "rewrite", "topic_corroborate",
-            "graph", "reconcile",
+            "graph", "graph_cleanup", "reconcile",
         }),
         "outcome": frozenset({
             "ok", "fallback", "invalid", "rate_limited", "capacity",

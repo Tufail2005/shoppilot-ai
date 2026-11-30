@@ -48,6 +48,7 @@ _LABEL_KEYS = {
     "cleanup_outcome",
     "surface",
     "rating",
+    "route",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}
@@ -228,6 +229,9 @@ class TestRouteContract:
             "rag_request_seconds", {"outcome": "succeeded"}, 0.012
         )
         registry.record_counter("rag_requests_total", {"bogus": "value"})
+        registry.record_counter("chat_intent_classification_total", {"outcome": "classified"})
+        registry.record_counter("chat_agent_handler_total", {"route": "refund", "outcome": "limited"})
+        registry.record_counter("chat_agent_handler_total", {"route": "customer-private-text", "outcome": "limited"})
 
         app.dependency_overrides[
             admin_router.metrics_access
@@ -241,7 +245,12 @@ class TestRouteContract:
         _assert_snapshot_shape(payload)
 
         assert "bogus" not in response.text
+        assert "customer-private-text" not in response.text
         assert payload["recording_failures"]["rag_requests_total"] == 1
+        assert payload["recording_failures"]["chat_agent_handler_total"] == 1
+        assert payload["counters"]["chat_agent_handler_total"] == [
+            {"labels": {"route": "refund", "outcome": "limited"}, "value": 1}
+        ]
 
         succeeded_counters = payload["counters"]["rag_requests_total"]
         assert succeeded_counters == [

@@ -243,6 +243,11 @@ class LazyGenerationProvider:
             self._provider = create_gemini_generation_provider()
         return self._provider.generate_memory(*args, **kwargs)
 
+    def classify_intent(self, *args, **kwargs) -> str:
+        if self._provider is None:
+            self._provider = create_gemini_generation_provider()
+        return self._provider.classify_intent(*args, **kwargs)
+
 
 class LazyQueryEmbeddingProvider:
     """Defer Gemini client configuration until the query passes admission."""
@@ -295,6 +300,7 @@ async def answer_query(
     retrieval_query: str | None = None,
     topic_hint: str | None = None,
     require_topic: bool = False,
+    chat_scope: bool = False,
 ) -> RagAnswer:
     """Answer one knowledge-base question (Phase 6.8: metrics observED).
 
@@ -309,6 +315,7 @@ async def answer_query(
     """
     started = now_seconds()
 
+    scope = {"chat_scope": True} if chat_scope else {}
     try:
         answer = await _answer_query(
             pool,
@@ -321,6 +328,7 @@ async def answer_query(
             retrieval_query=retrieval_query,
             topic_hint=topic_hint,
             require_topic=require_topic,
+            **scope,
         )
     except asyncio.CancelledError:
         _record_rag("caller_cancelled", started)
@@ -349,6 +357,7 @@ async def _answer_query(
     retrieval_query: str | None = None,
     topic_hint: str | None = None,
     require_topic: bool = False,
+    chat_scope: bool = False,
 ) -> RagAnswer:
     """Answer one knowledge-base question with validated citations.
 
@@ -389,6 +398,8 @@ async def _answer_query(
     memory = {}
     if retrieval_query is not None or topic_hint is not None or require_topic:
         memory = {"retrieval_query": retrieval_query, "topic_hint": topic_hint, "require_topic": require_topic}
+    if chat_scope:
+        memory["chat_scope"] = True
 
     try:
         async with asyncio.timeout_at(deadline_at) as deadline:

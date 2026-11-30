@@ -14,6 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.core.provider_retry import provider_failure_kind
+from app.services.chat_intent import INSTRUCTION, RESPONSE_FORMAT
 from app.services import embeddings as embeddings_module
 from app.services import generation as generation_module
 from app.services.embeddings import EmbeddingError, create_gemini_provider
@@ -123,6 +124,18 @@ def test_one_application_attempt_sends_one_sdk_request(
     assert captured["attempts"] == -1
     assert len(requests) == 1
     assert provider_failure_kind(caught.value) == kind
+
+
+def test_classifier_makes_one_http_attempt_even_when_rag_retries_are_enabled(monkeypatch):
+    requests = []
+    _install_mock_transport(monkeypatch, requests, upstream_status=429)
+    monkeypatch.setattr(generation_module, "get_settings", lambda: _settings(gemini_retry_max_attempts=5))
+    with pytest.raises(GenerationError) as caught:
+        create_gemini_generation_provider().classify_intent(
+            INSTRUCTION, "Synthetic policy question", "{}", RESPONSE_FORMAT, 128,
+        )
+    assert caught.value.stage == "rate_limited"
+    assert len(requests) == 1
 
 
 class TestEmbeddingSdkRetries:

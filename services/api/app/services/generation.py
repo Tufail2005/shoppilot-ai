@@ -193,6 +193,17 @@ class GeminiGenerationProvider:
             cancel_event=cancel_event, deadline_at=deadline_at,
         )
 
+    def classify_intent(
+        self, instruction: str, question: str, history: str, response_format: dict,
+        max_tokens: int, *, cancel_event=None, deadline_at=None,
+    ) -> str:
+        return self._generate_structured(
+            [TextContent(text=question), TextContent(text=history)],
+            instruction, response_format, max_tokens,
+            operation="intent_classification", policy=RetryPolicy(max_attempts=1),
+            cancel_event=cancel_event, deadline_at=deadline_at,
+        )
+
     def _generate_structured(
         self, contents, instruction, response_format, max_tokens, *,
         operation, policy, cancel_event, deadline_at,
@@ -409,6 +420,7 @@ async def generate_rag_answer(
     retrieval_query: str | None = None,
     topic_hint: str | None = None,
     require_topic: bool = False,
+    chat_scope: bool = False,
 ) -> RagAnswer:
     """Retrieve authorized evidence, then generate and validate one answer."""
     chunks = await retrieval_service.retrieve(
@@ -420,7 +432,10 @@ async def generate_rag_answer(
         deadline_at=deadline_at,
     )
 
-    prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint)
+    if chat_scope:
+        prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint, chat_scope=True)
+    else:
+        prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint)
 
     if require_topic:
         provider_metrics.record_counter("chat_memory_steps_total", {

@@ -21,14 +21,17 @@ import uvicorn
 
 from tests.conftest import ADMIN_DATABASE_URL, _require_isolated_stack, assert_empty_rag_corpus
 from tests.security_support import create_user, delete_user, user_headers
-from tests.test_phase_7_chat_integration import _StubEmbedding
-from tests.test_phase_9_memory import Providers
+from tests.test_phase_7_chat_integration import _StubEmbedding, _parse_sse
+from tests.test_phase_9_memory import Providers, seed_pairs
+from app.core.rollback_chat_checkpoints import purge
+from app.repositories.checkpoints import GRAPH_VERSION_KEY
 from app.main import app
 from app.services import rag
 
 
 WEB = Path(__file__).resolve().parents[3] / "apps" / "web"
 PHASE_8_BASELINE = "81ea40ba0001503c0d543825209821fe06b53f98"
+PHASE_9_BASELINE = "7a1a3c52104959cdd5ae729816f756410e0bfd7d"
 
 
 def free_port():
@@ -68,7 +71,13 @@ def wait_for(url, process):
 def serve_api(port):
     _require_isolated_stack()
     app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
-    app.dependency_overrides[rag.get_generation_provider] = Providers
+    class BrowserProvider(Providers):
+        def classify_intent(self, instruction, question, history, *args, **kwargs):
+            if question == "Show me my orders.":
+                return '{"intent":"order"}'
+            return super().classify_intent(instruction, question, history, *args, **kwargs)
+
+    app.dependency_overrides[rag.get_generation_provider] = BrowserProvider
     for middleware in app.user_middleware:
         if "allow_origins" in middleware.kwargs:
             middleware.kwargs["allow_origins"] = [os.environ["E2E_BASE_URL"]]
@@ -215,6 +224,109 @@ def run_docker_api():
             print("Phase 8 Docker API started on the additive schema and replayed an owned committed reply.")
         finally:
             delete_user(user)
+
+    verify_phase9_rollback(api_dir)
+
+
+def verify_phase9_rollback(api_dir):
+    """Start each version alone, then prove replay and an unanswered send on the exact rollback binary."""
+    stack_env = os.environ | {
+        "DATABASE_URL": os.environ["TEST_DATABASE_URL"],
+        "SUPABASE_URL": f"http://127.0.0.1:{os.environ['TEST_SUPABASE_HTTP_PORT']}",
+        "SUPABASE_SERVICE_ROLE_KEY": os.environ["TEST_SUPABASE_SERVICE_ROLE_KEY"],
+        "INGESTION_RECOVERY_INTERVAL_SECONDS": "3600",
+        "E2E_BASE_URL": "http://127.0.0.1",
+    }
+    user = create_user()
+    conversation, reply_key, unanswered_key = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    headers = user_headers(user.access_token)
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+
+    def post(key, message):
+        response = httpx.post(
+            f"{url}/conversations/{conversation}/messages", headers=headers,
+            json={"message": message, "client_message_id": str(key)}, timeout=15,
+        )
+        assert response.status_code == 200 and "event: done" in response.text, "Rollback chat send failed"
+        return dict(_parse_sse(response.text))
+
+    try:
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            watermark = seed_pairs(conn, user.id, conversation, 11)[0]
+            summary = '{"topics":["return policy"]}'
+            conn.execute(
+                "UPDATE public.conversations SET summary=%s,summary_through_message_id=%s WHERE id=%s",
+                (summary, watermark, conversation),
+            )
+        with server([sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(port)],
+                    cwd=api_dir, env=stack_env) as v2:
+            wait_for(f"{url}/health/db", v2)
+            committed = post(reply_key, "Thank you")["assistant_message"]
+            feedback = httpx.post(f"{url}/messages/{committed['id']}/feedback", headers=headers,
+                                  json={"rating": 1}, timeout=10)
+            assert feedback.status_code == 200
+
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            thread = conn.execute(
+                "SELECT thread_id FROM shoppilot_checkpoint.threads WHERE conversation_id=%s", (conversation,),
+            ).fetchone()[0]
+            # Keep an actual input-only V2 head, with its pending write, to
+            # exercise the fence that V1's application-channel test cannot see.
+            input_id, input_channels = conn.execute(
+                "SELECT checkpoint_id,checkpoint->'channel_values' FROM shoppilot_checkpoint.checkpoints "
+                "WHERE thread_id=%s AND metadata->>%s='2' ORDER BY checkpoint_id LIMIT 1",
+                (thread, GRAPH_VERSION_KEY),
+            ).fetchone()
+            assert "schema_version" not in input_channels
+            conn.execute("DELETE FROM shoppilot_checkpoint.checkpoints WHERE thread_id=%s AND checkpoint_id<>%s",
+                         (thread, input_id))
+            prior = conn.execute(
+                "INSERT INTO public.messages(conversation_id,role,content,client_message_id) "
+                "VALUES (%s,'user','Fresh unanswered rollback question',%s) RETURNING id",
+                (conversation, unanswered_key),
+            ).fetchone()[0]
+        assert asyncio.run(purge(stack_env["DATABASE_URL"]), loop_factory=asyncio.SelectorEventLoop) == 1
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            for table in ("checkpoints", "checkpoint_writes", "checkpoint_blobs"):
+                assert conn.execute(f"SELECT count(*) FROM shoppilot_checkpoint.{table} WHERE thread_id=%s",
+                                    (thread,)).fetchone() == (0,)
+
+        with tempfile.TemporaryDirectory(prefix="shoppilot_phase10_rollback_") as exported:
+            archive = subprocess.check_output(
+                ["git", "archive", PHASE_9_BASELINE, "services/api"], cwd=api_dir.parents[1],
+            )
+            with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+                source.extractall(exported, filter="data")
+            phase9 = Path(exported) / "services" / "api"
+            # Inject only the deterministic vector. The empty disposable
+            # corpus must skip generation; no live key is passed to V1.
+            entrypoint = """
+import asyncio, uvicorn
+from app.main import app
+from app.services import rag
+class Embedding:
+    def embed_query(self, texts, **kwargs):
+        return [[1.0] + [0.0] * 767]
+app.dependency_overrides[rag.get_query_embedding_provider] = Embedding
+asyncio.run(uvicorn.Server(uvicorn.Config(app, port=PORT)).serve(), loop_factory=asyncio.SelectorEventLoop)
+"""
+            with server([sys.executable, "-B", "-c", entrypoint.replace("PORT", str(port))],
+                        cwd=phase9, env=stack_env | {"PYTHONPATH": str(phase9), "GEMINI_API_KEY": ""}) as v1:
+                wait_for(f"{url}/health/db", v1)
+                replay = post(reply_key, "Thank you")["assistant_message"]
+                assert replay["id"] == committed["id"] and replay["feedback_rating"] == 1
+                fresh = post(unanswered_key, "Fresh unanswered rollback question")["assistant_message"]
+                assert fresh["reply_to_message_id"] == str(prior) and fresh["citations"] == []
+
+        with psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=5) as conn:
+            assert conn.execute("SELECT summary,summary_through_message_id FROM public.conversations WHERE id=%s",
+                                (conversation,)).fetchone() == (summary, watermark)
+            assert conn.execute("SELECT count(*) FROM public.messages WHERE conversation_id=%s",
+                                (conversation,)).fetchone() == (26,)
+        print(f"Exact Phase 9 ({PHASE_9_BASELINE[:7]}) replayed V2 history and answered a fresh retry after checkpoint-only rollback.")
+    finally:
+        delete_user(user)
 
 
 if __name__ == "__main__":

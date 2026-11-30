@@ -101,7 +101,7 @@ async def _turns(cursor, scope: dict, cutoff: MemoryKey, *, before: MemoryKey | 
             in await cursor.fetchall()]
 
 
-async def load(cursor, scope: dict, cutoff: MemoryKey):
+async def load(cursor, scope: dict, cutoff: MemoryKey, *, include_older: bool = True):
     turns = await _turns(cursor, scope, cutoff)
     recent = list(reversed(turns))
     if cutoff[0] == 0:
@@ -110,7 +110,7 @@ async def load(cursor, scope: dict, cutoff: MemoryKey):
         # legacy retry; a later summary may cover users beyond this cutoff.
         return SummaryRow(None, None, None), recent, []
     summary = await read_summary(cursor, scope)
-    if len(recent) < 5 or (summary.key is not None and summary.key >= recent[0].key):
+    if not include_older or len(recent) < 5 or (summary.key is not None and summary.key >= recent[0].key):
         return summary, recent, []
     await cursor.execute(
         f"""

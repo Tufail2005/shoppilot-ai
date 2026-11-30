@@ -240,6 +240,7 @@ def build_rag_prompt(
     chunks: Sequence[Mapping[str, object]],
     *,
     topic_hint: str | None = None,
+    chat_scope: bool = False,
 ) -> RagPrompt:
     """Serialize ranked whole chunks and number only evidence sent to Gemini."""
     validated_query = validate_rag_query(query)
@@ -279,6 +280,14 @@ def build_rag_prompt(
     # A memory hint supplies the referent only. Sources still supply every fact.
     hint = None
     instruction = SYSTEM_INSTRUCTION
+    if chat_scope:
+        instruction += (
+            " Chat has no live catalog, order, ticket, payment or refund records and cannot perform "
+            "business actions. Never claim to inspect them, give current price, inventory or item "
+            "availability, determine account-specific eligibility, or claim that an action occurred. "
+            "Document-based product guidance is only general guidance, never a current listing. "
+            "If answering requires such information or actions, abstain. Do not include links, URLs or markup."
+        )
     if topic_hint is not None and any(
         corroborates(topic_hint, source.document_title, source.content)
         for source in sources

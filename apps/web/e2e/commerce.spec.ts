@@ -54,6 +54,12 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
       await editor.fill("What if it has been 35 days?");
       await send.click();
       await expect(answers).toHaveCount(2);
+      await editor.fill("Show me my orders.");
+      await send.click();
+      await expect(page.getByRole("article").filter({
+        hasText: "See Orders (/orders) for your order details.",
+      })).toBeVisible();
+      await expect(answers).toHaveCount(2);
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       await expect(answers).toHaveCount(0);
       await editor.fill("What if it has been 35 days?");

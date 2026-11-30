@@ -27,7 +27,7 @@ from app.main import app
 from app.routers.chat import get_chat_graph
 from app.services import chat as chat_service
 from app.services import rag as rag_service
-from app.services.chat_graph import ChatGraph
+from app.services.chat_graph import ChatGraph, ChatSaver
 from tests.conftest import ADMIN_DATABASE_URL, assert_empty_rag_corpus
 
 
@@ -42,16 +42,29 @@ class _SlowEmbedding:
 
     def __init__(self) -> None:
         self.release = threading.Event()
+        self.entered = threading.Event()
 
     def embed_documents(self, texts, **kwargs):
         return [list(_VECTOR) for _ in texts]
 
     def embed_query(self, texts, **kwargs):
+        self.entered.set()
         self.release.wait(timeout=15)
         return [list(_VECTOR) for _ in texts]
 
 
 class _NoGeneration:
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.block = False
+
+    def classify_intent(self, *args, **kwargs):
+        self.entered.set()
+        if self.block:
+            self.release.wait(timeout=15)
+        return '{"intent":"knowledge"}'
+
     def generate(self, *args, **kwargs):  # pragma: no cover - never reached
         raise AssertionError("generation must not run")
 
@@ -63,10 +76,27 @@ def _free_port() -> int:
 
 
 @pytest.fixture
-def live_server():
+def live_server(monkeypatch):
     assert_empty_rag_corpus()
 
     embedding = _SlowEmbedding()
+    classifier = _NoGeneration()
+    saver_entered, saver_release, saver_cancelled = threading.Event(), threading.Event(), threading.Event()
+    saver_gate = {"block": False}
+    put = ChatSaver.aput
+
+    async def gated_checkpoint(self, config, checkpoint, metadata, new_versions):
+        result = await put(self, config, checkpoint, metadata, new_versions)
+        if saver_gate["block"]:
+            saver_entered.set()
+            try:
+                await asyncio.to_thread(saver_release.wait, 12)
+            except asyncio.CancelledError:
+                saver_cancelled.set()
+                raise
+        return result
+
+    monkeypatch.setattr(ChatSaver, "aput", gated_checkpoint)
     holder: dict = {}
 
     async def current_user():
@@ -97,7 +127,7 @@ def live_server():
         lambda: embedding
     )
     app.dependency_overrides[rag_service.get_generation_provider] = (
-        lambda: _NoGeneration()
+        lambda: classifier
     )
 
     port = _free_port()
@@ -138,7 +168,9 @@ def live_server():
     try:
         if not server.started:
             pytest.fail("Uvicorn did not start")
-        yield f"http://127.0.0.1:{port}", embedding
+        yield f"http://127.0.0.1:{port}", embedding, classifier, (
+            saver_gate, saver_entered, saver_release, saver_cancelled,
+        )
     finally:
         pool = holder.get("pool")
         loop = holder.get("loop")
@@ -148,6 +180,8 @@ def live_server():
             except Exception:
                 pass
         embedding.release.set()
+        classifier.release.set()
+        saver_release.set()
         server.should_exit = True
         thread.join(timeout=15)
         app.dependency_overrides.pop(get_current_user, None)
@@ -159,8 +193,13 @@ def live_server():
         app.dependency_overrides.pop(rag_service.get_generation_provider, None)
 
 
-def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
-    base_url, embedding = live_server
+@pytest.mark.parametrize("during", ["classifier", "knowledge", "saver"])
+def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server, during):
+    base_url, embedding, classifier, saver = live_server
+    saver_gate, saver_entered, saver_release, saver_cancelled = saver
+    classifier.block = during == "classifier"
+    saver_gate["block"] = during == "saver"
+    started = {"classifier": classifier.entered, "knowledge": embedding.entered, "saver": saver_entered}[during]
     conversation_id = uuid.uuid4()
     client_message_id = uuid.uuid4()
 
@@ -180,7 +219,8 @@ def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
                 )
 
                 received = []
-                for line in response.iter_lines():
+                lines = response.iter_lines()
+                for line in lines:
                     if line.startswith("event: "):
                         received.append(line[len("event: "):])
                     if "status" in received:
@@ -191,6 +231,8 @@ def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
                     "user_message",
                     "status",
                 ]
+                if not started.wait(timeout=8):
+                    pytest.fail(f"Did not reach {during}; remaining SSE: {list(lines)}")
 
             # The admission slot must be released on disconnect.
             deadline = time.monotonic() + 5
@@ -201,6 +243,8 @@ def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
                 time.sleep(0.05)
 
             assert chat_service.get_chat_admission().active_count == 0
+            if during == "saver":
+                assert saver_cancelled.is_set()
 
             # The user message was committed before generation; no
             # assistant row was ever written.
@@ -217,6 +261,8 @@ def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
             assert body["items"][0]["reply_to_message_id"] is None
     finally:
         embedding.release.set()
+        classifier.release.set()
+        saver_release.set()
 
         with psycopg.connect(
             ADMIN_DATABASE_URL, connect_timeout=5
@@ -229,7 +275,7 @@ def test_disconnect_cancels_delivery_and_keeps_committed_history(live_server):
 
 
 def test_framing_is_valid_over_the_wire(live_server):
-    base_url, embedding = live_server
+    base_url, embedding, _, _ = live_server
     embedding.release.set()
 
     conversation_id = uuid.uuid4()

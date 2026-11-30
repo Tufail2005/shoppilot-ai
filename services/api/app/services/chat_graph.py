@@ -1,8 +1,11 @@
-"""Phase 9 execution; checkpoints never contain authorization or model data."""
+"""Chat execution; checkpoints never contain authorization or model data."""
 
 import asyncio
+import re
+import unicodedata
 import uuid
 from dataclasses import dataclass
+from enum import Enum
 from functools import wraps
 from typing import Literal, TypedDict
 
@@ -15,11 +18,17 @@ from langsmith import tracing_context
 from psycopg import Error
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
+from app.core.observability import provider_metrics
 from app.repositories import checkpoints, conversation_memory, messages
-from app.services import rag
-from app.services.ai_context import AIContext, AIContextError, ConversationScopeDenied, build_customer_request_context
-from app.services.conversation_memory import MemoryWork, observe, reformulate, summarize
+from app.services import chat_intent, rag
+from app.services.ai_context import (
+    AICapability, AIContext, AIContextError, ConversationScopeDenied, build_customer_request_context,
+)
+from app.services.conversation_memory import (
+    MemoryWork, classification_history, is_referential, observe, reformulate, summarize,
+)
 from app.services.generation import RagAnswer
+from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
 
 
 _DB_ERRORS = (Error, PoolClosed, PoolTimeout, TooManyRequests)
@@ -36,10 +45,65 @@ class CheckpointUnavailable(Exception):
 
 
 class AgentState(TypedDict):
-    schema_version: Literal[1]
+    schema_version: Literal[2]
     user_message_id: str
     attempt_id: str
-    stage: Literal["start", "loaded", "summarized", "prepared", "validated"]
+    stage: Literal["start", "loaded", "prepared", "classified", "handled", "validated"]
+
+
+class ReplyTemplate(Enum):
+    PRODUCT = "I can’t look up current products, prices, or stock in chat. See Products (/products)."
+    ORDER = "I can’t look up or change orders in chat. See Orders (/orders) for your order details."
+    TICKET = (
+        "I can’t look up or change tickets in chat. See My Tickets (/tickets) for status, "
+        "or use Create ticket to review and submit a support request yourself."
+    )
+    REFUND = (
+        "I can’t check, calculate, or process a refund or start a return here. "
+        "See Orders (/orders) for order details or use the support form (/tickets/new)."
+    )
+    GREETING = "Hello! How can I help with ShopPilot?"
+    THANKS = "You’re welcome!"
+    CHITCHAT = "I’m here to help with ShopPilot. What can I help you with?"
+    CLARIFY = "Could you clarify the one ShopPilot question or request you’d like help with?"
+
+
+@dataclass(frozen=True, slots=True)
+class Grounded:
+    answer: RagAnswer
+
+
+@dataclass(frozen=True, slots=True)
+class Abstention:
+    pass
+
+
+type HandlerResponse = Grounded | Abstention | ReplyTemplate
+type Route = Literal["knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"]
+
+_TEMPLATES = {
+    "product": {ReplyTemplate.PRODUCT},
+    "order": {ReplyTemplate.ORDER},
+    "ticket": {ReplyTemplate.TICKET},
+    "refund": {ReplyTemplate.REFUND},
+    "chitchat": {ReplyTemplate.GREETING, ReplyTemplate.THANKS, ReplyTemplate.CHITCHAT},
+    "clarify": {ReplyTemplate.CLARIFY},
+}
+
+# A classifier mistake must not turn a catalog lookup into a RAG answer.
+# shortcut: only explicit generic care and sizing questions qualify; expand with a product evaluation set.
+_GENERAL_PRODUCT_QUESTION = re.compile(
+    r"(?:how (?:do|should|can) (?:i|you) (?:wash|clean|care for|dry|store) "
+    r"(?:clothes|clothing|shoes|(?:cotton|wool|linen) (?:clothes|clothing|garments))"
+    r"|how (?:do|should|can) i measure (?:myself|my (?:foot|feet|chest|waist|inseam))"
+    r"(?: for (?:clothes|clothing|shoes|sizing))?)[?.!]*"
+)
+_GENERATED_LINK_OR_MARKUP = re.compile(
+    r"\b(?:[a-z][a-z0-9+.-]*://|mailto:|tel:|javascript:|data:)"
+    r"|\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}\b"
+    r"|(?<!\S)//?[a-z0-9]|\[[^\]\n]+\]\s*\(|<[!/?a-z]",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -51,6 +115,11 @@ class Execution:
     work: MemoryWork
     answer: RagAnswer | None = None
     authorization: AIContext | None = None
+    fast_social: Literal["greeting", "thanks"] | None = None
+    classifier_history: str = ""
+    decision: chat_intent.Decision | None = None
+    route: Route | None = None
+    response: HandlerResponse | None = None
 
 
 def _observe_checkpoint(stage):
@@ -73,8 +142,14 @@ def _observe_checkpoint(stage):
 
 class ChatSaver(AsyncPostgresSaver):
     aget_tuple = _observe_checkpoint("checkpoint_read")(AsyncPostgresSaver.aget_tuple)
-    aput = _observe_checkpoint("checkpoint_write")(AsyncPostgresSaver.aput)
     aput_writes = _observe_checkpoint("checkpoint_write")(AsyncPostgresSaver.aput_writes)
+
+    @_observe_checkpoint("checkpoint_write")
+    async def aput(self, config, checkpoint, metadata, new_versions):
+        return await super().aput(
+            config, checkpoint, metadata | {checkpoints.GRAPH_VERSION_KEY: checkpoints.GRAPH_VERSION},
+            new_versions,
+        )
 
 
 def _safe_node(function):
@@ -95,6 +170,24 @@ def _safe_node(function):
         except Exception:
             raise RuntimeError("Chat graph node failed") from None
     return run
+
+
+async def _read_memory(execution: Execution, *, include_older: bool) -> None:
+    work = execution.work
+    try:
+        async with asyncio.timeout(2):
+            async with execution.pool.connection() as conn, conn.cursor() as cursor:
+                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                work.summary, work.recent, work.older = await conversation_memory.load(
+                    cursor, execution.scope, work.cutoff, include_older=include_older,
+                )
+    except (TimeoutError, *_DB_ERRORS):
+        observe("memory_load", "fallback")
+    except asyncio.CancelledError:
+        observe("memory_load", "cancelled")
+        raise
+    else:
+        observe("memory_load", "ok")
 
 
 @_safe_node
@@ -121,47 +214,174 @@ async def load_verified_memory(state: AgentState, runtime: Runtime[Execution]):
             raise HTTPException(404, "Conversation not found")
         work.cutoff = conversation_memory.message_key(row)
 
-    try:
-        async with asyncio.timeout(2):
-            async with execution.pool.connection() as conn, conn.cursor() as cursor:
-                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                work.summary, work.recent, work.older = await conversation_memory.load(
-                    cursor, execution.scope, work.cutoff,
-                )
-    except (TimeoutError, *_DB_ERRORS):
-        observe("memory_load", "fallback")
-    except asyncio.CancelledError:
-        observe("memory_load", "cancelled")
-        raise
-    else:
-        observe("memory_load", "ok")
+    execution.fast_social = chat_intent.social_reply(work.question)
+    if execution.fast_social is None:
+        await _read_memory(execution, include_older=is_referential(work.question))
     return {"stage": "loaded"}
 
 
 @_safe_node
-async def summarize_older_turns_if_due(state: AgentState, runtime: Runtime[Execution]):
-    await summarize(runtime.context.work)
-    return {"stage": "summarized"}
-
-
-@_safe_node
-async def prepare_retrieval_query(state: AgentState, runtime: Runtime[Execution]):
-    await reformulate(runtime.context.work)
+async def prepare_conversational_context(state: AgentState, runtime: Runtime[Execution]):
+    execution = runtime.context
+    if execution.fast_social is None:
+        execution.classifier_history = classification_history(execution.work)
     return {"stage": "prepared"}
 
 
 @_safe_node
-async def answer_with_secured_rag(state: AgentState, runtime: Runtime[Execution]):
+async def classify_intent(state: AgentState, runtime: Runtime[Execution]):
     execution = runtime.context
     work = execution.work
+    if execution.fast_social is not None:
+        decision = chat_intent.SupportDecision(intent="chitchat")
+        chat_intent.observe_classification("fast_path")
+    else:
+        decision = await chat_intent.classify(
+            work.provider, work.limiters, question=work.question,
+            history=execution.classifier_history, deadline_at=work.deadline_at,
+        )
+    execution.decision = decision
+    execution.route = decision.intent if decision.intent is not None else "clarify"
+    return {"stage": "classified"}
+
+
+def _require(execution: Execution, capability: AICapability) -> AIContext:
     if execution.authorization is None:
         raise RuntimeError("Chat authorization not initialized")
-    execution.answer = await rag.answer_query(
+    try:
+        execution.authorization.require_capability(capability)
+    except AIContextError:
+        raise HTTPException(403, "Insufficient permissions") from None
+    return execution.authorization
+
+
+async def _answer_with_secured_rag(execution: Execution) -> Grounded | Abstention:
+    authorization = _require(execution, AICapability.READ_PUBLIC_KNOWLEDGE)
+    work = execution.work
+    if is_referential(work.question):
+        await summarize(work)
+        await reformulate(work)
+    answer = await rag.answer_query(
         execution.pool, execution.embedding_provider, work.provider,
-        query=work.question, user_role=execution.authorization.actor_type, limiters=work.limiters,
+        query=work.question, user_role=authorization.actor_type, limiters=work.limiters,
         deadline_at=work.deadline_at, retrieval_query=work.retrieval_query,
-        topic_hint=work.topic_hint, require_topic=work.require_topic,
+        topic_hint=work.topic_hint, require_topic=work.require_topic, chat_scope=True,
     )
+    if answer == RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ()):
+        return Abstention()
+    return Grounded(answer)
+
+
+def _observe_handler(route: Route | None, outcome: str) -> None:
+    try:
+        provider_metrics.record_counter("chat_agent_handler_total", {"route": route, "outcome": outcome})
+    except Exception:
+        pass
+
+
+def _handler(function):
+    async def run(state: AgentState, runtime: Runtime[Execution]):
+        execution = runtime.context
+        try:
+            execution.response = await function(execution)
+        except asyncio.CancelledError:
+            _observe_handler(execution.route, "cancelled")
+            raise
+        except Exception:
+            _observe_handler(execution.route, "failed")
+            raise
+        return {"stage": "handled"}
+    run.__name__ = function.__name__
+    return _safe_node(run)
+
+
+@_handler
+async def handle_knowledge(execution: Execution):
+    return await _answer_with_secured_rag(execution)
+
+
+@_handler
+async def handle_product(execution: Execution):
+    decision = execution.decision
+    question = " ".join(unicodedata.normalize("NFKC", execution.work.question).casefold().split())
+    if (
+        isinstance(decision, chat_intent.ProductDecision)
+        and decision.product_scope == "general_information"
+        and _GENERAL_PRODUCT_QUESTION.fullmatch(question)
+    ):
+        return await _answer_with_secured_rag(execution)
+    return ReplyTemplate.PRODUCT
+
+
+@_handler
+async def handle_order(execution: Execution):
+    return ReplyTemplate.ORDER
+
+
+@_handler
+async def handle_ticket(execution: Execution):
+    return ReplyTemplate.TICKET
+
+
+@_handler
+async def handle_refund(execution: Execution):
+    return ReplyTemplate.REFUND
+
+
+@_handler
+async def handle_chitchat(execution: Execution):
+    if execution.fast_social == "greeting":
+        return ReplyTemplate.GREETING
+    if execution.fast_social == "thanks":
+        return ReplyTemplate.THANKS
+    return ReplyTemplate.CHITCHAT
+
+
+@_handler
+async def handle_clarification(execution: Execution):
+    _require(execution, AICapability.REQUEST_CLARIFICATION)
+    return ReplyTemplate.CLARIFY
+
+
+_HANDLERS = {
+    "knowledge": handle_knowledge, "product": handle_product, "order": handle_order,
+    "ticket": handle_ticket, "refund": handle_refund, "chitchat": handle_chitchat,
+    "clarify": handle_clarification,
+}
+
+
+def select_handler(state: AgentState, runtime: Runtime[Execution]) -> Route:
+    route = runtime.context.route
+    if route not in _HANDLERS:
+        raise RuntimeError("Invalid chat route")
+    return route
+
+
+@_safe_node
+async def validate_response(state: AgentState, runtime: Runtime[Execution]):
+    execution = runtime.context
+    response, route = execution.response, execution.route
+    rag_route = route == "knowledge" or (
+        route == "product" and isinstance(execution.decision, chat_intent.ProductDecision)
+        and execution.decision.product_scope == "general_information"
+    )
+    if rag_route and isinstance(response, Grounded) and response.answer.answer.strip() and response.answer.citations:
+        if _GENERATED_LINK_OR_MARKUP.search(unicodedata.normalize("NFKC", response.answer.answer)):
+            execution.answer = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
+            outcome = "abstained"
+        else:
+            execution.answer = response.answer
+            outcome = "grounded"
+    elif rag_route and isinstance(response, Abstention):
+        execution.answer = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
+        outcome = "abstained"
+    elif isinstance(response, ReplyTemplate) and response in _TEMPLATES.get(route, ()):
+        execution.answer = RagAnswer(response.value, ())
+        outcome = {"chitchat": "chitchat", "clarify": "clarified"}.get(route, "limited")
+    else:
+        _observe_handler(route, "failed")
+        raise RuntimeError("Invalid chat handler response")
+    _observe_handler(route, outcome)
     return {"stage": "validated"}
 
 
@@ -170,12 +390,18 @@ class ChatGraph:
         self.pool = checkpoint_pool
         builder = StateGraph(AgentState, context_schema=Execution)
         previous = START
-        for node in (load_verified_memory, summarize_older_turns_if_due,
-                     prepare_retrieval_query, answer_with_secured_rag):
+        for node in (load_verified_memory, prepare_conversational_context, classify_intent):
             builder.add_node(node.__name__, node)
             builder.add_edge(previous, node.__name__)
             previous = node.__name__
-        builder.add_edge(previous, END)
+        builder.add_node("validate_response", validate_response)
+        for handler in _HANDLERS.values():
+            builder.add_node(handler.__name__, handler)
+            builder.add_edge(handler.__name__, "validate_response")
+        builder.add_conditional_edges(
+            previous, select_handler, {route: handler.__name__ for route, handler in _HANDLERS.items()},
+        )
+        builder.add_edge("validate_response", END)
         self.graph = builder.compile(
             checkpointer=ChatSaver(
                 checkpoint_pool, serde=JsonPlusSerializer(
@@ -203,7 +429,7 @@ class ChatGraph:
             raise HTTPException(404, "Conversation not found")
 
         try:
-            reset = await checkpoints.compact(self.pool, thread_id, schema_version=1)
+            reset = await checkpoints.compact(self.pool, thread_id, schema_version=checkpoints.GRAPH_VERSION)
         except asyncio.CancelledError:
             observe("checkpoint_compact", "cancelled")
             raise
@@ -213,7 +439,7 @@ class ChatGraph:
         observe("checkpoint_compact", "reset" if reset else "ok")
 
         initial: AgentState = {
-            "schema_version": 1,
+            "schema_version": checkpoints.GRAPH_VERSION,
             "user_message_id": str(execution.message_id),
             "attempt_id": str(uuid.uuid4()),
             "stage": "start",

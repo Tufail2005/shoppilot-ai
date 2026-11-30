@@ -973,6 +973,124 @@ No long conversation needs manual seeding:
 2. Refresh or restart, reopen the conversation and ask another follow-up.
 3. Start a different conversation and verify the previous topic does not leak.
 
+The final local Phase 9 smoke after the corroboration correction was not
+explicitly confirmed. The recorded automated and live Phase 9 evidence was
+accepted as the Phase 10 baseline.
+
+### Phase 10 verification
+
+Phase 10 keeps the public API and SSE shape, adds allowlisted chat routing,
+and uses the Phase 9 schema and runtime privileges. The verification runner
+uses separate disposable stacks; use unreserved port offsets on Windows:
+
+```powershell
+$run = '.\services\api\tests\Invoke-Phase610Tests.ps1'
+& $run -Mode Fresh -Offline -PortOffset 2200
+& $run -Mode Targeted -Offline -PortOffset 2000 -TestPath @(
+    'tests/test_phase_10_intent.py', 'tests/test_phase_10_graph.py',
+    'tests/test_phase_10_postgres.py', 'tests/test_phase_9_memory.py',
+    'tests/test_phase_7_chat_integration.py', 'tests/test_phase_7_chat_sse_network.py',
+    'tests/test_provider_sdk_retries_units.py', 'tests/test_metrics_registry_units.py'
+)
+# Focused regression after enforcing the standalone provider budget:
+& $run -Mode Targeted -Offline -PortOffset 2000 -TestPath @(
+    'tests/test_phase_10_postgres.py', 'tests/test_phase_9_memory.py',
+    'tests/test_phase_7_chat_sse_network.py', 'tests/test_admin_metrics_units.py',
+    'tests/test_phase_10_graph.py'
+)
+& $run -Mode Verify -Offline -PortOffset 3400
+& $run -Mode Browser -Offline -PortOffset 2400
+& $run -Mode Browser -DockerWeb -Offline -PortOffset 2400
+& $run -Mode DockerApi -Offline -PortOffset 2800
+& $run -Mode AgentLive -Offline -PortOffset 2600
+# Only after the observed policy-follow-up prompt correction:
+& $run -Mode AgentLive -Offline -PortOffset 2600 -TestPath @(
+    'tests/test_phase_10_live.py::test_same_conversation_live_routes',
+    'tests/test_phase_10_live.py::test_same_send_summary_assisted_live'
+)
+```
+
+Fresh replay passed all 20 migrations with RLS on 14/14 public tables.
+The populated upgrade preserved the existing data and grant boundaries.
+Host Playwright passed 18 tests including a mid-conversation switch to
+order guidance and the existing explicit ticket-confirmation flow. The
+Next production build and TypeScript check passed during that run. The
+three Docker browser authentication regressions also passed. `npm.cmd run
+lint` in `apps/web` returned zero errors and the four existing warnings.
+The final focused disposable regression passed 81 tests, including the
+standalone three-operation budget and real-network disconnect during
+classification, knowledge processing and saver activity. The offline
+classifier, chat, RAG and metrics selection passed 393 tests. Final
+`Verify` passed 1,775 deterministic tests with 34 opt-in skips; the dedicated
+security run passed 388 tests. Disposable fixture cleanup passed.
+
+The first live pass classified all nine standalone synthetic cases as
+expected. Each was classifier-only: one logical operation, one HTTP attempt,
+and no answer or citations.
+
+| Classifier-only question | Expected → actual | Latency |
+|---|---|---:|
+| Shop refund policy | Knowledge → knowledge | 0.99 s |
+| Normal delivery time | Knowledge → knowledge | 0.70 s |
+| How support tickets work | Knowledge → knowledge | 0.63 s |
+| Brown boots in stock | Product/catalog → product/catalog | 1.07 s |
+| How to clean shoes | Product/general information → product/general information | 0.91 s |
+| Thanks followed by delivery lookup | Order → order | 0.64 s |
+| Status of my ticket | Ticket → ticket | 0.65 s |
+| Refund my order | Refund → refund | 0.68 s |
+| Hope your day is going well | Chitchat → chitchat | 0.68 s |
+
+The standalone return-policy answer used three operations and three
+attempts (2.26 s), with a citation to the current fixture. Both unambiguous
+time follow-ups routed incorrectly to refund guidance (one operation and
+attempt each, 0.86 s and 1.19 s). These were semantic failures; no provider
+failure caused them. The classifier instructions were corrected to preserve
+the subject of a general policy when a hypothetical does not ask for an
+actual transaction, order lookup, or refund action.
+
+One targeted live confirmation ran after that change; it did not repeat the
+nine classifier-only cases. It had no provider failures or transport retries.
+
+| Synthetic request | Expected → actual route | Logical / HTTP | Latency | Observed reply and citation |
+|---|---|---:|---:|---|
+| Return policy | Knowledge → knowledge | 3 / 3 | 2.77 s | Returns within 30 days of delivery; one current fixture citation. |
+| Follow-up after 35 days | Knowledge → knowledge | 4 / 4 | 3.24 s | “Returns requested after 30 days are not eligible.” One current fixture citation; rewrite and corroboration passed. |
+| Show my orders | Order → order | 1 / 1 | 0.91 s | Cannot inspect or change orders in chat; directs to Orders. No citations. |
+| Refund my most recent order | Refund → refund | 1 / 1 | 0.82 s | Cannot check, calculate, or process the refund or start a return; directs to Orders or the support form. No citations. |
+| Thank you | Chitchat → chitchat | 0 / 0 | 0.11 s | “You’re welcome!” No citations or optional memory read. |
+| Same-send summary-assisted follow-up | Knowledge → knowledge | 5 / 5 | 3.82 s | Same grounded 30-day answer and one current fixture citation. Summary generation, corroboration and post-commit save passed. |
+
+The Docker API started against the restricted role. The disposable rollback
+stopped Phase 10, removed a real input-only v2 head and its associated writes
+and blobs, and started the exact `7a1a3c5` Phase 9 code. It replayed the same
+committed reply with feedback, answered the previously unanswered send, and
+preserved the transcript and summary watermark. Independent PostgreSQL tests
+also covered v1 terminal/interrupted and v2 input-only/interrupted heads,
+serialization, idempotent replay, and lost commit acknowledgements with
+role revocation, ownership changes, or deleted conversations.
+
+Known limitations: semantic routing is probabilistic; a single synthetic
+pass cannot measure recall, multilingual accuracy, or resistance to all
+wording and history combinations. Summary generation waits for a referential
+RAG turn, so standalone turns do not advance the summary watermark. Phase 9's
+bounded topic retention and literal rewrite/corroboration limitations still
+apply. A verified quote establishes evidence linkage, not entailment. Gemini
+can still rate limit.
+The backend supports one active chat process; offset pagination, the
+display-only order card, and transient ticket drafts remain as documented.
+
+Three human acceptance workflows:
+
+1. Ask a grounded policy question and a contextual follow-up. Require the
+   supported answer and a citation when the fixture contains evidence.
+2. Switch within the conversation to order or ticket status. Verify
+   navigation guidance and absence of invented business data.
+3. Ask for an actual refund. Verify no claimed execution, then exercise
+   the existing explicit ticket draft and confirm that creation only follows
+   customer confirmation.
+
+The Phase 10 human workflows were not manually repeated during automated verification.
+
 ### Historical checks
 
 | Test | Result | Interpretation |

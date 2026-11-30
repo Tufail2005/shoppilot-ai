@@ -96,3 +96,9 @@ customer topics. Fresh public knowledge is still required for an answer.
 Starting a new conversation does not carry over the previous context.
 No additional browser configuration is needed. The disposable host
 Playwright run includes a reload and follow-up with deterministic evidence.
+
+Phase 10 can switch from a policy answer to order, ticket, or refund
+guidance within the same conversation. Page directions in assistant messages
+are plain text. The order card still stays outside the model, and an explicit
+ticket draft still opens and submits only through the existing confirmation
+form.

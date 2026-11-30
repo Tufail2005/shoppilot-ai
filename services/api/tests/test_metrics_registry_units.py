@@ -741,7 +741,7 @@ class TestCallerDuration:
 class TestInventoryConsistency:
     """Every metric name, label, value, and boundary in one place."""
 
-    def test_complete_inventory_of_27_series(self):
+    def test_complete_inventory_of_29_series(self):
         import app.core.observability as obs
 
         assert set(obs._SERIES_SCHEMA) == {
@@ -781,8 +781,10 @@ class TestInventoryConsistency:
             "chat_ownership_denials_total",
             "chat_feedback_total",
             "chat_memory_steps_total",
+            "chat_intent_classification_total",
+            "chat_agent_handler_total",
         }
-        assert len(obs._SERIES_SCHEMA) == 27
+        assert len(obs._SERIES_SCHEMA) == 29
 
         assert obs._DURATION_SERIES == frozenset(
             {
@@ -795,14 +797,14 @@ class TestInventoryConsistency:
                 "chat_request_seconds",
             }
         )
-        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 20
+        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 22
 
     def test_every_bounded_vocabulary_matches_the_contract(self):
         import app.core.observability as obs
 
         assert obs._OPERATION_LABELS == frozenset(
             {"query_embedding", "ingestion_embedding", "rag_generation", "memory_summary",
-             "memory_rewrite", "unattributed"}
+             "memory_rewrite", "intent_classification", "unattributed"}
         )
         assert obs._RESOURCE_LABELS == frozenset(
             {"embedding", "generation", "ingestion_gate"}
@@ -844,6 +846,14 @@ class TestInventoryConsistency:
         assert obs._ATTEMPTS_LABELS == frozenset(
             {"1", "2", "3", "4", "5+"}
         )
+        assert obs._SERIES_SCHEMA["chat_intent_classification_total"] == {
+            "outcome": {"classified", "fast_path", "clarify", "invalid", "provider_failure",
+                        "rate_limited", "capacity", "timeout", "cancelled"},
+        }
+        assert obs._SERIES_SCHEMA["chat_agent_handler_total"] == {
+            "route": {"knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"},
+            "outcome": {"grounded", "abstained", "limited", "clarified", "chitchat", "failed", "cancelled"},
+        }
         assert obs._RAG_OUTCOMES == frozenset(
             {"succeeded", "failed", "caller_cancelled"}
         )

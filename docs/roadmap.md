@@ -116,15 +116,17 @@ Completed:
 - phase 6.5 — Completed the live RAG matrix and verified answers, citations, grounding, and public/internal visibility.
 - phase 6.7 — Added provider concurrency limits, bounded retries, predictable HTTP failures, shutdown handling, and cancellation protection.
 - phase 7 — Customer chat: secured RAG-backed conversations with persistent history, validated-answer SSE, citations, feedback, and a request-identity-safe frontend.
+- Phase 8 — Customer orders and tickets, with display-only order context and customer-confirmed ticket creation.
+- Phase 9 — Verified conversation memory, private checkpoints, and corrected topic corroboration.
 
 ## Current target:
 
-Phase 8 — Customer Orders and Tickets
+Phase 10 — Agent Core
 
 
 ## Next target:
 
-Phase 9 — Memory, after Phase 8 automated release verification is accepted
+Phase 11 — Tools, after Phase 10 release verification is accepted
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -664,23 +666,23 @@ assistant commit, cancellation and unchanged chat/SSE contracts. See
 
 ## Phase 10 — Agent Core
 
-10.1 Build graph skeleton: intent_detection → router → {rag | product | order | ticket | refund} → response
+10.1 Extend the Phase 9 chat graph: verified memory → bounded context → intent classification → one handler → validated response.
 
-10.2 Intent node: Gemini structured output → one of knowledge | product | order | ticket | refund | chitchat
+10.2 Validate Gemini structured output for `knowledge | product | order | ticket | refund | chitchat` or explicit `null` for clarification. Product has a required, bounded scope; exact greetings and thanks can skip classification.
 
-10.3 Router node: conditional edges based on intent
+10.3 Use allowlisted conditional edges. Intent grants no capability.
 
-10.4 RAG node: wraps Phase 6 logic
+10.4 Reuse secured RAG and Phase 9 topic preparation for knowledge and bounded general product guidance.
 
-10.5 Placeholder tool nodes (return stubs for now)
+10.5 Use fixed limitations and navigation for live product, order, ticket and refund requests. Preserve Phase 8 ticket confirmation. Tools are Phase 11.
 
-10.6 Response node: formats final answer with citations
+10.6 Validate cited answers, canonical abstention and fixed responses before the existing assistant transaction and SSE delivery.
 
-10.7 Extend the Phase 9 chat graph with the approved agent routes while preserving the existing chat contract
+10.7 Preserve chat idempotency, final authorization and the public contract. Version checkpoint execution markers and verify the exact Phase 9 rollback.
 
-10.8 Log intent + route taken into tool_runs / conversation metadata
+10.8 Record bounded classifier and route outcomes in the existing metrics registry; use `tool_runs` only when tools exist.
 
-10.9 Test: same question set, verify correct routing per intent
+10.9 Verify intent boundaries, same-send memory, citations, capability limits, cancellation and rollback. Record deterministic, browser, live and manual evidence separately.
 
 ## Phase 11 — Tools
 

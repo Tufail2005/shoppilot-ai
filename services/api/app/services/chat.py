@@ -101,6 +101,7 @@ SSE_ERROR_MESSAGES = {
 
 # One heartbeat comment while generation is pending.
 HEARTBEAT_SECONDS = 15.0
+GRAPH_SETTLE_SECONDS = 2.0
 
 # Process-local admission cap. Provider concurrency is far smaller, so
 # this only bounds the registry itself.
@@ -144,12 +145,28 @@ class ChatLease:
         self._released = False
 
     async def release(self) -> None:
+        if self._conversation_id not in self._registry._settling:
+            self._release()
+
+    def _release(self) -> None:
         if self._released:
             return
         self._released = True
-        await self._registry.release(
-            self._conversation_id, self._request_id
-        )
+        self._registry._release(self._conversation_id, self._request_id)
+
+    async def settle_graph(self, task: asyncio.Task) -> None:
+        self._registry._settling[self._conversation_id] = task
+        task.cancel()
+        task.add_done_callback(self._graph_settled)
+        with CancelScope(shield=True):
+            done, _ = await asyncio.wait({task}, timeout=GRAPH_SETTLE_SECONDS)
+        if not done:
+            observe("graph_cleanup", "timeout")
+            logger.warning("Chat graph cleanup exceeded its wait; admission is retained")
+
+    def _graph_settled(self, _task: asyncio.Task) -> None:
+        self._registry._settling.pop(self._conversation_id, None)
+        self._release()
 
 
 class ChatAdmissionRegistry:
@@ -166,6 +183,7 @@ class ChatAdmissionRegistry:
     def __init__(self, *, max_active: int = MAX_ACTIVE_CHAT_SENDS) -> None:
         self._max_active = max_active
         self._active: dict[uuid.UUID, uuid.UUID] = {}
+        self._settling: dict[uuid.UUID, asyncio.Task] = {}
 
     @property
     def active_count(self) -> int:
@@ -189,6 +207,9 @@ class ChatAdmissionRegistry:
         conversation_id: uuid.UUID,
         request_id: uuid.UUID,
     ) -> None:
+        self._release(conversation_id, request_id)
+
+    def _release(self, conversation_id: uuid.UUID, request_id: uuid.UUID) -> None:
         if self._active.get(conversation_id) == request_id:
             del self._active[conversation_id]
 
@@ -732,7 +753,17 @@ async def _reconcile_assistant(
     citations: list[dict],
 ) -> dict | None:
     async with pool.connection() as conn:
-        async with conn.cursor() as cursor:
+        async with conn.transaction(), conn.cursor() as cursor:
+            await cursor.execute("SET LOCAL lock_timeout = '1s'")
+            authorization = await conversation_memory.lock_authorization(
+                cursor, {"customer": user_id, "conversation": conversation_id}, [],
+            )
+            if authorization == "role_denied":
+                raise HTTPException(403, DETAIL_FORBIDDEN)
+            if authorization == "ownership_denied":
+                raise HTTPException(404, DETAIL_CONVERSATION_NOT_FOUND)
+            if authorization != "allowed":
+                raise _PersistenceError()
             reply = await messages_repository.get_owned_reply(
                 cursor,
                 conversation_id=conversation_id,
@@ -947,13 +978,9 @@ async def stream_chat(
             answer: RagAnswer = task.result()
         finally:
             if not task.done():
-                # Abandon the waiter; the Phase 6.11 worker keeps its
-                # permit until the thread actually returns.
-                task.cancel()
-                # Do not release conversation admission while the saver is
-                # unwinding. Synchronous provider workers own their permits.
-                with CancelScope(shield=True):
-                    await asyncio.gather(task, return_exceptions=True)
+                # One pending cleanup per held lease; its callback releases
+                # admission even if the stream has already disconnected.
+                await lease.settle_graph(task)
 
         phase = "persisting"
         citations = [_citation_payload(c) for c in answer.citations]
