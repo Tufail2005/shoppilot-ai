@@ -39,6 +39,11 @@ export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publ
               <Link href="/orders" prefetch={false}>Orders</Link>
               <Link href="/tickets" prefetch={false}>Tickets</Link>
             </>
+          ) : me?.role === "admin" ? (
+            <>
+              <Link href="/dashboard/escalations" prefetch={false}>Escalations</Link>
+              <Link href="/dashboard/tickets" prefetch={false}>Tickets</Link>
+            </>
           ) : (
             <span className="hidden items-center gap-6 text-black/60 md:flex">
               <a href="#product" className="hover:text-black">Product</a>

@@ -18,7 +18,17 @@ from app.core.observability import (
 )
 from app.core.provider_concurrency import ProviderLimiters, SHUTDOWN_GRACE_SECONDS
 from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
-from app.routers import admin, chat, me, orders, products, rag, tickets
+from app.routers import (
+    admin,
+    admin_escalations,
+    admin_tickets,
+    chat,
+    me,
+    orders,
+    products,
+    rag,
+    tickets,
+)
 from app.services.document_cleanup import get_cleanup_manager, reset_cleanup_manager
 from app.services.chat_graph import ChatGraph
 from app.services.document_recovery import (
@@ -144,6 +154,8 @@ app.include_router(products.router)
 app.include_router(orders.router)
 app.include_router(tickets.router)
 app.include_router(admin.router)
+app.include_router(admin_escalations.router)
+app.include_router(admin_tickets.router)
 app.include_router(rag.router)
 app.include_router(chat.router)
 app.include_router(chat.feedback_router)

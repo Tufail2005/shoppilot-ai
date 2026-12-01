@@ -2,14 +2,17 @@
 
 import { isAuthError, type Session } from "@supabase/supabase-js";
 import { useRouter } from "next/navigation";
-import { useState, type FormEvent } from "react";
+import { useState, useSyncExternalStore, type FormEvent } from "react";
 
 import { ApiError, getMe } from "@/lib/api";
 import { postLoginDestination } from "@/lib/login-redirect";
 import { createClient } from "@/lib/supabase/browser";
 
+const subscribeToHydration = () => () => {};
+
 export function LoginForm({ redirectTo }: { redirectTo: string }) {
   const router = useRouter();
+  const hydrated = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -86,7 +89,7 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
+    <form method="post" onSubmit={handleSubmit} className="space-y-5">
       {/* Error */}
       {error && (
         <div
@@ -126,7 +129,7 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
           value={email}
           onChange={(event) => setEmail(event.target.value)}
           required
-          disabled={loading}
+          disabled={loading || !hydrated}
           className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
         />
       </div>
@@ -159,7 +162,7 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
           value={password}
           onChange={(event) => setPassword(event.target.value)}
           required
-          disabled={loading}
+          disabled={loading || !hydrated}
           className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
         />
       </div>
@@ -167,7 +170,7 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
       {/* Submit */}
       <button
         type="submit"
-        disabled={loading}
+        disabled={loading || !hydrated}
         className="flex h-12 w-full items-center justify-center rounded-xl bg-slate-950 px-4 text-sm font-medium text-white transition hover:bg-slate-800 focus:outline-none focus:ring-4 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60"
       >
         {loading ? (

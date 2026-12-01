@@ -43,7 +43,7 @@ export type ProductList = {
 export class ApiError extends Error {
   readonly status: number;
 
-  constructor(status: number) {
+  constructor(status: number, readonly detail?: string) {
     super(`API error ${status}`);
     this.name = "ApiError";
     this.status = status;
@@ -92,6 +92,7 @@ export async function authenticatedJson<T>(
   token: string,
   init: RequestInit = {},
   browser = false,
+  readErrorDetail = false,
 ): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${token}`);
@@ -102,7 +103,9 @@ export async function authenticatedJson<T>(
   });
 
   if (!response.ok) {
-    throw new ApiError(response.status);
+    const body = readErrorDetail && response.status < 500
+      ? await response.json().catch(() => null) : null;
+    throw new ApiError(response.status, typeof body?.detail === "string" ? body.detail : undefined);
   }
 
   return response.json() as Promise<T>;

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -37,7 +37,7 @@ $envKeys = @(
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
     'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE', 'TOOLS_LIVE',
-    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY'
+    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -92,6 +92,11 @@ try {
     $phase8 = '20261128100000_phase_8_ticket_creation_idempotency.sql'
     $phase9 = '20261129090000_phase_9_checkpoints.sql'
     $phase11 = '20261130100000_phase_11_chat_tools.sql'
+    $phase12 = '20261130111000_phase_12_return_refund_facts.sql'
+    $phase13Review = '20261201090000_phase_13_escalation_review.sql'
+    $phase13Decisions = '20261201120000_phase_13_human_decisions.sql'
+    $phase13Handoff = '20261201150000_phase_13_human_handoff.sql'
+    $phase13Clarification = '20261201180000_phase_13_customer_clarification.sql'
     $migrations = Get-ChildItem -LiteralPath (Join-Path $repo 'supabase\migrations') -Filter '*.sql' -File
     if ($m4 -notin $migrations.Name) { throw 'The existing M4 migration is required.' }
     if ($claims -notin $migrations.Name) { throw 'The Phase 6.12 migration is required.' }
@@ -111,6 +116,7 @@ try {
     $env:MEMORY_LIVE = '0'
     $env:AGENT_LIVE = '0'
     $env:TICKET_LIVE = '0'
+    $env:PHASE13_LIVE = '0'
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -169,10 +175,34 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$phase11") -Destination $scratchMigrations
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep after-phase11 --snapshot $toolsSnapshot
-    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase11 })) {
+    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase11 -and $_.Name -le $phase12 })) {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
         Invoke-IsolatedSupabase migration up --local
     }
+    $phase13Snapshot = Join-Path $scratch 'before-phase13.json'
+    Invoke-TestPython -B $prep before-phase13 --snapshot $phase13Snapshot
+    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase12 -and $_.Name -le $phase13Review })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+    }
+    Invoke-TestPython -B $prep after-phase13 --snapshot $phase13Snapshot
+    $decisionSnapshot = Join-Path $scratch 'before-phase13-decisions.json'
+    Invoke-TestPython -B $prep before-phase13-decisions --snapshot $decisionSnapshot
+    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase13Review -and $_.Name -le $phase13Decisions })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+    }
+    Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot
+    $handoffSnapshot = Join-Path $scratch 'before-phase13-handoff.json'
+    Invoke-TestPython -B $prep before-phase13-handoff --snapshot $handoffSnapshot
+    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase13Decisions -and $_.Name -le $phase13Handoff })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+    }
+    Invoke-TestPython -B $prep after-phase13-handoff --snapshot $handoffSnapshot
+    Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$phase13Clarification") -Destination $scratchMigrations
+    Invoke-IsolatedSupabase migration up --local
+    Invoke-TestPython -B $prep check-final-phase13
 
     Push-Location -LiteralPath $apiDir
     try {
@@ -202,6 +232,24 @@ try {
             $env:TICKET_LIVE_KNOWLEDGE_ONLY = if ($TicketKnowledgeOnly) { '1' } else { '0' }
             Invoke-TestPython @pytest -s 'tests/test_phase_12_live.py'
             return  # This mode owns synthetic authoritative records; discard the entire stack in finally.
+        }
+        if ($Mode -eq 'Phase13Live') {
+            $env:PHASE13_LIVE = '1'
+            if ($TestPath) {
+                Invoke-TestPython @pytest -s @TestPath
+            } else {
+                Invoke-TestPython @pytest -s 'tests/test_phase_13_live.py'
+            }
+        }
+        if ($Mode -eq 'Phase13Rollback') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Invoke-TestPython -B -m tests.phase13_rollback
+            return  # Retain business records until the disposable stack is discarded.
+        }
+        if ($Mode -eq 'Phase13Manual') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Invoke-TestPython -B -m tests.run_phase8_browser --phase13-manual
+            return  # The interactive operator's fixtures live until stack teardown.
         }
         if ($Mode -in @('MemoryLive', 'AgentLive', 'ToolsLive')) {
             $env:RAG_ACCEPTANCE = '1'
@@ -239,7 +287,12 @@ try {
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
                 'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
                 'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py', 'tests/test_phase_11_postgres.py',
-                'tests/test_phase_12_queue.py', 'tests/test_phase_12_financial_facts.py'
+                'tests/test_phase_12_queue.py', 'tests/test_phase_12_financial_facts.py',
+                'tests/test_phase_13_escalation_review.py', 'tests/test_phase_13_human_decisions.py',
+                'tests/test_phase_13_handoff.py',
+                'tests/test_phase_13_cross_operation.py',
+                'tests/test_phase_13_live.py::test_phase13_live_acceptance[restricted-finance]',
+                'tests/test_phase_13_continuation.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

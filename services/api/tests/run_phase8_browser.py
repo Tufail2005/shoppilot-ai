@@ -3,6 +3,8 @@
 import argparse
 import asyncio
 from contextlib import contextmanager
+from decimal import Decimal
+from getpass import getpass
 import io
 import json
 import os
@@ -143,7 +145,143 @@ def verify_ticket_browser(playwright, env, output):
             delete_user(customer)
 
 
-def run_browser(docker_web):
+def verify_handoff_browser(playwright, env, output, *, manual=False):
+    from tests.test_phase_13_handoff import HandoffFixtures
+    from tests.test_phase_13_human_decisions import Finance
+
+    password = getpass("Choose a temporary disposable fixture password: ") if manual else TEMP_PASSWORD
+    admin = create_user(role="admin", password=password)
+    reviewer = None if manual else create_user(role="admin")
+    customer = create_user(password=password)
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        worker_password = uuid.uuid4().hex
+        conn.execute(sql.SQL("alter role shoppilot_ticket_worker password {}").format(sql.Literal(worker_password)))
+        dsn = make_conninfo(ADMIN_DATABASE_URL, user="shoppilot_ticket_worker", password=worker_password)
+        if not manual:
+            verify_acknowledgement_browser(playwright, env, f"{output}-ack", conn, dsn, admin, customer)
+        finance = Finance(conn, dsn, "50.01", customer_id=customer.id)
+        fixtures = HandoffFixtures(conn)
+        try:
+            escalation, refund = finance.proposal()
+            if manual:
+                manual_handoff(env, conn, dsn, admin, customer, fixtures, finance, escalation, refund)
+                return
+            ticket = conn.execute(
+                "insert into public.tickets(customer_id,subject) values(%s,'Browser handoff') returning id",
+                (customer.id,),
+            ).fetchone()[0]
+            fixtures.created["tickets"].append(ticket)
+            fixtures.job(ticket, status="queued")
+            review_ticket = fixtures.ticket()
+            pending = fixtures.escalation(review_ticket, fixtures.job(review_ticket))
+            invalid_ticket = fixtures.ticket()
+            invalid = fixtures.escalation(invalid_ticket, fixtures.job(invalid_ticket),
+                                          proposal={"required_decision": "support_remedy"})
+            stale_ticket = fixtures.ticket()
+            stale = fixtures.escalation(stale_ticket, fixtures.job(stale_ticket))
+            fixtures.job(stale_ticket, generation=2)
+            legacy = conn.execute(
+                "insert into public.escalations(conversation_id,type,status) values(%s,'legacy','resolved') returning id",
+                (fixtures.conversation(),),
+            ).fetchone()[0]
+            fixtures.created["escalations"].append(legacy)
+            for _ in range(20):
+                extra_ticket = fixtures.ticket()
+                fixtures.escalation(extra_ticket, fixtures.job(extra_ticket))
+            data = {
+                "admin": {"id": admin.id, "email": admin.email, "password": TEMP_PASSWORD},
+                "reviewer": {"id": reviewer.id, "email": reviewer.email, "password": TEMP_PASSWORD},
+                "customer": {"id": customer.id, "email": customer.email, "password": TEMP_PASSWORD},
+                "ticket": str(ticket), "escalation": str(escalation), "reviewTicket": str(review_ticket),
+                "pending": str(pending), "invalid": str(invalid), "stale": str(stale), "legacy": str(legacy),
+            }
+            subprocess.run([*playwright, "--output", output, "phase13.spec.ts", "-g", "uses real decision"], cwd=WEB,
+                           env=env | {"E2E_PHASE13_FIXTURE": json.dumps(data)}, check=True)
+            assert conn.execute(
+                "select disposition,reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s",
+                (refund,),
+            ).fetchone() == ("internally_approved", Decimal("50.01"), "not_settled")
+            assert conn.execute(
+                "select count(*) from shoppilot_ticket.escalation_decisions where escalation_id=%s", (escalation,),
+            ).fetchone() == (1,)
+            assert dict(conn.execute(
+                "select operation,count(*) from shoppilot_ticket.ticket_operations where ticket_id=%s group by operation",
+                (ticket,),
+            ).fetchall()) == {"admin_message": 3, "takeover": 1, "return_to_ai": 1}
+            assert conn.execute(
+                "select j.generation,j.status,j.work_scope,m.content "
+                "from shoppilot_ticket.jobs j left join public.ticket_messages m on m.id=j.return_input_id "
+                "where j.ticket_id=%s order by generation", (ticket,),
+            ).fetchall() == [(1, "cancelled", "standard", None), (2, "queued", "nonfinancial", "The package was blue.")]
+            assert set(conn.execute(
+                "select sender_type,is_internal,count(*) from public.ticket_messages where ticket_id=%s "
+                "group by sender_type,is_internal", (ticket,),
+            ).fetchall()) == {("customer", False, 1), ("admin", False, 2), ("admin", True, 1)}
+        finally:
+            fixtures.cleanup()
+            finance.cleanup()
+            delete_user(admin)
+            if reviewer:
+                delete_user(reviewer)
+            delete_user(customer)
+
+
+def verify_acknowledgement_browser(playwright, env, output, conn, dsn, admin, customer):
+    from tests.test_phase_13_human_decisions import Finance
+
+    finance = Finance(conn, dsn, "50.00", customer_id=customer.id)
+    try:
+        escalation, refund = finance.proposal()
+        data = {
+            "admin": {"id": admin.id, "email": admin.email, "password": TEMP_PASSWORD},
+            "escalation": str(escalation),
+        }
+        subprocess.run(
+            [*playwright, "--output", output, "phase13.spec.ts", "-g", "acknowledges"],
+            cwd=WEB, env=env | {"E2E_PHASE13_ACK": json.dumps(data)}, check=True,
+        )
+        assert conn.execute(
+            "select reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s", (refund,),
+        ).fetchone() == (Decimal("50.00"), "not_settled")
+        assert conn.execute("select count(*) from shoppilot_ticket.escalation_decisions where escalation_id=%s",
+                            (escalation,)).fetchone() == (1,)
+    finally:
+        finance.cleanup()
+
+
+def manual_handoff(env, conn, dsn, admin, customer, fixtures, finance, escalation, refund):
+    ticket = conn.execute(
+        "insert into public.tickets(customer_id,order_id,subject) values(%s,%s,'Manual handoff') returning id",
+        (customer.id, finance.order),
+    ).fetchone()[0]
+    fixtures.created["tickets"].append(ticket)
+    fixtures.job(ticket, status="failed")
+    base = env["E2E_BASE_URL"]
+    print(f"Administrator: {admin.email}; Customer: {customer.email}\n"
+          f"A: {base}/dashboard/escalations/{escalation} and {base}/tickets/{finance.tickets[0]}\n"
+          f"B/C: {base}/dashboard/tickets/{ticket} and {base}/tickets/{ticket}", flush=True)
+    input("Record workflows A and B, then press Enter to check the disposable database: ")
+    model = conn.execute(
+        "select reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s",
+        (refund,),
+    ).fetchone()
+    state = conn.execute(
+        "select assigned_to_type,human_clarification_id,(select count(*) from shoppilot_ticket.jobs where ticket_id=t.id) "
+        "from public.tickets t where id=%s", (ticket,),
+    ).fetchone()
+    print(f"A: reservation and settlement={model}; B: assignment, clarification and job count={state}")
+    worker = [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--ticket-browser-worker"]
+    with server(worker, env=env | {"TICKET_BROWSER_WORKER_DSN": dsn}):
+        input("Record workflow C after the ticket displays the persisted outcome, then press Enter: ")
+    print("C: generation, scope, input link, status and outcome:",
+          conn.execute("select generation,work_scope,return_input_id,status,outcome from shoppilot_ticket.jobs "
+                       "where ticket_id=%s order by generation", (ticket,)).fetchall())
+    print("A historical reservation and settlement:",
+          conn.execute("select reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s",
+                       (refund,)).fetchone())
+
+
+def run_browser(docker_web, *, manual=False):
     _require_isolated_stack()
     assert_empty_rag_corpus()
     env = os.environ.copy()
@@ -180,9 +318,13 @@ def run_browser(docker_web):
             with server([*next_cli, "start", "--hostname", "127.0.0.1",
                          "--port", str(web_port)], cwd=WEB, env=web_env) as web:
                 wait_for(f"{web_url}/login", web)
-                subprocess.run([*playwright, "--output", "test-results/host", "--grep-invert", TICKET_BROWSER_CASE],
+                if manual:
+                    verify_handoff_browser(playwright, env, "test-results/manual", manual=True)
+                    return
+                subprocess.run([*playwright, "--output", "test-results/host", "--grep-invert", f"{TICKET_BROWSER_CASE}|Phase 13"],
                                cwd=WEB, env=env, check=True)
                 verify_ticket_browser(playwright, env, "test-results/host-ticket")
+                verify_handoff_browser(playwright, env, "test-results/host-handoff")
             return
 
         name = f"{env['TEST_STACK_ID']}_web"
@@ -205,6 +347,7 @@ def run_browser(docker_web):
                     subprocess.run([*playwright, "--output", "test-results/docker", "auth.spec.ts", "-g",
                                     "survives reload|logout clears|share one auth cookie"], cwd=WEB, env=env, check=True)
                     verify_ticket_browser(playwright, env, "test-results/docker-ticket")
+                    verify_handoff_browser(playwright, env, "test-results/docker-handoff")
                 finally:
                     subprocess.run(["docker", "stop", name], check=False)
                     web.wait(timeout=20)
@@ -623,6 +766,7 @@ if __name__ == "__main__":
     parser.add_argument("--phase11-rollback", action="store_true")
     parser.add_argument("--phase11-financial-retention", action="store_true")
     parser.add_argument("--ticket-browser-worker", action="store_true")
+    parser.add_argument("--phase13-manual", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
@@ -638,4 +782,4 @@ if __name__ == "__main__":
     elif args.ticket_browser_worker:
         asyncio.run(serve_browser_worker(), loop_factory=asyncio.SelectorEventLoop)
     else:
-        run_browser(args.docker_web)
+        run_browser(args.docker_web, manual=args.phase13_manual)

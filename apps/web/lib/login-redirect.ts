@@ -33,16 +33,16 @@ export function safeRedirect(value: string | string[] | undefined): string {
 }
 
 /**
- * Role-aware post-login destination. Only customers may enter the
- * customer-only chat; every other verified role goes to the public home
- * page until a role-specific UI exists.
+ * Administrators can return to a dashboard deep link; customer-only
+ * destinations still fall back to the public home for administrators.
  */
 export function postLoginDestination(role: string, redirectTo: string): string {
+  const target = safeRedirect(redirectTo);
   switch (role) {
     case "customer":
-      return redirectTo;
+      return target;
     case "admin":
-      return "/";
+      return /^\/dashboard(?:[/#?]|$)/.test(target) ? target : "/";
     default:
       return "/";
   }

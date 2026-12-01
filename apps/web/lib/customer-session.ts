@@ -6,7 +6,7 @@ import { chatAccessFailure } from "./chat-access";
 import { safeRedirect } from "./login-redirect";
 import { createClient } from "./supabase/server";
 
-const account = cache(async () => {
+export const verifiedAccount = cache(async () => {
   const supabase = await createClient();
   const { data: { session } } = await supabase.auth.getSession();
   if (!session) return null;
@@ -15,7 +15,7 @@ const account = cache(async () => {
 
 export async function navigationAccount(): Promise<Me | null> {
   try {
-    return (await account())?.me ?? null;
+    return (await verifiedAccount())?.me ?? null;
   } catch {
     return null;
   }
@@ -27,7 +27,7 @@ export async function requireCustomer(path: string): Promise<
 > {
   let outcome: "login" | "denied" | "unavailable" = "login";
   try {
-    const verified = await account();
+    const verified = await verifiedAccount();
     if (verified?.me.role === "customer") return { kind: "customer", ...verified };
     if (verified) outcome = "denied";
   } catch (error) {

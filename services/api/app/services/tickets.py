@@ -9,6 +9,7 @@ from psycopg_pool import PoolTimeout
 from app.repositories import audit as audit_repository
 from app.repositories import profiles as profiles_repository
 from app.repositories import ticket_jobs
+from app.repositories import ticket_handoff as ticket_handoff_repository
 from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
 
@@ -275,6 +276,17 @@ async def update_ticket(
             detail="Ticket not found",
         )
 
+    # Part 4: a human-owned ticket is mutable only by its assigned
+    # administrator. The check runs under the row lock, never before it.
+    if (
+        ticket["assigned_to_type"] == "admin"
+        and ticket["assigned_admin_id"] != user_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This ticket is assigned to another administrator",
+        )
+
     # Unchanged fields are dropped, so a status sent alongside a valid
     # priority change cannot trip the transition trigger.
     changed = {
@@ -286,6 +298,36 @@ async def update_ticket(
     if not changed:
         # No-op PATCH: no write, no updated_at change, no audit record.
         return ticket
+
+    # Part 4: PATCH never stands in for a dedicated handoff operation. AI
+    # escalation, clarification requests and resolution are owned by the
+    # job, message and resolution rules, not by an unrestricted status edit.
+    target_status = changed.get("status")
+    if target_status is not None:
+        if target_status in ("escalated", "waiting_customer"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid ticket status transition",
+            )
+        if ticket["status"] == "escalated":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid ticket status transition",
+            )
+        if target_status == "resolved":
+            block = await ticket_handoff_repository.resolution_block(
+                cursor, ticket_id,
+            )
+            if block is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Ticket cannot be resolved: {block}",
+                )
+            if ticket["assigned_to_type"] == "ai":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Invalid ticket status transition",
+                )
 
     try:
         updated_ticket = await tickets_repository.update_ticket(

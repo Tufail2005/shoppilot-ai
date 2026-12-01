@@ -118,3 +118,19 @@ continue after polling stops. Customer replies are offered only for the
 current clarification, with an owned order picker when requested. Retry an
 uncertain reply from the same form to preserve its request ID. A synthetic
 internal refund approval does not mean money was paid.
+
+### Phase 13 administrator support
+
+Use `/dashboard/escalations` for pending/terminal reviews and
+`/dashboard/tickets` for assignment, takeover, replies, notes, and nonfinancial
+return to AI. These routes require a current administrator account on the
+server. A human clarification appears on the customer's ticket even when the
+message is outside the current page. Its reply does not schedule AI work.
+
+An approval reserves only the reviewed synthetic amount internally. It does
+not settle a payment. If the operation may have committed, use **Retry same
+request** on the current view. A full reload, navigation, or account change
+discards the in-memory request; inspect current review, ticket and message
+state before attempting a new operation. See
+[`services/api/README.md`](../../services/api/README.md) for the disposable
+browser runner and manual acceptance.

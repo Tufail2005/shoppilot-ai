@@ -140,7 +140,13 @@ class TicketReplyIn(BaseModel):
         return value
 
 
+class HumanClarificationOut(BaseModel):
+    id: uuid.UUID
+    content: str
+
+
 class TicketProcessingOut(BaseModel):
     state: Literal["idle", "queued", "processing", "paused"]
     clarification_id: uuid.UUID | None
     reply_kind: Literal["details", "order", "refund_confirmation"] | None
+    human_clarification: HumanClarificationOut | None = None

@@ -1569,6 +1569,227 @@ supabase/migrations/20261130110000_phase_12_ticket_processing.sql
 supabase/migrations/20261130111000_phase_12_return_refund_facts.sql
 ```
 
+## Phase 13 — Human-in-the-Loop, Part 1
+
+### Scope and disposition
+
+Part 1 delivers the read-only administrator escalation review foundation. It
+adds no decision, acknowledgement, takeover, reply or continuation writer, no
+frontend and no financial behaviour; the Phase 12 baseline and its unconfirmed
+manual acceptance are unchanged.
+
+- Reused `public.escalations` rather than adding a table. `superseded` was
+  added to `public.escalation_status`; `resolved` is retained as legacy and
+  read-only. `resolved_by` stays `ON DELETE SET NULL`, so no permanent
+  decided-actor constraint was added.
+- `shoppilot_api` still holds no privilege on `escalations` or on any
+  `shoppilot_ticket` table. Two `SECURITY DEFINER` projections
+  (`escalation_review_facts(uuid)`, `admin_escalation_queue(text,text,integer,integer)`,
+  owner `postgres`, `search_path=""`) are the only read path, granted to
+  `shoppilot_api` alone; worker, client roles and `PUBLIC` are explicitly
+  revoked. No client grant and no new RLS policy; `escalations` keeps RLS with
+  zero policies.
+- Provenance never trusts `proposed_action` for association. The verified
+  ticket/job/order links decide what is read, so a malformed or mismatched
+  proposal yields `invalid` rather than unrelated data.
+- Actionability (`actionable | stale | invalid | terminal | legacy`) and a
+  SHA-256 fingerprint are derived in the Python service from the verified
+  projection. `actions` is empty unless actionable; fingerprint equality is a
+  concurrency marker, never proof of eligibility.
+- Authorization reuses `require_role("admin")` and re-reads the profile role
+  inside the read transaction, so a committed demotion fails closed. Reads
+  take no row locks and each request is one snapshot.
+
+### Disposable verification
+
+- `73 passed` across `test_phase_13_escalation_review.py`,
+  `test_api_role_privileges.py`, `test_api_authorization_jwt.py`,
+  `test_phase_12_queue.py` and `test_phase_12_financial_facts.py`; the existing
+  exact privilege assertions were updated with the two function signatures
+  rather than weakened, and `escalations` still asserts zero table privileges.
+- Runner cleanup held: 2 audit rows, 14/14 public and 6/6 private RLS, no job
+  residue.
+- Populated Phase 12 → 13 upgrade preserved an existing ticket-linked
+  `verify_facts` escalation and read it back through the new projection; the
+  fixture was then removed.
+- Fresh replay applies all 24 migrations and asserts the enum value, queue
+  index, both function ACLs and the absent table privilege.
+
+### Limitations and next step
+
+Stale `pending` rows still block re-enrollment until a later part writes
+`superseded` atomically. Part 2 must build the decision writer with
+`expected_fingerprint` (409 on mismatch), re-evaluate facts and gate state
+under the canonical locks (`auth identities → profiles → orders → tickets →
+jobs → escalations → refund decisions/evidence`), use a `pending` compare-and-
+set and record the audit row in the same transaction. Fulfilment
+acknowledgement must never reserve again or settle. Details are in
+`docs/phase13-handoff.md`.
+
+### Phase 13 Part 1 changed files
+
+```text
+docs/architecture.md
+docs/phase13-handoff.md
+docs/remediation.md
+docs/roadmap.md
+services/api/app/main.py
+services/api/app/repositories/escalations.py
+services/api/app/routers/admin_escalations.py
+services/api/app/schemas/escalations.py
+services/api/app/services/escalations.py
+services/api/tests/Invoke-Phase610Tests.ps1
+services/api/tests/prepare_phase610_stack.py
+services/api/tests/test_phase_12_queue.py
+services/api/tests/test_phase_13_escalation_review.py
+supabase/migrations/20261201090000_phase_13_escalation_review.sql
+```
+
+## Phase 13 — Human-in-the-Loop, Part 2
+
+Migration `20261201120000_phase_13_human_decisions.sql` adds explicit
+acknowledgement and private, default-deny receipts. Approval reuses the
+original refund decision and reserves only the exact current reviewed
+synthetic amount. Decision, audit, message and receipt commit together;
+commit ambiguity is resolved by authorized receipt lookup. Same-key
+requests serialize across escalations. Worker completion and owner finance
+imports share the activation lock before order locking; runtime roles get
+no new table access and the worker cannot decide. The tickets stay escalated.
+See `docs/phase13-handoff.md` for focused verification, exact privilege deltas
+and the remaining scope.
+
+## Phase 13 — Human-in-the-Loop, Part 3
+
+Part 3 is a continuation-boundary checkpoint: tests and documentation only. No
+migration, endpoint, graph, runtime code or database grant was added; the
+migration inventory stays at 25 and the Phase 12/Part 1/Part 2 working tree is
+preserved.
+
+The approved continuation set is empty because no permitted downstream business
+operation exists. An approved refund keeps its reservation and `not_settled`
+settlement; a rejected refund must not re-derive an identical proposal; an
+acknowledged fulfilment review implies no fulfilment; rejected `verify_facts`
+and `support_remedy` proposals have no new evidence or remedy capability; a
+superseded proposal carries no new-investigation authority; legacy
+conversation-linked escalations are read-only. The Part 2 customer-visible
+administrator message remains the authoritative published outcome.
+
+`tests/test_phase_13_continuation.py` verifies the boundary behaviourally on
+disposable PostgreSQL: after every supported decision the ticket stays
+`escalated`, job count and generation are unchanged, no escalation or customer
+message is added, no job audit appears, and the effective privileges of
+`shoppilot_api` and `shoppilot_ticket_worker` on receipts tables and
+`decide_escalation`/`admin_escalation_decision`/`supersede_stale_escalation`
+remain denied. Settlement, a second reservation and receipt mutation remain
+impossible by constraint.
+
+Disposable verification: 121 passed, 0 failed across the continuation file
+(9 tests) and the Part 1-2 review, decision, privilege, JWT, queue and finance
+files. Forcing `escalated -> open` and probing every `schedule_existing`
+operation for real produced no job; no forced-open reprocessing loophole was
+found. Fresh replay applied all 25 migrations with 14/14 public and 7/7 private
+tables under RLS; the populated 24-to-25 upgrade preserved the escalation,
+ticket, job and reservation. No live Gemini, browser suite, dev-database
+mutation, cloud change or Git staging occurred.
+
+Native LangGraph `interrupt`/`resume` is deliberately not implemented; the
+roadmap records the deviation. Supersession stays owner-only with no caller:
+Part 4 must provide an independently authorized scheduling transaction that
+takes the order lock before the ticket lock and that supersedes only
+structurally stale pending proposals. Details and evidence are in
+`docs/phase13-handoff.md`.
+
+## Phase 13 — Human-in-the-Loop, Part 4
+
+Migration `20261201150000_phase_13_human_handoff.sql` (26th) adds administrator
+takeover, a manual reply/internal-note surface, one explicitly bound human
+clarification, a controlled nonfinancial return to AI, verified resolution
+gating, monotonic job work scope, and private operation receipts.
+
+Takeover happens in one locked transaction and decides pending proposals before
+changing assignment: a structurally valid proposal refuses the takeover, only
+already-stale proposals are superseded, and the staleness judgement is made on
+the original locked state. The assignment advisory lock (695) is acquired
+explicitly before the ticket update and is re-entrant with the existing trigger.
+The lifecycle moves `escalated`/`waiting_customer` to `open` and then
+`in_progress`, and the Phase 12 guard cancels active AI work, so no stale AI
+outcome can commit afterwards. A valid pre-takeover outcome is preserved. No
+database lock spans provider work.
+
+`POST /admin/tickets/{id}/messages` writes bounded, normalized plain text for
+the assigned administrator. `request_reply` on a customer-visible message binds
+`tickets.human_clarification_id` to that exact message; internal notes cannot
+request a reply, a second clarification is refused while one is pending, and any
+non-`waiting_customer` status clears the binding. Internal notes never reach
+customer pages, counts, summaries, chat context, worker input or RAG, and stay
+internal after a return to AI. Sender identity and role are server-derived, and
+every operation writes the same-transaction audit.
+
+A customer reply on a human-owned ticket must answer the currently bound
+clarification; it writes one customer message, no AI job, and moves
+`waiting_customer -> open` with the audit in the same transaction. Financial
+confirmation and order selection are refused in human mode. PATCH now requires
+the assigned administrator for a human-owned ticket, refuses `escalated` and
+`waiting_customer` targets, refuses any change from `escalated`, and gates
+`resolved` on `ticket_resolution_block`. That helper fails closed on a pending
+financial review, an unsettled approved reservation, an outstanding remedy or
+fulfilment review, and on any remedy the database cannot prove; there is no
+settlement, fulfilment or replacement writer, so unproven remedies cannot be
+resolved. Resolvable nonfinancial tickets still resolve.
+
+`POST /admin/tickets/{id}/return-to-ai` requires current human ownership,
+`open`/`in_progress`, a terminal predecessor, no active job, no still-valid
+pending proposal, no pending financial review, and an exact committed
+customer-visible message from the current customer that is newer than the
+predecessor and is still the newest eligible input. A newer message is refused
+(`stale_input`) rather than substituted, which proves new input exists without
+claiming it means something different. The function schedules exactly one
+`return_to_ai` successor with `work_scope='nonfinancial'`, clears the
+assignment to `ai`, preserves pending financial records, and writes the receipt
+plus `ticket.returned_to_ai` and `ticket_job.queued` audits in one transaction.
+Replay and concurrency produce one job; a full rollback leaves nothing behind.
+
+Scope inheritance is monotonic on every successor path (reply, recovery, reopen,
+return-to-AI): the successor keeps the more restrictive of the requested and
+predecessor scope, persisted scope is immutable, and a cross-ticket predecessor
+is rejected. Nonfinancial jobs cannot read private financial facts
+(`read_return_facts` returns null) or publish a financial outcome (`complete`
+escalates with `reason='nonfinancial_scope'`); the checks live in trusted SQL,
+not in prompts. A `pending_review` refund decision that blocks a return is
+preserved unchanged, and the closed reason is exposed by the handoff-state
+projection.
+
+Receipts live in `shoppilot_ticket.ticket_operations` with RLS, zero policies and
+no runtime grant: only whitelisted `SECURITY DEFINER` functions write them.
+They store the historical actor and role snapshot, operation, request key,
+canonical SHA-256 digest, the checked expected-state marker, the committed
+result and the linked message/job under same-ticket relational integrity.
+Identical normalized requests replay, a different body under the same key is
+409, and the same key serializes across tickets. A lost commit acknowledgement
+closes the connection and reconciles the exact receipt in a fresh authorized
+transaction; an unprovable outcome is a sanitized 503 and nothing is retried.
+
+Known limitations: administrator-to-administrator transfer is not implemented,
+so a ticket whose assigned administrator becomes unavailable cannot be
+reassigned by another administrator (the existing demotion guard refuses to
+demote an administrator with assigned tickets). An obsolete pending financial
+record still blocks return to AI and may no longer be decidable. No
+reconciliation path exists. Return to AI is nonfinancial only. There is no
+settlement, fulfilment or reservation-release writer.
+
+### Phase 13 Parts 5–6
+
+The UI uses current-role FastAPI projections and content-bound request-key
+replay. The customer has a narrowly scoped human clarification projection and
+keeps the Phase 12 AI reply contract. A real regression reproduced PATCH
+resolution on an AI-owned ticket with no resolution blocker; the locked
+assignment check now refuses it. The exact Phase 12 rollback runs the old API
+only behind a guarded ingress that denies ticket PATCH, customer clarification
+POSTs and takeover; the disposable run passed rollback and reactivation with
+retained receipts, bindings, reservations and the v2 checkpoint head. See [the
+Phase 13 evidence and exact Git checkpoint](phase13-handoff.md) and the
+[runbook](../services/api/README.md).
+
 ### Historical checks
 
 | Test | Result | Interpretation |
@@ -1593,6 +1814,56 @@ Important distinctions:
 - FAILED means incorrect or unauthorized behavior was observed.
 - INCONCLUSIVE means further evidence is required.
 - A passed individual test does not establish that the entire feature is secure.
+
+## Phase 13 — Acceptance gap check for Parts 5–6
+
+The reported final counts were not rerun: 2024 deterministic, 40 opt-in skips,
+557 security, 78 frontend unit, 27 migrations, 14/14 public and 8/8 private
+RLS, 21 host and 6 Docker browser, and exact Phase 12 rollback/Phase 13
+reactivation. Only one core browser workflow lacked direct coverage.
+
+The approved live workflows had already run on disposable infrastructure
+(`services/api/tests/test_phase_13_live.py`):
+`refund_request` pending review with `get_order`/`calculate_refund`, generation
+1 confirmation, then generation 2 saving the USD 50.01 pending decision in
+2 logical calls and 2 HTTP 200 responses (1.740 + 0.964s); takeover fence with
+classification `missing`, no tool, generation 1 cancelled `ticket_changed`, one
+receipt, 1/1 HTTP 200 (0.966s); human return with `order`/`get_order`, the exact
+bound clarification input, generation 2 `nonfinancial`, one receipt, 1/1
+(0.965s); and deterministic restricted finance with zero provider calls, zero
+HTTP requests, `nonfinancial_scope` and no financial write (0.160s). The
+initial semantic failures are preserved: two unsupported fixture wordings
+escalated `verify_facts` with `unsupported_or_incomplete`, one HTTP 200 and zero
+financial writes each at 1.321s and 1.129s; earlier attempts stopped before any
+provider call on a runner argument and a pinned SDK retry type. The classifier
+and prompts were not changed. No rate limit was observed; rate limiting remains
+inconclusive, not a pass.
+
+Cross-operation concurrency is covered by
+`services/api/tests/test_phase_13_cross_operation.py` (13 barrier cases:
+decision/takeover, decision/return on a shared order, same key across tickets,
+one request UUID across both families, demotion/takeover and demotion/return in
+both orders, worker completion/takeover, supersession and supersession rollback)
+plus `test_gate_disablement_is_ordered_with_reservation` in
+`test_phase_13_human_decisions.py`. Each waiter asserts an ungranted
+`pg_locks` entry naming the leader, so a lock timeout cannot pass.
+
+The browser suite lacked a positive plain administrator reply, so
+`apps/web/e2e/phase13.spec.ts` now sends one before the clarification and the
+customer page proves it is visible while the internal note is not; the runner
+asserts the exact message and operation counts. Two focused reruns failed on
+test-harness mistakes only (`?messages=20` is an offset and the second check ran
+on the admin-only notice page), not product defects. The corrected host run
+passed 21. The final-tree `-Mode DockerApi` run passed: frozen restricted
+runtime with direct checkpoint connections, archived replay of a committed
+reply, exact Phase 10 binary serving Phase 11 history, feedback, fresh V2
+retries and ticket replay, 14/14 public and 8/8 private RLS, no residue.
+
+The remaining limitations are unchanged: `escalations_decision_shape` stays
+`NOT VALID` without approved target history; Phase 12 manual acceptance is
+unconfirmed; Phase 13 manual acceptance is pending; no cloud deployment,
+development-database mutation, payment settlement, reservation release, transfer
+or Phase 14 work occurred.
 
 ## 9. Other repository audit findings — Lower priority
 

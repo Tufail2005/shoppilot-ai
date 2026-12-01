@@ -89,13 +89,13 @@ def _service_client():
     return create_client(LOCAL_SUPABASE_URL, LOCAL_SERVICE_ROLE_KEY)
 
 
-def create_user(*, role: str = "customer") -> TempUser:
+def create_user(*, role: str = "customer", password: str = TEMP_PASSWORD) -> TempUser:
     admin = _service_client()
     email = f"sec_probe_{uuid.uuid4().hex}@example.com"
     created = admin.auth.admin.create_user(
         {
             "email": email,
-            "password": TEMP_PASSWORD,
+            "password": password,
             "email_confirm": True,
         }
     )
@@ -113,7 +113,7 @@ def create_user(*, role: str = "customer") -> TempUser:
 
     anon = create_client(LOCAL_SUPABASE_URL, LOCAL_ANON_KEY)
     session = anon.auth.sign_in_with_password(
-        {"email": email, "password": TEMP_PASSWORD}
+        {"email": email, "password": password}
     )
     return TempUser(
         id=user_id,

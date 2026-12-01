@@ -50,6 +50,16 @@ ALLOWED_PAIRS = [
     (old, new) for old, targets in ALLOWED.items() for new in sorted(targets)
 ]
 
+# Phase 13 Part 4 narrows the HTTP surface: the database trigger still accepts
+# the full matrix, but PATCH may not fabricate an escalation or a clarification
+# and may not dismiss an escalated ticket without a review decision.
+API_REFUSED_PAIRS = {
+    ("in_progress", "waiting_customer"),
+    ("in_progress", "escalated"),
+    ("escalated", "open"),
+}
+ALLOWED_PAIRS = [pair for pair in ALLOWED_PAIRS if pair not in API_REFUSED_PAIRS]
+
 FORBIDDEN_PAIRS = [
     (old, new)
     for old in STATUSES
@@ -62,14 +72,15 @@ def _connect():
     return psycopg.connect(ADMIN_DATABASE_URL, connect_timeout=10)
 
 
-def _create_ticket(*, status: str = "open", priority: str = "medium") -> str:
+def _create_ticket(*, status: str = "open", priority: str = "medium", human_owned: bool = False) -> str:
     with _connect() as conn:
         return str(
             conn.execute(
                 "insert into public.tickets "
-                "(customer_id, subject, status, priority) "
-                "values (%s, %s, %s, %s) returning id",
-                (CUSTOMER_ID, f"P696 {uuid.uuid4()}", status, priority),
+                "(customer_id, subject, status, priority, assigned_to_type, assigned_admin_id) "
+                "values (%s, %s, %s, %s, %s, %s) returning id",
+                (CUSTOMER_ID, f"P696 {uuid.uuid4()}", status, priority,
+                 "admin" if human_owned else "ai", TEST_USERS["admin"] if human_owned else None),
             ).fetchone()[0]
         )
 
@@ -139,7 +150,7 @@ def test_patch_schema_rejects_unknown_values(payload):
 def test_allowed_transition_succeeds_and_moves_updated_at(
     admin_client: TestClient, old, new
 ):
-    ticket_id = _create_ticket(status=old)
+    ticket_id = _create_ticket(status=old, human_owned=new == "resolved")
 
     try:
         before = _row(ticket_id)

@@ -31,3 +31,6 @@ class TicketExecutionContext(BaseModel):
     reply_kind: Literal["details", "order", "refund_confirmation"] | None = None
     reviewed_knowledge: bool = Field(default=False, strict=True)
     round: int = Field(ge=0, le=2, strict=True)
+    # Part 4: the persisted successor scope. Ordinary Phase 12 jobs stay
+    # "standard"; return-to-AI generations are restricted to "nonfinancial".
+    work_scope: Literal["standard", "nonfinancial"] = "standard"

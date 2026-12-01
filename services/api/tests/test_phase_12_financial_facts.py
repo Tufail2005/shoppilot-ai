@@ -99,12 +99,13 @@ def test_synthetic_activation_policy_and_current_facts(queue_db):
         assert invalid["eligibility"] == "undetermined" and invalid["facts_revision"] == 4
 
 
-def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID):
+def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID, shared_policy_and_product=None):
     now = admin.execute("select clock_timestamp()").fetchone()[0]
-    admin.execute(
-        "select shoppilot_ticket.enable_synthetic(%s,'Approved fixture')",(os.environ["TEST_STACK_ID"],),
-    )
-    policy = admin.execute("select shoppilot_ticket.publish_policy(%s)", (Jsonb({
+    if shared_policy_and_product is None:
+        admin.execute(
+            "select shoppilot_ticket.enable_synthetic(%s,'Approved fixture')",(os.environ["TEST_STACK_ID"],),
+        )
+        policy = admin.execute("select shoppilot_ticket.publish_policy(%s)", (Jsonb({
             "origin": "synthetic", "version": 1, "currency": "USD", "timezone_name": "UTC",
             "effective_from": (now-timedelta(days=15)).isoformat(),
             "effective_until": (now+timedelta(days=15)).isoformat(),
@@ -112,12 +113,14 @@ def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID):
             "exclude_final_sale": True, "require_condition": True, "require_packaging": True,
             "include_tax": True, "include_shipping": False, "auto_approval_limit": "50.00",
             "approval_ref": "phase-12-synthetic-demo", "approval_digest": "\\x" + "ab" * 32,
-    }),)).fetchone()[0]
+        }),)).fetchone()[0]
+        product = admin.execute(
+            "insert into public.products(sku,name,price) values('P12-USD','Synthetic item',99) returning id"
+        ).fetchone()[0]
+    else:
+        policy, product = shared_policy_and_product
     order = admin.execute(
             "insert into public.orders(customer_id,status) values(%s,'delivered') returning id", (customer_id,),
-    ).fetchone()[0]
-    product = admin.execute(
-            "insert into public.products(sku,name,price) values('P12-USD','Synthetic item',99) returning id"
     ).fetchone()[0]
     admin.execute("insert into public.order_items(order_id,product_id,quantity,price) values(%s,%s,1,%s)",
                   (order,product,Decimal(gross)))

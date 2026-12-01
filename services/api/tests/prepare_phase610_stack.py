@@ -344,14 +344,19 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
         if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (14, 14):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
         if conn.execute("select to_regnamespace('shoppilot_ticket')").fetchone()[0]:
+            private_tables = [
+                "jobs","knowledge_answers","order_facts","refund_decisions","return_policies","synthetic_activation",
+                "ticket_operations",
+            ]
+            if conn.execute("select to_regclass('shoppilot_ticket.escalation_decisions')").fetchone()[0]:
+                private_tables.insert(0, "escalation_decisions")
+                assert conn.execute("select count(*) from shoppilot_ticket.escalation_decisions").fetchone() == (0,)
             assert conn.execute(
                 """
                 select array_agg(relname order by relname),bool_and(relrowsecurity)
                 from pg_class where relnamespace='shoppilot_ticket'::regnamespace and relkind='r'
                 """
-            ).fetchone() == ([
-                "jobs","knowledge_answers","order_facts","refund_decisions","return_policies","synthetic_activation",
-            ], True)
+            ).fetchone() == (private_tables, True)
             for role in ("anon","authenticated","service_role"):
                 assert not conn.execute(
                     "select has_schema_privilege(%s,'shoppilot_ticket','USAGE')", (role,),
@@ -361,7 +366,7 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
                 select count(*) from shoppilot_ticket.jobs
                 """
             ).fetchone() == (0,)
-            print("Phase 12 private tables: 6/6 RLS; no browser or service-role schema access; no job residue.")
+            print(f"Ticket private tables: {len(private_tables)}/{len(private_tables)} RLS; no client schema access or job residue.")
         if conn.execute("SELECT to_regnamespace('shoppilot_checkpoint')").fetchone()[0]:
             assert conn.execute(
                 """
@@ -558,12 +563,384 @@ def phase11_upgrade(conn, stage, path):
     print("Populated Phase 10 upgrade preserved transcript, feedback and logs; verified exact privilege delta.")
 
 
+def check_phase13_schema(conn, *, decisions=False, handoff=False):
+    labels = {row[0] for row in conn.execute(
+        "SELECT unnest(enum_range(null::public.escalation_status))::text"
+    )}
+    expected = {"pending", "approved", "rejected", "superseded", "resolved"}
+    assert labels == (expected | {"acknowledged"} if decisions else expected)
+    definition = conn.execute(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'escalations_admin_queue'"
+    ).fetchone()[0]
+    assert definition.endswith("WHERE (ticket_id IS NOT NULL)")
+    assert "created_at DESC" in definition
+    routines = {
+        "admin_escalation_queue": ["postgres", "shoppilot_api"],
+        "escalation_review_facts": ["postgres", "shoppilot_api"],
+    }
+    if decisions:
+        routines.update({
+            "admin_escalation_decision": ["postgres", "shoppilot_api"],
+            "decide_escalation": ["postgres", "shoppilot_api"],
+            "supersede_stale_escalation": ["postgres"],
+        })
+        assert conn.execute(
+            "select relrowsecurity from pg_class where oid='shoppilot_ticket.escalation_decisions'::regclass"
+        ).fetchone() == (True,)
+        assert not conn.execute(
+            "select has_table_privilege('shoppilot_api','shoppilot_ticket.escalation_decisions',"
+            "'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')"
+        ).fetchone()[0]
+    if handoff:
+        routines.update({
+            "admin_ticket_handoff_state": ["postgres", "shoppilot_api"],
+            "admin_takeover": ["postgres", "shoppilot_api"],
+            "admin_ticket_message": ["postgres", "shoppilot_api"],
+            "admin_return_to_ai": ["postgres", "shoppilot_api"],
+            "admin_ticket_operation": ["postgres", "shoppilot_api"],
+            "ticket_resolution_block": ["postgres", "shoppilot_api"],
+            "ticket_state_marker": ["postgres"],
+            "handoff_request_digest": ["postgres"],
+            "normalize_message_body": ["postgres"],
+            "latest_customer_input": ["postgres"],
+            "inherit_work_scope": ["postgres"],
+            "reject_job_scope_change": ["postgres"],
+            "load_context": ["postgres", "shoppilot_ticket_worker"],
+            "read_return_facts": ["postgres", "shoppilot_ticket_worker"],
+            "complete": ["postgres", "shoppilot_ticket_worker"],
+            "submit_reply": ["postgres", "shoppilot_api"],
+        })
+        assert conn.execute(
+            "select relrowsecurity from pg_class where oid='shoppilot_ticket.ticket_operations'::regclass"
+        ).fetchone() == (True,)
+        assert not conn.execute(
+            "select has_table_privilege('shoppilot_api','shoppilot_ticket.ticket_operations',"
+            "'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')"
+        ).fetchone()[0]
+        assert conn.execute(
+            "select count(*) from shoppilot_ticket.ticket_operations"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "select column_default, is_nullable from information_schema.columns "
+            "where table_schema='shoppilot_ticket' and table_name='jobs' and column_name='work_scope'"
+        ).fetchone() == ("'standard'::text", "NO")
+        for trigger in ("jobs_inherit_work_scope", "jobs_work_scope_immutable"):
+            assert conn.execute(
+                "select tgenabled from pg_trigger where tgrelid='shoppilot_ticket.jobs'::regclass "
+                "and tgname=%s", (trigger,),
+            ).fetchone() == ("O",)
+        assert conn.execute(
+            "select tgenabled from pg_trigger where tgrelid='public.tickets'::regclass "
+            "and tgname='tickets_enforce_human_clarification'"
+        ).fetchone() == ("O",)
+        assert conn.execute(
+            "select pg_get_constraintdef(oid) from pg_constraint "
+            "where conrelid='shoppilot_ticket.jobs'::regclass and conname='jobs_predecessor_shape'"
+        ).fetchone()[0].find("return_to_ai") > 0
+    rows = conn.execute(
+        """
+        SELECT p.proname, p.prosecdef, p.proconfig, pg_get_userbyid(p.proowner),
+               ARRAY(SELECT coalesce(r.rolname, 'PUBLIC')::text
+                     FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+                     LEFT JOIN pg_roles r ON r.oid = a.grantee
+                     WHERE a.privilege_type = 'EXECUTE' ORDER BY r.rolname)
+        FROM pg_proc p WHERE p.pronamespace = 'shoppilot_ticket'::regnamespace
+          AND p.proname=ANY(%s)
+        ORDER BY p.proname
+        """, (list(routines),),
+    ).fetchall()
+    expected = [
+        (name, name not in {"normalize_message_body", "reject_job_scope_change", "handoff_request_digest"},
+         ['search_path=""'], "postgres", routines[name])
+        for name in sorted(routines)
+    ]
+    assert rows == expected, (
+        "unexpected: ", [row for row in rows if row not in expected],
+        "missing: ", [row for row in expected if row not in rows],
+    )
+    assert not conn.execute(
+        "SELECT has_table_privilege('shoppilot_api', 'public.escalations', 'SELECT')"
+    ).fetchone()[0]
+
+
+def phase13_upgrade(conn, stage, path):
+    before = stage == "before-phase13"
+    customer = LEGACY_USERS[0][0]
+    if before:
+        conn.execute("CREATE TYPE pg_temp.escalation_enum_probe AS ENUM ('pending')")
+        with conn.transaction():
+            conn.execute("ALTER TYPE pg_temp.escalation_enum_probe ADD VALUE 'acknowledged'")
+            try:
+                with conn.transaction():
+                    conn.execute("SELECT 'acknowledged'::pg_temp.escalation_enum_probe")
+            except errors.UnsafeNewEnumValueUsage:
+                pass
+            else:
+                raise AssertionError("Expected PostgreSQL to reject same-transaction enum use")
+        assert conn.execute("SELECT 'acknowledged'::pg_temp.escalation_enum_probe").fetchone() == (
+            "acknowledged",
+        )
+        print("PostgreSQL rejects same-transaction enum use and accepts it after commit.")
+    with conn.transaction():
+        if before:
+            order = conn.execute(
+                "INSERT INTO public.orders(customer_id, status, total) "
+                "VALUES (%s, 'delivered', 100.00) RETURNING id", (customer,),
+            ).fetchone()[0]
+            ticket = conn.execute(
+                "INSERT INTO public.tickets(customer_id, order_id, subject, status) "
+                "VALUES (%s, %s, 'Phase 13 upgrade', 'escalated') RETURNING id",
+                (customer, order),
+            ).fetchone()[0]
+            job = conn.execute(
+                "INSERT INTO shoppilot_ticket.jobs(ticket_id, generation, source, "
+                "status, outcome, outcome_digest, completed_at) VALUES "
+                "(%s, 1, 'created', 'succeeded', 'escalated', %s, clock_timestamp()) "
+                "RETURNING id", (ticket, b"\x03" * 32),
+            ).fetchone()[0]
+            escalation = conn.execute(
+                "INSERT INTO public.escalations(ticket_id, ticket_job_id, type, "
+                "proposed_action) VALUES (%s, %s, 'verify_facts', "
+                "'{\"reason\":\"unsupported_or_incomplete\","
+                "\"required_decision\":\"verify_facts\"}'::jsonb) RETURNING id",
+                (ticket, job),
+            ).fetchone()[0]
+        rows = conn.execute(
+            "SELECT to_jsonb(e)::text, to_jsonb(j)::text FROM public.escalations e "
+            "JOIN shoppilot_ticket.jobs j ON j.id = e.ticket_job_id "
+            "WHERE e.ticket_id = (SELECT id FROM public.tickets "
+            "WHERE subject = 'Phase 13 upgrade')"
+        ).fetchall()
+        version_count = conn.execute(
+            "SELECT count(*) FROM supabase_migrations.schema_migrations"
+        ).fetchone()[0]
+        assert version_count == (23 if before else 24)
+        if before:
+            path.write_text(
+                json.dumps({"rows": rows, "escalation": str(escalation)}),
+                encoding="utf-8",
+            )
+            return
+        old = json.loads(path.read_text(encoding="utf-8"))
+        assert [list(row) for row in rows] == old["rows"] and len(rows) == 1
+        facts = conn.execute(
+            "SELECT shoppilot_ticket.escalation_review_facts(%s)", (old["escalation"],)
+        ).fetchone()[0]
+        assert facts["escalation_id"] == old["escalation"]
+        assert facts["scope"] == "ticket" and facts["proposal_is_object"]
+        check_phase13_schema(conn)
+        ticket = conn.execute(
+            "SELECT id, order_id FROM public.tickets WHERE subject = 'Phase 13 upgrade'"
+        ).fetchone()
+        conn.execute("DELETE FROM public.escalations WHERE ticket_id = %s", (ticket[0],))
+        conn.execute("DELETE FROM shoppilot_ticket.jobs WHERE ticket_id = %s", (ticket[0],))
+        conn.execute("DELETE FROM public.tickets WHERE id = %s", (ticket[0],))
+        conn.execute("DELETE FROM public.orders WHERE id = %s", (ticket[1],))
+    print("Populated Phase 12 upgrade preserved the escalation and exposed it through the projection.")
+
+
+def phase13_decisions_upgrade(conn, stage, path):
+    before = stage == "before-phase13-decisions"
+    with conn.transaction():
+        if before:
+            customer = LEGACY_USERS[0][0]
+            order = conn.execute(
+                "insert into public.orders(customer_id,status,total) values (%s,'delivered',100) returning id",
+                (customer,),
+            ).fetchone()[0]
+            ticket = conn.execute(
+                "insert into public.tickets(customer_id,order_id,subject,status) "
+                "values (%s,%s,'Phase 13 decision upgrade','escalated') returning id", (customer, order),
+            ).fetchone()[0]
+            job = conn.execute(
+                "insert into shoppilot_ticket.jobs(ticket_id,generation,source,status,outcome,outcome_digest,completed_at) "
+                "values (%s,1,'created','succeeded','escalated',%s,clock_timestamp()) returning id",
+                (ticket, b"\x09" * 32),
+            ).fetchone()[0]
+            message = conn.execute(
+                "insert into public.ticket_messages(ticket_id,ai_job_id,sender_type,content) "
+                "values (%s,%s,'ai','Upgrade fixture') returning id", (ticket, job),
+            ).fetchone()[0]
+            policy = conn.execute(
+                "insert into shoppilot_ticket.return_policies(origin,version,currency,effective_from,effective_until,"
+                "timezone_name,window_days,eligible_status,scope,exclude_final_sale,require_condition,require_packaging,"
+                "include_tax,include_shipping,auto_approval_limit,approval_ref,approval_digest) values "
+                "('synthetic',1,'USD',now()-interval '2 days',now()+interval '2 days','UTC',30,'delivered','whole_order',"
+                "true,false,false,false,false,100,'upgrade fixture',%s) returning id", (b"\x01" * 32,),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into shoppilot_ticket.order_facts(order_id,revision,origin,source_ref,policy_id,purchased_at) "
+                "values (%s,1,'synthetic','upgrade',%s,now())", (order, policy),
+            )
+            conn.execute(
+                "insert into shoppilot_ticket.refund_decisions(ticket_id,job_id,order_id,facts_revision,policy_id,"
+                "confirmation_message_id,calculated_amount,disposition,reason,reserved_amount) "
+                "values (%s,%s,%s,1,%s,%s,100,'internally_approved','within_limit',100)",
+                (ticket, job, order, policy, message),
+            )
+            conn.execute(
+                "insert into public.escalations(ticket_id,ticket_job_id,type,proposed_action) "
+                "values (%s,%s,'fulfillment_review','{\"required_decision\":\"fulfillment_review\"}')", (ticket, job),
+            )
+            old_job = conn.execute(
+                "insert into shoppilot_ticket.jobs(ticket_id,generation,source,status,outcome,outcome_digest,completed_at) "
+                "values (%s,2,'created','succeeded','escalated',%s,clock_timestamp()) returning id",
+                (ticket, b"\x0c" * 32),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into public.escalations(ticket_id,ticket_job_id,type,status) "
+                "values (%s,%s,'verify_facts','approved')", (ticket, old_job),
+            )
+            conversation = conn.execute(
+                "insert into public.conversations(user_id,title) values (%s,'Phase 13 legacy decision') returning id",
+                (customer,),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into public.escalations(conversation_id,type,status) values (%s,'legacy','resolved')",
+                (conversation,),
+            )
+        row = conn.execute(
+            "select e.id,t.id,j.id,d.id,d.order_id,d.policy_id,d.confirmation_message_id,"
+            "to_jsonb(e)::text,to_jsonb(t)::text,to_jsonb(j)::text,to_jsonb(d)::text "
+            "from public.tickets t join public.escalations e on e.ticket_id=t.id "
+            "join shoppilot_ticket.jobs j on j.id=e.ticket_job_id "
+            "join shoppilot_ticket.refund_decisions d on d.id=e.refund_decision_id "
+            "where t.subject='Phase 13 decision upgrade'"
+        ).fetchone()
+        assert row is not None
+        assert conn.execute("select count(*) from supabase_migrations.schema_migrations").fetchone() == (
+            24 if before else 25,
+        )
+        old_rows = conn.execute(
+            "select e.id,to_jsonb(e)::text,e.ticket_job_id,e.conversation_id from public.escalations e "
+            "left join public.conversations c on c.id=e.conversation_id "
+            "where (e.ticket_id=%s and e.type='verify_facts') or c.title='Phase 13 legacy decision' "
+            "order by e.status",
+            (row[1],),
+        ).fetchall()
+        assert len(old_rows) == 2
+        snapshot = [[str(value) for value in row], [[str(value) for value in old] for old in old_rows]]
+        if before:
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            return
+        assert snapshot == json.loads(path.read_text(encoding="utf-8"))
+        check_phase13_schema(conn, decisions=True)
+        assert escalation_shape_failures(conn) == [("approved", 1)]
+        escalation, ticket, job, decision, order, policy, message = row[:7]
+        facts = conn.execute("select shoppilot_ticket.escalation_review_facts(%s)", (escalation,)).fetchone()[0]
+        assert re.fullmatch(r"[0-9a-f]{64}", facts["fingerprint"])
+        assert facts["decision_disposition"] == "internally_approved"
+        assert conn.execute("select count(*) from shoppilot_ticket.escalation_decisions").fetchone() == (0,)
+        conn.execute("delete from public.escalations where id=%s", (escalation,))
+        for old_id, _, old_job, conversation in old_rows:
+            conn.execute("delete from public.escalations where id=%s", (old_id,))
+            if old_job:
+                conn.execute("delete from shoppilot_ticket.jobs where id=%s", (old_job,))
+            if conversation:
+                conn.execute("delete from public.conversations where id=%s", (conversation,))
+        conn.execute("delete from shoppilot_ticket.refund_decisions where id=%s", (decision,))
+        conn.execute("delete from public.ticket_messages where id=%s", (message,))
+        conn.execute("delete from shoppilot_ticket.jobs where id=%s", (job,))
+        conn.execute("delete from public.tickets where id=%s", (ticket,))
+        for table, trigger, field, value in (
+            ("order_facts", "order_facts_immutable", "order_id", order),
+            ("return_policies", "return_policies_immutable", "id", policy),
+        ):
+            relation = sql.Identifier("shoppilot_ticket", table)
+            conn.execute(sql.SQL("alter table {} disable trigger {}").format(relation, sql.Identifier(trigger)))
+            conn.execute(sql.SQL("delete from {} where {}=%s").format(relation, sql.Identifier(field)), (value,))
+            conn.execute(sql.SQL("alter table {} enable trigger {}").format(relation, sql.Identifier(trigger)))
+        conn.execute("delete from public.orders where id=%s", (order,))
+    print("Populated 24-to-25 upgrade preserved escalation, ticket, job, reservation, legacy resolution "
+          "and one synthetic historical ticket-linked approval without a resolution timestamp.")
+
+
+def phase13_handoff_upgrade(conn, stage, path):
+    before = stage == "before-phase13-handoff"
+    with conn.transaction():
+        if before:
+            customer = LEGACY_USERS[0][0]
+            order = conn.execute(
+                "insert into public.orders(customer_id,status,total) values (%s,'delivered',100) returning id",
+                (customer,),
+            ).fetchone()[0]
+            ticket = conn.execute(
+                "insert into public.tickets(customer_id,order_id,subject,status) "
+                "values (%s,%s,'Phase 13 handoff upgrade','resolved') returning id", (customer, order),
+            ).fetchone()[0]
+            job = conn.execute(
+                "insert into shoppilot_ticket.jobs(ticket_id,generation,source,status,outcome,outcome_digest,completed_at) "
+                "values (%s,1,'created','succeeded','resolved',%s,clock_timestamp()) returning id",
+                (ticket, b"\x0b" * 32),
+            ).fetchone()[0]
+            message = conn.execute(
+                "insert into public.ticket_messages(ticket_id,ai_job_id,sender_type,content) "
+                "values (%s,%s,'ai','Legacy phase twelve answer') returning id", (ticket, job),
+            ).fetchone()[0]
+        row = conn.execute(
+            "select t.id,t.status,t.assigned_to_type,t.order_id,j.id,j.generation,j.source,j.status,"
+            "j.outcome,j.completed_at::text,m.id,m.content "
+            "from public.tickets t join shoppilot_ticket.jobs j on j.ticket_id=t.id "
+            "join public.ticket_messages m on m.ai_job_id=j.id "
+            "where t.subject='Phase 13 handoff upgrade'"
+        ).fetchone()
+        assert row is not None
+        version_count = conn.execute(
+            "select count(*) from supabase_migrations.schema_migrations"
+        ).fetchone()[0]
+        assert version_count == (25 if before else 26)
+        snapshot = [str(value) for value in row]
+        if before:
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            return
+        assert snapshot == json.loads(path.read_text(encoding="utf-8"))
+        check_phase13_schema(conn, decisions=True, handoff=True)
+        assert conn.execute(
+            "select work_scope, return_input_id from shoppilot_ticket.jobs where id=%s", (row[4],)
+        ).fetchone() == ("standard", None)
+        conn.execute("delete from public.ticket_messages where id=%s", (row[10],))
+        conn.execute("delete from shoppilot_ticket.jobs where id=%s", (row[4],))
+        conn.execute("delete from public.tickets where id=%s", (row[0],))
+        conn.execute("delete from public.orders where id=%s", (row[3],))
+    print("Populated 25-to-26 upgrade preserved the legacy job and backfilled standard scope.")
+
+
+def escalation_shape_failures(conn):
+    validated, predicate = conn.execute(
+        "select convalidated, pg_get_expr(conbin,conrelid) from pg_constraint "
+        "where conrelid='public.escalations'::regclass and conname='escalations_decision_shape'"
+    ).fetchone()
+    assert not validated
+    return conn.execute(sql.SQL(
+        "select status::text, count(*) from public.escalations where ({}) is false group by status order by status"
+    ).format(sql.SQL(predicate))).fetchall()
+
+
+def check_final_phase13(conn):
+    migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
+    expected = {path.name.split("_")[0] for path in migrations.glob("*.sql")}
+    actual = {row[0] for row in conn.execute("select version from supabase_migrations.schema_migrations")}
+    assert actual == expected and len(actual) == 27
+    assert escalation_shape_failures(conn) == []
+    assert conn.execute(
+        "select p.prosecdef,p.proconfig,pg_get_userbyid(p.proowner),array("
+        " select coalesce(r.rolname,'PUBLIC') from aclexplode(p.proacl) a "
+        " left join pg_roles r on r.oid=a.grantee where a.privilege_type='EXECUTE' order by r.rolname"
+        ") from pg_proc p where p.oid='shoppilot_ticket.processing_status(uuid,uuid)'::regprocedure"
+    ).fetchone() == (True, ['search_path=""'], "postgres", ["postgres", "shoppilot_api"])
+    print("Phase 13 final schema: 27 versions; processing signature, owner, search path and EXECUTE ACL "
+          "preserved; escalation shape NOT VALID, no remaining violations in this disposable inventory.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
         "before-m4", "before-claims", "after-claims", "after-migrations", "fresh-replay", "check",
         "before-phase8", "after-phase8",
-        "before-phase9", "after-phase9", "before-phase11", "after-phase11",
+        "before-phase9", "after-phase9",
+        "before-phase11", "after-phase11",
+        "before-phase13", "after-phase13", "before-phase13-decisions", "after-phase13-decisions",
+        "before-phase13-handoff", "after-phase13-handoff", "check-final-phase13",
     ))
     parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
@@ -602,6 +979,8 @@ def main():
             assert actual == expected
             check_claim_schema(conn)
             check_phase11_schema(conn)
+            check_phase13_schema(conn, decisions=True, handoff=True)
+            check_final_phase13(conn)
             check_clean_database(conn, audit_count=0)
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:
@@ -616,6 +995,14 @@ def main():
             phase9_upgrade(conn, args.stage, args.snapshot)
         elif args.stage in ("before-phase11", "after-phase11"):
             phase11_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase13", "after-phase13"):
+            phase13_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase13-decisions", "after-phase13-decisions"):
+            phase13_decisions_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase13-handoff", "after-phase13-handoff"):
+            phase13_handoff_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage == "check-final-phase13":
+            check_final_phase13(conn)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "

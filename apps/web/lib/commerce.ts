@@ -34,6 +34,7 @@ export type Ticket = {
   status: TicketStatus;
   priority: TicketPriority;
   assigned_to_type: "ai" | "admin";
+  assigned_admin_id: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -49,6 +50,7 @@ export type TicketProcessing = {
   state: "idle" | "queued" | "processing" | "paused";
   clarification_id: string | null;
   reply_kind: "details" | "order" | "refund_confirmation" | null;
+  human_clarification: { id: string; content: string } | null;
 };
 
 export type TicketReply = {

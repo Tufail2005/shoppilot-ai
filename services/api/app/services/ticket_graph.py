@@ -152,13 +152,19 @@ async def investigate(state: State, runtime: Runtime[Investigation]):
     if issue in ("order", "return_inquiry", "refund_inquiry", "refund_request") and context.order_id:
         evidence = await work.tool("get_order", "SELECT shoppilot_ticket.read_linked_order(%s,%s)")
         if issue != "order":
-            evidence = await work.tool("check_return_policy" if issue == "return_inquiry" else "calculate_refund",
-                                       "SELECT shoppilot_ticket.read_return_facts(%s,%s)")
-            for field in ("amount", "approval_limit"):
-                if evidence[field] is not None:
-                    amount = Decimal(evidence[field])
-                    if not amount.is_finite() or amount < 0 or amount != amount.quantize(Decimal("0.01")):
-                        raise ValueError("Invalid financial projection")
+            # Part 4: a nonfinancial generation never reads or evaluates
+            # private financial facts; the publication boundary refuses the
+            # financial outcome as well.
+            if context.work_scope != "nonfinancial":
+                evidence = await work.tool(
+                    "check_return_policy" if issue == "return_inquiry" else "calculate_refund",
+                    "SELECT shoppilot_ticket.read_return_facts(%s,%s)",
+                )
+                for field in ("amount", "approval_limit"):
+                    if evidence[field] is not None:
+                        amount = Decimal(evidence[field])
+                        if not amount.is_finite() or amount < 0 or amount != amount.quantize(Decimal("0.01")):
+                            raise ValueError("Invalid financial projection")
     elif issue == "product":
         term = re.fullmatch(r"is (.+) in stock", " ".join(question.casefold().strip(" ?.!").split()))
         if term and len(term[1].encode()) <= 200:

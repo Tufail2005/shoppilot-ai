@@ -690,6 +690,162 @@ and clarification. The worker cannot resolve an unanswered remedy request.
 Failed infrastructure processing remains unresolved. Phase 13 owns human
 decisions and continuation.
 
+### Escalation review and human decisions (Phase 13 Parts 1–2)
+
+`GET /admin/escalations` and `GET /admin/escalations/{id}` provide the
+read-only administrator review surface. Authorization reuses
+`require_role("admin")` (JWT subject, profile role read per request, repeated
+inside the read transaction), so client-supplied actors are impossible and a
+committed demotion fails closed. The queue lists ticket-linked rows only,
+newest first, with a closed status/type vocabulary and bounded pagination;
+legacy conversation-linked rows stay detail-readable and non-actionable.
+
+Neither the API role nor the worker can read `public.escalations` or any
+`shoppilot_ticket` table. Two whitelisted `SECURITY DEFINER` functions expose
+only validated projection fields, and deny raw `proposed_action`, claim
+tokens, payment/ledger/source references, model output and customer ids.
+
+`POST /admin/escalations/{id}/approve`, `/reject` and `/acknowledge` take a
+review fingerprint and per-administrator request UUID. Rejection requires a
+private reason. The decision transaction locks the current administrator and
+customer identities and profiles, verifies their roles, and publishes one
+terminal escalation state, an immutable receipt, the customer-visible
+administrator message, and audit events. Ticket status stays `escalated`;
+continuation and takeover remain separate. `resolved` stays legacy/read-only.
+The database rechecks the supplied administrator UUID; trusted FastAPI
+authentication binds it to the verified JWT subject. The SQL principal itself
+does not prove that JWT binding.
+
+The SQL-owned `phase13.v2` SHA-256 fingerprint binds the full proposal and
+current reviewed scope, including ticket ownership without exposing it. The
+decision path compares it under locks and independently verifies eligibility.
+Only a pending refund can be approved; acknowledgement records review of an
+existing internal approval. Rejection remains available when synthetic
+activation is disabled. Only the owner can call the structural supersession
+helper; scheduling and takeover do not yet call it.
+
+### Continuation boundary (Phase 13 Part 3)
+
+A committed human decision is terminal for automated processing. No permitted
+downstream business operation exists for any supported outcome: an approved
+refund stays reserved and `not_settled` because there is no settlement writer;
+a rejected refund must not re-derive the same proposal; an acknowledged
+fulfilment review implies no fulfilment; rejected `verify_facts` and
+`support_remedy` proposals have no new evidence or remedy capability; and
+supersession is not authorization to investigate again. A decision therefore
+creates no job, generation, escalation message or reservation beyond the atomic
+Part 2 publication, and the ticket stays `escalated`.
+
+Native LangGraph interrupt/resume is not used. It could resume deterministic
+nodes, but no supported operation remains, PostgreSQL already holds the durable
+authority and recovery, additional checkpoint state would duplicate that
+authority, and existing worker authorization and financial boundaries would
+need new integration. `schedule_existing` refuses every operation for a decided
+ticket even after an operator forces `escalated -> open`, and neither the API
+role nor the worker holds receipt or supersession access. Any future caller of
+`supersede_stale_escalation` must take the order lock before the ticket lock
+and must be an independently authorized scheduling transaction (Part 4). Ticket
+status alone does not say whether human review is pending; the escalation
+outcome does.
+
+### Human handoff (Phase 13 Part 4)
+
+Part 4 adds administrator takeover, a manual reply/note surface, a bound human
+clarification, and a controlled return to AI. It reuses `assigned_to_type` and
+`assigned_admin_id`; there is no new role, no artificial AI Auth account and no
+client-supplied assignee or actor. `GET /admin/tickets/{id}/handoff-state`
+returns a typed, `no-store` projection (status, assignment, processing state,
+latest generation/outcome, pending review, latest decision, reply/clarification
+eligibility, takeover eligibility, return eligibility and its closed blocked
+reason, and a canonical SHA-256 expected-state marker). The marker binds ticket,
+assignment, latest job, active jobs, pending proposals, newest customer input
+and open financial dispositions; equality is a concurrency check, never
+authorization.
+
+`POST /admin/tickets/{id}/takeover` runs one locked transaction: authorize the
+current administrator, lock identities, order, ticket, evaluate every pending
+proposal against the original locked state, supersede only already-structural
+stale proposals (a still valid proposal refuses the whole takeover), change
+assignment, apply the lifecycle, cancel active AI work through the existing
+Phase 12 guard, persist an immutable receipt and audits. No database lock spans
+provider work. `POST /admin/tickets/{id}/messages` writes a bounded, normalized
+administrator message or internal note for the assigned administrator; a
+customer-visible message may request a reply, which sets
+`tickets.human_clarification_id` to that exact message and moves the ticket to
+`waiting_customer`. Internal notes never enter customer pages, counts, summaries,
+chat context, worker input or RAG, and remain internal after a return to AI.
+
+A customer reply on a human-owned ticket must answer the currently bound
+clarification, is idempotent on its content, writes one customer message and no
+AI job, and transitions `waiting_customer -> open` in the same transaction.
+Financial confirmation and order selection are refused in human mode. PATCH
+allows only the assigned administrator to change a human-owned ticket, never
+targets `escalated`/`waiting_customer`, refuses any change from `escalated`, and
+gates `resolved` on `ticket_resolution_block`, which fails closed on a pending
+financial review, an unsettled approved reservation, an outstanding remedy or
+fulfilment review, and on unverifiable evidence.
+
+`POST /admin/tickets/{id}/return-to-ai` requires current human ownership,
+`open`/`in_progress`, a terminal predecessor, no active job, no valid pending
+proposal, no pending financial review, and an exact committed customer message
+that is both newer than the predecessor and the newest eligible input. A newer
+message is refused rather than substituted. Return schedules exactly one
+`return_to_ai` successor with `work_scope='nonfinancial'`, clears the
+assignment to `ai`, supersedes only structurally stale proposals, preserves
+pending financial records, and writes a receipt plus `ticket.returned_to_ai` and
+`ticket_job.queued` audits. Restricted jobs cannot read private financial facts
+or publish financial outcomes: `read_return_facts` returns null and `complete`
+publishes a nonfinancial escalation. Scope inheritance is monotonic on every
+successor path (`standard+standard -> standard`, `standard+nonfinancial ->
+nonfinancial`, `nonfinancial+standard -> nonfinancial`,
+`nonfinancial+nonfinancial -> nonfinancial`), persisted scope is immutable, and
+a cross-ticket predecessor is rejected.
+
+Receipts live in `shoppilot_ticket.ticket_operations`: historical actor and role
+snapshot, operation, request key, request digest, the checked marker, the
+committed result and linked message/job, with same-ticket relational integrity.
+The table has RLS and zero policies and no runtime grant; only the whitelisted
+functions write it. Historical replay resolves the exact receipt after a current
+administrator reauthorization and never reconstructs a result from live state.
+Identical normalized requests replay, a different body under the same key is
+409, and the same key serializes across tickets. A lost commit acknowledgement
+closes the connection and reconciles the exact receipt in a fresh authorized
+transaction; an unprovable outcome is a sanitized 503 and no mutation is
+retried. Admin-to-admin transfer is deferred: another administrator may read
+the ticket but cannot take over, reply, patch or return it, and a demotion of
+an assigned administrator is refused by the existing guard.
+
+### Administrator support workspace (Phase 13 Part 5)
+
+`/dashboard/escalations` and `/dashboard/tickets` are bounded, current-admin
+Server Component reads. The session proxy refreshes and verifies Auth;
+the layout and page loaders check FastAPI `/me` against the current profile.
+FastAPI independently authorizes every data operation and binds actors to JWT
+subjects. The browser has no application-table connection. The queue takes
+the server's filters and counts; details use the server's actionability and
+expected-state/fingerprint projections. An escalation status does not imply
+processing, assignment, or a pending decision.
+
+The workspace separates customer-visible replies, clarification requests and
+internal notes. Migration `20261201180000_phase_13_customer_clarification.sql`
+extends the existing owner-checked ticket processing function: only an
+unanswered, same-ticket, visible message from the assigned administrator is
+projected as the current human clarification. Phase 12 AI clarification fields
+remain. A human reply clears the binding without scheduling work; explicit
+return starts one nonfinancial successor with the exact customer input. The
+locked ticket PATCH path reserves AI-owned resolution for the worker.
+
+Keyed forms freeze the confirmed request body until commit or a definitive
+refusal. A lost response can be retried with the same key even after approval
+or ownership changes; a stale precondition requires a new confirmation. A
+receipt describes its historical commit, so displays refresh current state.
+Request bodies and private drafts live only in the mounted account/resource
+view. After navigation or a full reload, inspect the authoritative state
+before starting another uncertain operation.
+
+For the effective lock order, release evidence and rollback restriction, see
+[`phase13-handoff.md`](phase13-handoff.md).
+
 Financial activation requires an owner-only synthetic registration in
 PostgreSQL tied to a database marker. Runtime environment variables cannot
 enable it. The approved demonstration uses USD cents, UTC and an inclusive
@@ -698,10 +854,16 @@ or prior return, discounts deducted, tax included and shipping excluded.
 Imported ledgers must certify full coverage within 24 hours; the latest
 revision is authoritative, including a conflict. A calculation is capped by
 the verified settlement less completed refunds and outstanding reservations;
-hypothetical partial allocations are sent to review. The order row serializes
-local decisions with fact import. USD 50.00 inclusive permits a synthetic
-internal reservation, with no settlement writer. Pending proposals reserve
-nothing. There is no verified production money path.
+hypothetical partial allocations are sent to review. The activation table is
+locked in `SHARE` mode before the parent order by human decisions, worker
+financial completion and fact import. Owner deactivation deletes the
+singleton and waits for in-flight financial transactions. The database
+comment is a deployment marker; deactivate before changing it. Order locking
+serializes exact numeric accounting. The Phase 12 worker's USD 50.00 inclusive
+demo threshold still applies. Human approval may reserve the reviewed amount
+above that threshold only if current facts, binding, policy and ledger
+revalidate exactly. Pending proposals reserve nothing; there is no settlement
+writer or verified production money path.
 
 The ticket worker runs from the existing backend codebase.
 

@@ -90,6 +90,16 @@ def test_worker_login_and_effective_privileges(queue_db):
         api_functions = {
             "authorize_creation(uuid, uuid)", "enqueue_initial(uuid, uuid)", "creation_scheduled(uuid, uuid)",
             "processing_status(uuid, uuid)", "submit_reply(uuid, uuid, uuid, uuid, text, uuid, boolean)",
+            "escalation_review_facts(uuid)",
+            "admin_escalation_queue(text, text, integer, integer)",
+            "decide_escalation(uuid, uuid, text, text, uuid, text)",
+            "admin_escalation_decision(uuid, uuid, text, text, uuid, text)",
+            "admin_ticket_handoff_state(uuid, uuid)",
+            "admin_takeover(uuid, uuid, uuid, text, text)",
+            "admin_ticket_message(uuid, uuid, uuid, text, text, text, boolean)",
+            "admin_return_to_ai(uuid, uuid, uuid, text, text, text, uuid)",
+            "admin_ticket_operation(uuid, uuid, text, uuid, text, text, text, boolean, text, text, text, uuid)",
+            "ticket_resolution_block(uuid)",
         }
         routines = conn.execute(
             """
@@ -226,7 +236,10 @@ def test_fenced_publication_and_reply_lineage(queue_db, customer_client):
                 (first["id"], bytes.fromhex(result["digest"])),
             ).fetchone()[0]
             status = customer_client.get(f"/tickets/{ticket}/processing").json()
-            assert status == {"state": "idle", "clarification_id": result["message_id"], "reply_kind": "order"}
+            assert status == {
+                "state": "idle", "clarification_id": result["message_id"], "reply_kind": "order",
+                "human_clarification": None,
+            }
             reply_body = {"client_message_id": str(uuid4()), "in_reply_to_message_id": result["message_id"],
                           "order_id": str(order), "content": "This is the order."}
             competing = reply_body | {"client_message_id": str(uuid4())}

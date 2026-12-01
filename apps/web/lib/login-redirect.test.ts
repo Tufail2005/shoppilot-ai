@@ -38,6 +38,12 @@ describe("login redirect", () => {
 });
 
 describe("post-login destination", () => {
+  it("returns a verified administrator to a safe dashboard deep link", () => {
+    expect(postLoginDestination("admin", "/dashboard/escalations?status=approved")).toBe("/dashboard/escalations?status=approved");
+    expect(postLoginDestination("admin", "/dashboard-other")).toBe("/");
+    expect(postLoginDestination("admin", "//dashboard/escalations")).toBe("/");
+  });
+
   it("sends a verified customer to the requested path", () => {
     expect(postLoginDestination("customer", "/chat?x=1")).toBe("/chat?x=1");
   });

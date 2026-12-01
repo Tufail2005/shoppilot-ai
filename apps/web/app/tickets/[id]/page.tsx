@@ -34,8 +34,8 @@ export default async function TicketPage({ params, searchParams }: PageProps<"/t
               <p className="break-all text-sm">Ticket {ticket.id}</p>
               <p className="whitespace-pre-wrap break-words">{ticket.description ?? "No description provided."}</p>
               <TicketSummary ticket={ticket} />
-              {processing && <TicketProcessingPanel key={`${access.me.id}:${ticket.id}`} accountId={access.me.id}
-                ticketId={ticket.id} initial={processing} />}
+              <TicketProcessingPanel key={`${access.me.id}:${ticket.id}`} accountId={access.me.id}
+                ticketId={ticket.id} initial={processing} />
             </header>
             <section className={commerceCard}>
               <h2 className="text-xl font-semibold">Messages</h2>

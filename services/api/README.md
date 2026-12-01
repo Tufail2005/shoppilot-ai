@@ -208,3 +208,152 @@ business records and V2 chat checkpoints. Do not run the Phase 9 purge.
 After restoring Phase 12, preview and audit explicit enrollment of eligible
 rollback-window tickets with no prior job. Recheck outstanding reservations
 and retained jobs before starting claims.
+
+## Phase 13 support release runbook
+
+### Local startup and migration
+
+For a reviewed local target, quiesce writers and verify the target before
+applying the additive migrations. The disposable verification commands below
+never need access to the development database.
+
+```powershell
+npx.cmd --offline --yes supabase@3.4.0 migration list --local
+npx.cmd --offline --yes supabase@3.4.0 migration up --local
+npx.cmd --offline --yes supabase@3.4.0 migration list --local
+```
+
+Provision role passwords out of band. In the selected local database's
+owner `psql` session, use `\password shoppilot_api` and
+`\password shoppilot_ticket_worker`; do not grant either role additional
+privileges. Set `DATABASE_URL` to the restricted API role on a direct or
+session-mode connection and `TICKET_WORKER_DATABASE_URL` to the restricted
+worker role. Use `.env.example`, `ticket-worker.env.example`, and the web
+README for variable names. Keep all real values in a secret environment or
+ignored files.
+
+Run each service in its own terminal from the repository root:
+
+```powershell
+# API on Windows
+Set-Location services/api
+uv sync --frozen
+uv run --frozen python -c "import asyncio, uvicorn; asyncio.run(uvicorn.Server(uvicorn.Config('app.main:app', port=8000)).serve(), loop_factory=asyncio.SelectorEventLoop)"
+```
+
+```powershell
+# Web
+Set-Location apps/web
+npm run dev
+```
+
+```powershell
+# Worker, only after explicitly enabling it and verifying its independent quota
+Set-Location services/api
+uv run --frozen python -m app.ticket_worker
+```
+
+From the root, the Compose worker alternative is
+`docker compose --profile ticket-worker up --build ticket-worker`. Stop it
+with `docker compose --profile ticket-worker stop ticket-worker`; interrupt a
+foreground worker in its terminal. Wait for work to finish or lease expiry
+and verify there are no live claims before swapping binaries. The operator
+preflight is `SELECT count(*) FROM shoppilot_ticket.jobs WHERE status =
+'running' AND lease_expires_at > clock_timestamp();` in the selected database
+as owner. Do not clear worker tokens or rewrite business records as a drain
+mechanism. The provider-backed worker is disabled by default;
+`TICKET_WORKER_QUOTA_MODE=disposable` only applies to isolated provider tests.
+
+The disposable harness provisions both login roles and creates reviewed
+synthetic policies and facts using the fixtures in
+`tests/test_phase_12_financial_facts.py`. Its owner connection runs
+`SELECT shoppilot_ticket.enable_synthetic(marker, approval)` with the matching
+database comment and a recorded approval reference; the isolated runner sets
+that marker. Disable as owner with
+`DELETE FROM shoppilot_ticket.synthetic_activation WHERE singleton;` and verify
+`SELECT shoppilot_ticket.synthetic_enabled();` is false. Disable before
+changing the marker. This does not release reservations. Keep activation off
+outside a reviewed, designated synthetic database.
+
+### Disposable verification and rollback
+
+Run from the repository root, with a free port offset for each stack. Run
+host web builds serially. All tests leave migrations installed on their
+disposable target until teardown.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify -PortOffset 2621 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh -PortOffset 2701 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -PortOffset 2801 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -PortOffset 2681 -Offline -DockerWeb
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode DockerApi -PortOffset 2901 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Live -PortOffset 2731 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Rollback -PortOffset 2921 -Offline
+```
+
+`Phase13Live` uses the configured Gemini key only for the disposable synthetic
+provider cases; the restricted financial route uses deterministic provider
+output. Rate limits leave that live case inconclusive. Use `-TestPath` to
+repeat only an unresolved case. For example:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Live -PortOffset 2731 -Offline -TestPath 'tests/test_phase_13_live.py::test_phase13_live_acceptance[human-return]'
+```
+
+`Phase13Rollback` exports web and API from
+`c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60`, installs with `npm ci --offline`
+and `uv sync --frozen --offline`, and runs on the populated 27-migration
+schema. Stop Phase 13 writes and new worker claims; fence active processing
+and disable synthetic activation. Switch web first, then API. Keep the
+Phase 12 worker and all operator scheduling tools disabled throughout. The
+old API runs only under a guarded loopback listener in the harness: reads,
+ticket creation/keyed replay, and chat send are allowed; ticket PATCH,
+customer clarification POSTs, and other mutations are denied. Do not expose
+a second unguarded listener. The old worker lacks the exact work-scope
+contract and cannot safely run restricted jobs. Retain receipts, notes,
+clarifications, reservations, scope metadata, and V2 checkpoint history. The
+chat writer compacts to the retained v2 head before each send, so the rollback
+check requires that head, not every earlier checkpoint, to survive.
+
+Reactivate Phase 13 API before web. Verify the current projections, retained
+receipts and ownership, scope and safe job recovery before resuming any
+current worker. Normal Phase 12 creation leaves a queued generation; do
+not enqueue it again. For genuinely unscheduled eligible tickets only,
+preview `uv run --frozen python -m app.ticket_schedule <ticket-uuid>` from
+`services/api`, with `TICKET_DEPLOYMENT_DATABASE_URL` set for the reviewed
+target. Use `--apply` separately after reviewing the result. Historical
+decisions are never automatically reprocessed.
+
+### Manual release acceptance — pending
+
+In an interactive PowerShell terminal, run:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Manual -PortOffset 2861 -Offline
+```
+
+Choose a temporary password at the hidden prompt. The runner prints the
+disposable account names and ticket links. Open administrator and customer
+sessions in separate browser profiles. Prompts pause so the operator can
+record evidence, then print the authoritative database results. Provider
+calls are not needed.
+
+1. **A — Human financial decision.** At the supplied review link, confirm
+   USD 50.01 and approve it. Verify one USD 50.01 internal reservation,
+   `not_settled`, and the customer's administrator message. Record A and B
+   before continuing at the first prompt.
+2. **B — Takeover and conversation.** Take over the supplied handoff ticket.
+   Request clarification and add a separate internal note. As the customer,
+   reply `What is the status of my linked order?` to the bound clarification.
+   Verify no internal note in the customer view, human ownership and one
+   unchanged predecessor job. Continue at the first prompt to print A/B
+   evidence and start the deterministic worker.
+3. **C — Nonfinancial return.** In the administrator workspace, refresh and
+   confirm return with the exact new customer input. Verify one generation 2
+   job with `nonfinancial` scope, a persisted order-status result, and the
+   same historical reservation and `not_settled`. Record C before continuing
+   at the second prompt and letting the disposable stack shut down.
+
+Record operator, date and outcome for A/B/C separately. Automated browser
+verification is not manual acceptance. Phase 12 manual acceptance remains
+unconfirmed.

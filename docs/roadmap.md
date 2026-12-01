@@ -763,7 +763,44 @@ review record without a reservation. Human approval/resume belongs to Phase 13.
 
 ## Phase 13 — Human-in-the-Loop
 
-13.1 interrupt_before / interrupt at the approval node of refund workflow (LangGraph checkpoint holds state)
+**Parts 1–6 implemented; automated release evidence below.** The
+Phase 12 checkpoint `c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60` and its
+recorded evidence remain the baseline; manual acceptance is still
+unconfirmed. Part 1 added migration
+`20261201090000_phase_13_escalation_review.sql` (the `superseded` review
+value, the bounded administrator queue index, and two read-only
+`SECURITY DEFINER` projections granted only to `shoppilot_api`). It added
+`GET /admin/escalations` and `GET /admin/escalations/{id}` with administrator
+authorization, bounded pagination, sanitized projections, a closed derived
+actionability state (`actionable | stale | invalid | terminal | legacy`) and
+a SHA-256 proposal fingerprint. Part 2 adds ticket-linked approval, rejection,
+and acknowledgement with an atomic receipt, visible administrator message,
+and audit. Financial approval revalidates and reserves only eligible synthetic
+amounts; the ticket remains escalated. Part 3 verifies and documents the
+continuation boundary: no automated post-decision continuation exists because
+no permitted downstream business operation exists, and no migration, endpoint,
+graph or grant was added. Part 4 adds migration
+`20261201150000_phase_13_human_handoff.sql`: locked administrator takeover
+(decide-before-takeover, structural supersession only), a manual reply/internal
+note surface with an explicitly bound human clarification, nonfinancial-only
+controlled return to AI with exact input binding and monotonic work-scope
+inheritance, verified resolution gating, default-deny operation receipts, and
+the `GET /admin/tickets/{id}/handoff-state` projection. Part 5 adds the current
+administrator queue and ticket workspace, the owner-checked customer
+clarification projection, and explicit nonfinancial return controls. See
+`docs/phase13-handoff.md` for the contracts and verification evidence.
+
+**Roadmap deviation.** Items 13.1, 13.5 and 13.6 describe a native LangGraph
+`interrupt`/`Command(resume=...)` checkpoint. That mechanism is not
+implemented. A checkpoint could resume deterministic nodes, but no supported
+operation remains after a decision, PostgreSQL already provides the durable
+decision and recovery record, additional checkpoint state would duplicate that
+authority, and the worker authorization and financial boundaries would need
+further integration. Human review and decision persistence are complete;
+automated continuation is intentionally unsupported until a settlement,
+fulfilment or remedy capability exists.
+
+13.1 interrupt_before / interrupt at the approval node of refund workflow (LangGraph checkpoint holds state)
 
 13.2 On interrupt: insert escalations row with proposed_action JSON + conversation link
 
@@ -779,7 +816,26 @@ review record without a reservation. Human approval/resume belongs to Phase 13.
 
 13.8 Add explicit administrator assignment, audited human takeover, and audited return to AI. Serialize takeover, reassignment, and approval/rejection against active worker execution; stale executions must not write outcomes.
 
-13.9 Test full loop end-to-end with a $200 refund
+13.9 Test full loop end-to-end with a $200 refund
+
+Parts 4–5 implement the supported handoff loop: an administrator takes over
+an eligible AI ticket, sends customer-visible replies or internal notes,
+receives the customer's bound clarification reply, and returns the ticket
+to a nonfinancial AI investigation. The release financial check uses exact
+synthetic USD 50.00 / 50.01 boundary cases and one internal reservation; it
+does not exercise real payment settlement. Administrator-to-administrator
+transfer remains deferred. Items 13.1/13.5/13.6 remain the recorded LangGraph
+deviation.
+
+Implementation and release acceptance are recorded separately in
+`docs/phase13-handoff.md`. Part 6 automated release verification passed: 2024
+deterministic and 557 security tests, 21 host and 6 Docker browser checks, 78
+frontend unit tests, clean typecheck/lint, and exact Phase 12 rollback and
+Phase 13 reactivation on the populated 27-migration schema. Phase 12 manual
+acceptance is unconfirmed; Phase 13 manual acceptance is pending. Phase 14
+prerequisites are the current release evidence and a reviewed handoff of the
+existing authorization, privacy, worker scope, and financial boundaries.
+Phase 14 has not started.
 
 ## Phase 14 — Guardrails
 
