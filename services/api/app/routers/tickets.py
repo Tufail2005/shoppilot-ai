@@ -2,7 +2,7 @@ import uuid
 from typing import Annotated
 
 from anyio import CancelScope, create_task_group
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -15,8 +15,11 @@ from app.schemas.tickets import (
     TicketCreateIn,
     TicketListOut,
     TicketMessageListOut,
+    TicketMessageOut,
     TicketOut,
     TicketPatchIn,
+    TicketProcessingOut,
+    TicketReplyIn,
 )
 from app.services import tickets as tickets_service
 from app.services.chat_tools import execute_confirmation
@@ -37,6 +40,9 @@ class TicketRoute(APIRoute):
                     "description": "Enter a description with at most 5,000 characters.",
                     "order_id": "Select a valid related order.",
                     "client_request_id": "Provide a valid ticket request ID.",
+                    "client_message_id": "Provide a valid reply request ID.",
+                    "in_reply_to_message_id": "Select a valid clarification.",
+                    "content": "Enter a valid bounded reply.",
                 }
                 details = []
                 for error in exc.errors():
@@ -188,6 +194,35 @@ async def list_ticket_messages(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/{ticket_id}/processing", response_model=TicketProcessingOut)
+async def processing_status(
+    ticket_id: uuid.UUID, response: Response,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    async with pool.connection(timeout=.5) as conn, conn.cursor() as cursor:
+        await cursor.execute("SET LOCAL statement_timeout = '2s'")
+        await cursor.execute("SET LOCAL lock_timeout = '1s'")
+        return await tickets_service.processing_status(
+            cursor, user_id=uuid.UUID(current_user["id"]), ticket_id=ticket_id,
+        )
+
+
+@router.post("/{ticket_id}/messages", response_model=TicketMessageOut, status_code=201)
+async def reply_to_ticket(
+    ticket_id: uuid.UUID, payload: TicketReplyIn,
+    current_user: Annotated[dict, Depends(get_current_user)],
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    async with pool.connection(timeout=.5) as conn, conn.cursor() as cursor:
+        await cursor.execute("SET LOCAL statement_timeout = '2s'")
+        await cursor.execute("SET LOCAL lock_timeout = '1s'")
+        return await tickets_service.reply(
+            cursor, user_id=uuid.UUID(current_user["id"]), ticket_id=ticket_id,payload=payload,
+        )
 
 
 @router.patch("/{ticket_id}", response_model=TicketOut)

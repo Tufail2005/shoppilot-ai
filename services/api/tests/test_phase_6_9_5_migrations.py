@@ -95,6 +95,8 @@ def _bootstrap(conn: psycopg.Connection) -> None:
         create table auth.users (
             id uuid primary key,
             email text,
+            banned_until timestamptz,
+            deleted_at timestamptz,
             raw_user_meta_data jsonb not null default '{}'::jsonb
         );
 

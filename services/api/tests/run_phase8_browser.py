@@ -18,10 +18,13 @@ import uuid
 
 import httpx
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import AsyncConnectionPool
 import uvicorn
 
 from tests.conftest import ADMIN_DATABASE_URL, _require_isolated_stack, assert_empty_rag_corpus
-from tests.security_support import create_user, delete_user, user_headers
+from tests.security_support import TEMP_PASSWORD, create_user, delete_user, user_headers
 from tests.test_phase_7_chat_integration import _StubEmbedding, _parse_sse
 from tests.test_phase_9_memory import Providers, seed_pairs
 from app.core.rollback_chat_checkpoints import purge
@@ -34,6 +37,7 @@ WEB = Path(__file__).resolve().parents[3] / "apps" / "web"
 PHASE_8_BASELINE = "81ea40ba0001503c0d543825209821fe06b53f98"
 PHASE_9_BASELINE = "7a1a3c52104959cdd5ae729816f756410e0bfd7d"
 PHASE_10_BASELINE = "9280c8b518219ce0f76ccada439fe8543f18f9dc"
+TICKET_BROWSER_CASE = "Phase 12 clarification"
 
 
 def free_port():
@@ -89,6 +93,56 @@ def serve_api(port):
     asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 
 
+async def serve_browser_worker():
+    _require_isolated_stack()
+    from app.repositories.ticket_jobs import WorkerDatabase
+    from app.ticket_worker import TicketWorker
+
+    class OrderClassifier:
+        def generate_memory(self, *_args, **_kwargs):
+            return '{"issue":"order"}'
+
+    async with AsyncConnectionPool(os.environ["TICKET_BROWSER_WORKER_DSN"], min_size=1,
+                                   max_size=2, open=False) as pool:
+        await TicketWorker(WorkerDatabase(pool), OrderClassifier(), None).serve(asyncio.Event())
+
+
+def verify_ticket_browser(playwright, env, output):
+    customer = create_user()
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        try:
+            password = uuid.uuid4().hex
+            conn.execute(sql.SQL("alter role shoppilot_ticket_worker password {}").format(sql.Literal(password)))
+            dsn = make_conninfo(ADMIN_DATABASE_URL, user="shoppilot_ticket_worker", password=password)
+            worker = [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--ticket-browser-worker"]
+            with server(worker, env=env | {"TICKET_BROWSER_WORKER_DSN": dsn}):
+                subprocess.run([*playwright, "--output", output, "-g", TICKET_BROWSER_CASE],
+                               cwd=WEB, check=True, env=env | {"E2E_TICKET_CUSTOMER": json.dumps({
+                                   "id": customer.id, "email": customer.email, "password": TEMP_PASSWORD,
+                               })})
+            jobs = conn.execute(
+                "select j.generation,j.status,j.outcome from shoppilot_ticket.jobs j "
+                "join public.tickets t on t.id=j.ticket_id where t.customer_id=%s order by j.generation",
+                (customer.id,),
+            ).fetchall()
+            assert jobs == [(1, "succeeded", "waiting_customer"), (2, "succeeded", "resolved")]
+        finally:
+            with conn.transaction():
+                tickets = "select id from public.tickets where customer_id=%s"
+                conn.execute(f"delete from public.ticket_messages where ticket_id in ({tickets}) "
+                             "and in_reply_to_message_id is not null", (customer.id,))
+                conn.execute(f"delete from public.ticket_messages where ticket_id in ({tickets})", (customer.id,))
+                jobs = conn.execute(
+                    f"select id from shoppilot_ticket.jobs where ticket_id in ({tickets}) order by generation desc",
+                    (customer.id,),
+                ).fetchall()
+                for (job_id,) in jobs:
+                    conn.execute("delete from shoppilot_ticket.jobs where id=%s", (job_id,))
+                conn.execute(f"delete from public.audit_logs where metadata->>'ticket_id' in "
+                             f"(select id::text from ({tickets}) owned)", (customer.id,))
+            delete_user(customer)
+
+
 def run_browser(docker_web):
     _require_isolated_stack()
     assert_empty_rag_corpus()
@@ -126,7 +180,9 @@ def run_browser(docker_web):
             with server([*next_cli, "start", "--hostname", "127.0.0.1",
                          "--port", str(web_port)], cwd=WEB, env=web_env) as web:
                 wait_for(f"{web_url}/login", web)
-                subprocess.run([*playwright, "--output", "test-results/host"], cwd=WEB, env=env, check=True)
+                subprocess.run([*playwright, "--output", "test-results/host", "--grep-invert", TICKET_BROWSER_CASE],
+                               cwd=WEB, env=env, check=True)
+                verify_ticket_browser(playwright, env, "test-results/host-ticket")
             return
 
         name = f"{env['TEST_STACK_ID']}_web"
@@ -148,6 +204,7 @@ def run_browser(docker_web):
                     wait_for(f"{web_url}/login", web)
                     subprocess.run([*playwright, "--output", "test-results/docker", "auth.spec.ts", "-g",
                                     "survives reload|logout clears|share one auth cookie"], cwd=WEB, env=env, check=True)
+                    verify_ticket_browser(playwright, env, "test-results/docker-ticket")
                 finally:
                     subprocess.run(["docker", "stop", name], check=False)
                     web.wait(timeout=20)
@@ -430,12 +487,142 @@ asyncio.run(uvicorn.Server(uvicorn.Config(app, port=PORT)).serve(), loop_factory
         delete_user(user)
 
 
+def verify_phase11_rollback(api_dir):
+    """Run the exact Phase 11 image on a populated Phase 12 schema."""
+    _require_isolated_stack()
+    baseline = "177acb86d42ebd690aa13d6f7e320008fa95b1c0"
+    customer = create_user()
+    headers = user_headers(customer.access_token)
+    original = {"subject": "Missing item", "client_request_id": str(uuid.uuid4())}
+    during = {"subject": "Order status", "client_request_id": str(uuid.uuid4())}
+    port = free_port()
+    url = f"http://127.0.0.1:{port}"
+    conversation = uuid.uuid4()
+    chat_body = {"message": "Thank you", "client_message_id": str(uuid.uuid4())}
+    ticket = None
+
+    def create(base, payload):
+        response = httpx.post(f"{base}/tickets",headers=headers,json=payload,timeout=10)
+        assert response.status_code == 201
+        return response.json()["id"]
+
+    def chat(base, payload):
+        response = httpx.post(f"{base}/conversations/{conversation}/messages",
+                              headers=headers,json=payload,timeout=15)
+        assert response.status_code == 200 and "event: done" in response.text
+        return dict(_parse_sse(response.text))["assistant_message"]["id"]
+
+    try:
+        with server([sys.executable,"-B","-m","tests.run_phase8_browser","--api",str(port)],
+                    cwd=api_dir,env=os.environ | {"E2E_BASE_URL":"http://127.0.0.1"}) as updated:
+            wait_for(f"{url}/health/db",updated)
+            ticket = create(url,original)
+            chat_id = chat(url,chat_body)
+            with psycopg.connect(ADMIN_DATABASE_URL,connect_timeout=5) as conn:
+                claimed = conn.execute("select shoppilot_ticket.claim(%s)",(uuid.uuid4(),)).fetchone()[0]
+                params = (claimed["id"],claimed["token"])
+                assert conn.execute("select shoppilot_ticket.start(%s,%s)",params).fetchone()[0]
+                outcome = conn.execute(
+                    """select shoppilot_ticket.complete(%s,%s,'{"route":"missing"}')""",params,
+                ).fetchone()[0]
+                assert outcome["status"] == "escalated"
+
+        with tempfile.TemporaryDirectory(prefix="shoppilot_phase12_rollback_") as exported:
+            archive = subprocess.check_output(["git","archive",baseline,"services/api"],cwd=api_dir.parents[1])
+            with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+                source.extractall(exported,filter="data")
+            with docker_api(Path(exported)/"services"/"api") as old_url:
+                assert create(old_url,original) == ticket
+                late = create(old_url,during)
+                assert create(old_url,during) == late
+                assert chat(old_url,chat_body) == chat_id
+                assert chat(old_url,chat_body | {"client_message_id":str(uuid.uuid4())}) != chat_id
+                history = httpx.get(f"{old_url}/tickets/{ticket}/messages",headers=headers,timeout=10)
+                assert history.status_code == 200 and history.json()["items"][0]["id"] == outcome["message_id"]
+
+        with psycopg.connect(ADMIN_DATABASE_URL,connect_timeout=5) as conn:
+            assert conn.execute("select count(*) from public.escalations where id=%s",
+                                (outcome["escalation_id"],)).fetchone() == (1,)
+            assert conn.execute("select count(*) from shoppilot_ticket.jobs where ticket_id=%s",(late,)).fetchone() == (0,)
+            assert conn.execute("select shoppilot_ticket.schedule_existing(%s,'historical',null)",(late,)).fetchone() == (
+                "eligible",
+            )
+            assert conn.execute(
+                "select shoppilot_ticket.schedule_existing(%s,'historical',null,false)",(late,),
+            ).fetchone() == ("scheduled",)
+            claimed = conn.execute("select shoppilot_ticket.claim(%s)",(uuid.uuid4(),)).fetchone()[0]
+            assert claimed["id"] != outcome["job_id"]
+        print(f"Exact Phase 11 Docker binary ({baseline}) retained chat, AI ticket messages and review, then re-enrolled the rollback ticket.")
+    finally:
+        with psycopg.connect(ADMIN_DATABASE_URL,connect_timeout=5) as conn:
+            conn.execute("delete from public.escalations where ticket_id=%s",(ticket,))
+            conn.execute("delete from public.ticket_messages where ticket_id=%s",(ticket,))
+            conn.execute("delete from shoppilot_ticket.jobs where ticket_id in "
+                         "(select id from public.tickets where customer_id=%s)",(customer.id,))
+            conn.execute("delete from public.audit_logs where metadata->>'ticket_id' in "
+                         "(select id::text from public.tickets where customer_id=%s)",(customer.id,))
+        delete_user(customer)
+
+
+def verify_phase11_financial_retention(api_dir):
+    """Verify retained synthetic business records across the exact Phase 11 binary."""
+    _require_isolated_stack()
+    from tests.test_phase_12_financial_facts import (
+        complete_refund, confirm_refund, enqueue_refund_ticket, refund_claim, seed_current_order,
+    )
+
+    baseline = "177acb86d42ebd690aa13d6f7e320008fa95b1c0"
+    customer = create_user()
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True, connect_timeout=5) as conn:
+        order, _, policy, _ = seed_current_order(conn, "50.00", customer_id=customer.id)
+        ticket = enqueue_refund_ticket(conn, order, "I request a full refund for my linked order", customer_id=customer.id)
+        prompt = complete_refund(conn, refund_claim(conn))
+        confirm_refund(conn, ticket, prompt["message_id"], customer_id=customer.id)
+        outcome = complete_refund(conn, refund_claim(conn))
+
+        def retained():
+            return conn.execute(
+                """
+                select to_jsonb(r),to_jsonb(e),to_jsonb(p),to_jsonb(m),to_jsonb(j),
+                       (select count(*) from public.audit_logs a where a.metadata->>'job_id'=j.id::text)
+                from shoppilot_ticket.refund_decisions r
+                join public.escalations e on e.refund_decision_id=r.id
+                join shoppilot_ticket.return_policies p on p.id=r.policy_id
+                join public.ticket_messages m on m.ai_job_id=r.job_id
+                join shoppilot_ticket.jobs j on j.id=r.job_id
+                where r.id=%s and r.ticket_id=%s and p.id=%s and r.reserved_amount=50
+                  and r.disposition='internally_approved' and r.settlement='not_settled'
+                """,(outcome["refund_decision_id"],ticket,policy),
+            ).fetchone()
+
+        before = retained()
+        assert before is not None
+        with tempfile.TemporaryDirectory(prefix="shoppilot_phase12_financial_rollback_") as exported:
+            archive = subprocess.check_output(["git","archive",baseline,"services/api"],cwd=api_dir.parents[1])
+            with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+                source.extractall(exported,filter="data")
+            with docker_api(Path(exported)/"services"/"api") as old_url:
+                headers = user_headers(customer.access_token)
+                detail = httpx.get(f"{old_url}/tickets/{ticket}",headers=headers,timeout=10)
+                assert detail.status_code == 200 and detail.json()["status"] == "escalated"
+                history = httpx.get(f"{old_url}/tickets/{ticket}/messages",headers=headers,timeout=10)
+                assert history.status_code == 200
+                assert any(message["id"]==outcome["message_id"] and "No refund was issued." in message["content"]
+                           for message in history.json()["items"])
+                assert retained() == before
+        assert retained() == before
+    print(f"Exact Phase 11 Docker binary ({baseline}) preserved the synthetic reservation, decision, policy, escalation, message, job and audits.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--api", type=int)
     parser.add_argument("--docker-web", action="store_true")
     parser.add_argument("--docker-api", action="store_true")
     parser.add_argument("--phase9-rollback", action="store_true")
+    parser.add_argument("--phase11-rollback", action="store_true")
+    parser.add_argument("--phase11-financial-retention", action="store_true")
+    parser.add_argument("--ticket-browser-worker", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
@@ -444,5 +631,11 @@ if __name__ == "__main__":
     elif args.phase9_rollback:
         _require_isolated_stack()
         verify_phase9_rollback(Path(__file__).resolve().parents[1])
+    elif args.phase11_rollback:
+        verify_phase11_rollback(Path(__file__).resolve().parents[1])
+    elif args.phase11_financial_retention:
+        verify_phase11_financial_retention(Path(__file__).resolve().parents[1])
+    elif args.ticket_browser_worker:
+        asyncio.run(serve_browser_worker(), loop_factory=asyncio.SelectorEventLoop)
     else:
         run_browser(args.docker_web)

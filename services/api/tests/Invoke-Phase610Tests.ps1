@@ -1,13 +1,14 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
     [switch]$Offline,
     [string[]]$TestPath = @(),
     [switch]$DockerWeb,
-    [switch]$ToolRecheck
+    [switch]$ToolRecheck,
+    [switch]$TicketKnowledgeOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,7 +37,7 @@ $envKeys = @(
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
     'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE', 'TOOLS_LIVE',
-    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING'
+    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -56,6 +57,9 @@ function Invoke-IsolatedSupabase {
         if ($args[0] -eq 'start') {
             $output | Select-String -Pattern 'failed to (start|create|pull)|Error response from daemon' |
                 ForEach-Object { Write-Host ($_.Line -replace 'postgres(?:ql)?://\S+', '[redacted DSN]') }
+        }
+        if ($args[0] -eq 'migration') {
+            $output | ForEach-Object { Write-Host ($_ -replace 'postgres(?:ql)?://\S+', '[redacted DSN]') }
         }
         throw "Disposable Supabase command failed with exit code $LASTEXITCODE."
     }
@@ -106,6 +110,7 @@ try {
     $env:KB_LIVE_GEMINI = '0'
     $env:MEMORY_LIVE = '0'
     $env:AGENT_LIVE = '0'
+    $env:TICKET_LIVE = '0'
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -164,6 +169,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$phase11") -Destination $scratchMigrations
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep after-phase11 --snapshot $toolsSnapshot
+    foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase11 })) {
+        Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+    }
 
     Push-Location -LiteralPath $apiDir
     try {
@@ -180,6 +189,19 @@ try {
         }
         if ($Mode -eq 'DockerApi') {
             Invoke-TestPython -B -m tests.run_phase8_browser --docker-api
+        }
+        if ($Mode -eq 'TicketRollback') {
+            Invoke-TestPython -B -m tests.run_phase8_browser --phase11-rollback
+        }
+        if ($Mode -eq 'TicketRollbackFinancial') {
+            Invoke-TestPython -B -m tests.run_phase8_browser --phase11-financial-retention
+            return  # Retain the synthetic financial records until the entire disposable stack is discarded.
+        }
+        if ($Mode -eq 'TicketLive') {
+            $env:TICKET_LIVE = '1'
+            $env:TICKET_LIVE_KNOWLEDGE_ONLY = if ($TicketKnowledgeOnly) { '1' } else { '0' }
+            Invoke-TestPython @pytest -s 'tests/test_phase_12_live.py'
+            return  # This mode owns synthetic authoritative records; discard the entire stack in finally.
         }
         if ($Mode -in @('MemoryLive', 'AgentLive', 'ToolsLive')) {
             $env:RAG_ACCEPTANCE = '1'
@@ -216,7 +238,8 @@ try {
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
                 'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
-                'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py', 'tests/test_phase_11_postgres.py'
+                'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py', 'tests/test_phase_11_postgres.py',
+                'tests/test_phase_12_queue.py', 'tests/test_phase_12_financial_facts.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

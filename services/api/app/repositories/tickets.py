@@ -169,9 +169,10 @@ async def create_ticket(
             status,
             priority,
             client_request_id,
-            creation_fingerprint
+            creation_fingerprint,
+            ai_scheduling_required
         )
-        VALUES (%s, %s, %s, %s, 'open', 'medium', %s, %s)
+        VALUES (%s, %s, %s, %s, 'open', 'medium', %s, %s, true)
         ON CONFLICT (customer_id, client_request_id)
         WHERE client_request_id IS NOT NULL DO NOTHING
         RETURNING {_TICKET_COLUMNS}

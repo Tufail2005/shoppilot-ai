@@ -29,6 +29,42 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     for (const user of users.splice(0)) await deleteCommerceUser(user);
   });
 
+  test("Phase 12 clarification retries a committed reply and resolves using the selected owned order", async ({ page }) => {
+    test.skip(!process.env.E2E_TICKET_CUSTOMER, "Run with the disposable ticket worker.");
+    const owner: TestUser = JSON.parse(process.env.E2E_TICKET_CUSTOMER!);
+    const owned = await order(owner, "shipped");
+    const foreign = await order(await customer());
+
+    await visit(page, "/tickets/new", owner);
+    await page.getByLabel("Subject").fill("Where is my order?");
+    await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+    await expect(page.getByText("Please select the order you want me to check.")).toBeVisible();
+    const picker = page.getByLabel("Related order");
+    await expect(picker.locator(`option[value="${owned.id}"]`)).toHaveCount(1);
+    await expect(picker.locator(`option[value="${foreign.id}"]`)).toHaveCount(0);
+    await picker.selectOption(owned.id);
+    await page.getByLabel("Your reply").fill("Please check this order.");
+
+    const attempts: unknown[] = [];
+    await page.route("**/tickets/*/messages", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length !== 1) return route.continue();
+      const committed = await route.fetch({ maxRetries: 0 });
+      expect(committed.status()).toBe(201);
+      await route.abort("connectionreset");
+    });
+    await page.getByRole("button", { name: "Send reply" }).click();
+    await page.getByRole("button", { name: "Retry reply" }).click();
+    await expect(page.getByText("Your linked order status is: shipped.")).toHaveCount(1);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
+    await page.reload();
+    await expect(page.getByText("Please check this order.", { exact: true })).toHaveCount(1);
+    await expect(page.getByText("Your linked order status is: shipped.")).toHaveCount(1);
+    await expect(page.getByText("Resolved", { exact: true })).toBeVisible();
+  });
+
   test("a follow-up uses committed conversation memory after reload", async ({ page }) => {
     const owner = await customer();
     const owned = await order(owner);

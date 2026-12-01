@@ -106,6 +106,13 @@ class TicketMessageOut(BaseModel):
     content: str
     is_internal: bool
     created_at: datetime
+    citations: list["TicketCitation"] | None = None
+
+
+class TicketCitation(BaseModel):
+    document_id: uuid.UUID
+    chunk_id: uuid.UUID
+    document_title: str = Field(max_length=200)
 
 
 class TicketMessageListOut(BaseModel):
@@ -113,3 +120,27 @@ class TicketMessageListOut(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class TicketReplyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_message_id: uuid.UUID
+    in_reply_to_message_id: uuid.UUID
+    content: str
+    order_id: uuid.UUID | None = None
+    confirm_whole_refund: bool = Field(default=False, strict=True)
+
+    @field_validator("content")
+    @classmethod
+    def normalize_content(cls, value: str) -> str:
+        value = validate_ticket_text(value.strip())
+        if not 1 <= len(value.encode("utf-8")) <= 3200:
+            raise ValueError("Enter a reply of at most 3,200 UTF-8 bytes.")
+        return value
+
+
+class TicketProcessingOut(BaseModel):
+    state: Literal["idle", "queued", "processing", "paused"]
+    clarification_id: uuid.UUID | None
+    reply_kind: Literal["details", "order", "refund_confirmation"] | None

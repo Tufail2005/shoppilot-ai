@@ -1,0 +1,301 @@
+"""Dedicated Phase 12 worker. The default entry point never starts providers."""
+
+import asyncio
+import logging
+import math
+import os
+import random
+import signal
+import sys
+import time
+from collections import Counter, deque
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+from google import genai
+from google.genai import types
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+from app.core.provider_concurrency import ProviderBusyError, ProviderLimiters
+from app.core.provider_retry import SDK_RETRY_ATTEMPTS_DISABLED, RetryPolicy, provider_failure_kind, retry_after_seconds
+from app.repositories.ticket_jobs import WorkerDatabase
+from app.services.embeddings import EmbeddingError, GeminiEmbeddingProvider
+from app.services.generation import GenerationError, GeminiGenerationProvider
+from app.services.ticket_context import TicketClaim
+from app.services.ticket_graph import Investigation, LostClaim, compile_graph
+
+logger = logging.getLogger("shoppilot.ticket_worker")
+
+
+class WorkerQuota:
+    def __init__(self, daily_limit):
+        self.daily_limit = daily_limit
+        self.recent = {"generation": deque(), "embedding": deque()}
+        self.cooldown_until = 0.0
+
+    def permits(self, generation=2, embedding=1):
+        now = asyncio.get_running_loop().time()
+        for calls in self.recent.values():
+            while calls and calls[0] <= now-86400:
+                calls.popleft()
+        if now < self.cooldown_until or sum(map(len, self.recent.values()))+generation+embedding > self.daily_limit:
+            return False
+        return all(
+            sum(call > now-60 for call in self.recent[resource])+required <= cap
+            for resource, required, cap in (("generation", generation, 6), ("embedding", embedding, 3))
+        )
+
+    def admit(self, resource):
+        if not self.permits(generation=int(resource == "generation"), embedding=int(resource == "embedding")):
+            raise ProviderBusyError("worker_quota")
+        self.recent[resource].append(asyncio.get_running_loop().time())
+
+
+class TicketWorker:
+    def __init__(self, database, generation, embedding, quota=None, health_path=None):
+        self.database = database
+        self.generation = generation
+        self.embedding = embedding
+        self.quota = quota
+        self.health_path = health_path
+        self.counts = Counter()
+        self.max_queue_milliseconds = 0
+        self.instance_id = uuid4()
+        self.graph = compile_graph()
+        self.limiters = ProviderLimiters(
+            embedding_limit=1, generation_limit=1, rag_wait_seconds=1, ingestion_wait_seconds=1,
+        )
+
+    async def heartbeat(self, claim, task):
+        while not task.done():
+            await asyncio.sleep(5)
+            try:
+                valid = await self.database.call("SELECT shoppilot_ticket.heartbeat(%s,%s)", claim.id, claim.token)
+            except (psycopg.Error, PoolTimeout):
+                continue
+            if not valid:
+                task.cancel()
+                return
+
+    async def release(self, claim, reason, hint=None):
+        delay = None
+        if reason != "internal_error":
+            base = 10 if claim.attempt == 1 else 20
+            delay = math.ceil(max(base * (1+random.random()/4), hint or 0))
+            if delay > 900:
+                delay = None
+        try:
+            applied = await self.database.call(
+                "SELECT shoppilot_ticket.release_job(%s,%s,%s,%s)", claim.id, claim.token, reason, delay,
+            )
+            if applied:
+                self.counts[reason] += 1
+            else:
+                self.counts["stale_fence"] += 1
+        except (psycopg.Error, PoolTimeout):
+            pass  # The durable lease remains recoverable.
+
+    async def investigate(self, claim):
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        try:
+            async with asyncio.timeout_at(start+32):
+                valid = await self.database.call("SELECT shoppilot_ticket.start(%s,%s)", claim.id, claim.token)
+                if not valid:
+                    return
+                work = Investigation(self.database, claim, self.generation, self.embedding,
+                                     self.limiters, start+32, admit=self.quota.admit if self.quota else None)
+                state = await self.graph.ainvoke({}, context=work)
+        except LostClaim:
+            return
+        except TimeoutError:
+            await self.release(claim, "deadline_exceeded")
+            return
+        except ProviderBusyError:
+            await self.release(claim, "provider_capacity")
+            return
+        except (GenerationError, EmbeddingError) as exc:
+            kind = provider_failure_kind(exc)
+            hint = retry_after_seconds(exc)
+            if kind == "rate_limited":
+                if self.quota is not None:
+                    self.quota.cooldown_until = loop.time()+min(900,max(10,hint or 0))
+                await self.release(claim, "provider_rate_limit", hint)
+            elif kind in ("provider_transport","transient","timeout"):
+                await self.release(claim, "provider_transport", hint)
+            else:
+                await self.release(claim, "internal_error")
+            return
+        except (psycopg.Error, PoolTimeout):
+            await self.release(claim, "database_unavailable")
+            return
+        except Exception:
+            logger.error("Ticket investigation failed")
+            await self.release(claim, "internal_error")
+            return
+
+        digest = None
+
+        def capture(result):
+            nonlocal digest
+            if result and "digest" in result:
+                digest = bytes.fromhex(result["digest"])
+
+        try:
+            async with asyncio.timeout_at(min(start+36,loop.time()+4)):
+                result = await self.database.call(
+                    "SELECT shoppilot_ticket.complete(%s,%s,%s)", claim.id, claim.token,
+                    Jsonb(state["candidate"].model_dump(mode="json")), before_commit=capture,
+                )
+        except (TimeoutError, psycopg.Error, PoolTimeout):
+            if digest is not None:
+                try:
+                    async with asyncio.timeout_at(min(start+38,loop.time()+2)):
+                        confirmed = await self.database.call(
+                            "SELECT shoppilot_ticket.receipt(%s,%s::smallint,%s)", claim.id, claim.attempt, digest,
+                        )
+                        if confirmed:
+                            logger.info("Ticket outcome commit confirmed")
+                except (TimeoutError, psycopg.Error, PoolTimeout):
+                    logger.info("Ticket outcome acknowledgement uncertain")
+            # A lost write acknowledgement never causes an immediate re-write.
+            return
+        if result and result.get("error") == "evidence_changed":
+            await self.release(claim, "evidence_changed")
+        elif result and result.get("error"):
+            await self.release(claim, "internal_error")
+        elif result:
+            self.counts["completed"] += 1
+            if result["status"] in ("resolved","escalated","waiting_customer"):
+                self.counts[result["status"]] += 1
+            if result["refund_decision_id"] is not None:
+                self.counts["refund_decision"] += 1
+            logger.info("Ticket outcome committed: %s", result["status"])
+
+    async def once(self):
+        job = await self.database.call("SELECT shoppilot_ticket.claim(%s)", self.instance_id)
+        if job is None:
+            return False
+        claim = TicketClaim.model_validate(job)
+        self.counts["claimed"] += 1
+        self.max_queue_milliseconds = max(self.max_queue_milliseconds,claim.queue_milliseconds)
+        attempt = asyncio.create_task(self.investigate(claim))
+        renewal = asyncio.create_task(self.heartbeat(claim, attempt))
+        try:
+            await attempt
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+        finally:
+            renewal.cancel()
+            await asyncio.gather(renewal, return_exceptions=True)
+        return True
+
+    async def serve(self, stop):
+        next_sweep = 0.0
+        next_snapshot = asyncio.get_running_loop().time()+60
+        delay = 1.0
+        try:
+            while not stop.is_set():
+                try:
+                    now = asyncio.get_running_loop().time()
+                    if now >= next_sweep:
+                        self.counts["recovered"] += await self.database.call(
+                            "SELECT shoppilot_ticket.recover_expired(25::smallint)"
+                        )
+                        next_sweep = now+5
+                        if self.health_path is not None:
+                            self.health_path.touch()
+                    if now >= next_snapshot:
+                        logger.info("Ticket worker process metrics: counts=%s max_queue_ms=%d",
+                                    dict(self.counts),self.max_queue_milliseconds)
+                        next_snapshot = now+60
+                    if not stop.is_set() and (self.quota is None or self.quota.permits()) and await self.once():
+                        continue
+                    delay = 1.0+random.random()/4
+                except (psycopg.Error, PoolTimeout):
+                    delay = min(10,delay*2)
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=delay)
+                except TimeoutError:
+                    pass
+        finally:
+            await self.limiters.aclose()
+
+
+async def run():
+    if os.getenv("TICKET_WORKER_ENABLED") != "1":
+        logger.info("Ticket worker disabled")
+        return
+    mode = os.getenv("TICKET_WORKER_QUOTA_MODE")
+    secret = os.getenv("TICKET_GEMINI_API_KEY")
+    dsn = os.getenv("TICKET_WORKER_DATABASE_URL")
+    if mode not in ("independent","disposable") or not secret or not dsn:
+        raise RuntimeError("Ticket worker requires a restricted database and approved quota allocation")
+    daily = int(os.environ["TICKET_WORKER_DAILY_HTTP_LIMIT"])
+    if not 3 <= daily <= 100000:
+        raise RuntimeError("Invalid worker HTTP quota")
+    async with AsyncConnectionPool(dsn, min_size=1, max_size=2, timeout=.5, max_waiting=4,
+                                   kwargs={"connect_timeout": 5}, open=False) as pool:
+        await pool.wait(timeout=10)
+        db = WorkerDatabase(pool)
+        status = await db.call(
+            "SELECT jsonb_build_object('role',current_user,'marker',shobj_description(oid,'pg_database'),"
+            "'ready',to_regprocedure('shoppilot_ticket.complete(uuid,uuid,jsonb)') IS NOT NULL) "
+            "FROM pg_database WHERE datname=current_database()"
+        )
+        if status["role"] != "shoppilot_ticket_worker" or not status["ready"]:
+            raise RuntimeError("Restricted worker database or migration unavailable")
+        if mode == "disposable" and not (status["marker"] or "").startswith("shoppilot_phase610_"):
+            raise RuntimeError("Disposable provider workload requires a disposable database")
+        client = genai.Client(api_key=secret, http_options=types.HttpOptions(
+            retry_options=types.HttpRetryOptions(attempts=SDK_RETRY_ATTEMPTS_DISABLED),
+        ))
+        worker = None
+        try:
+            policy = RetryPolicy(max_attempts=1)
+            generation = GeminiGenerationProvider(client, model=os.getenv("TICKET_GEMINI_GENERATION_MODEL",
+                "gemini-3.5-flash-lite"), timeout_seconds=10, retry_policy=policy)
+            embedding = GeminiEmbeddingProvider(client, timeout_seconds=6, retry_policy=policy)
+            health_path = os.getenv("TICKET_WORKER_HEALTH_PATH")
+            worker = TicketWorker(db,generation,embedding,WorkerQuota(daily),Path(health_path) if health_path else None)
+            stop = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for signum in (signal.SIGINT,signal.SIGTERM):
+                signal.signal(signum,lambda *_: loop.call_soon_threadsafe(stop.set))
+            task = asyncio.create_task(worker.serve(stop))
+            stopping = asyncio.create_task(stop.wait())
+            try:
+                await asyncio.wait((task,stopping),return_when=asyncio.FIRST_COMPLETED)
+                try:
+                    await asyncio.wait_for(task, timeout=15)
+                except TimeoutError:
+                    logger.info("Ticket worker shutdown grace elapsed")
+            finally:
+                stopping.cancel()
+                await asyncio.gather(stopping,return_exceptions=True)
+        finally:
+            if worker is None or not worker.limiters._inflight:
+                client.close()
+
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    if sys.argv[1:] == ["--health-check"]:
+        try:
+            elapsed = time.time()-Path(os.environ["TICKET_WORKER_HEALTH_PATH"]).stat().st_mtime
+        except (KeyError,OSError):
+            return 1
+        return int(not 0 <= elapsed <= 50)
+    try:
+        asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
+    except (KeyError, ValueError, RuntimeError, psycopg.Error, PoolTimeout):
+        logger.error("Ticket worker could not start")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

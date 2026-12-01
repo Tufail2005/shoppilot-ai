@@ -109,3 +109,12 @@ same request key and content. Chat can discuss general return policy, but
 cannot establish eligibility for an individual order or determine, approve,
 or issue a refund. Historical order totals and merchandise subtotals are
 informational.
+
+### Phase 12 ticket interaction
+
+Ticket detail can show an actual queued, processing or paused state and
+persisted AI responses. Status refresh is bounded; use **Refresh ticket** to
+continue after polling stops. Customer replies are offered only for the
+current clarification, with an owned order picker when requested. Retry an
+uncertain reply from the same form to preserve its request ID. A synthetic
+internal refund approval does not mean money was paid.

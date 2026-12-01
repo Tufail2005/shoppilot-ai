@@ -343,6 +343,25 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
         print(f"Disposable documents/chunks/objects/audit rows/orphans/conversations/messages/feedback: {counts}. RLS: {rls}.")
         if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (14, 14):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
+        if conn.execute("select to_regnamespace('shoppilot_ticket')").fetchone()[0]:
+            assert conn.execute(
+                """
+                select array_agg(relname order by relname),bool_and(relrowsecurity)
+                from pg_class where relnamespace='shoppilot_ticket'::regnamespace and relkind='r'
+                """
+            ).fetchone() == ([
+                "jobs","knowledge_answers","order_facts","refund_decisions","return_policies","synthetic_activation",
+            ], True)
+            for role in ("anon","authenticated","service_role"):
+                assert not conn.execute(
+                    "select has_schema_privilege(%s,'shoppilot_ticket','USAGE')", (role,),
+                ).fetchone()[0]
+            assert conn.execute(
+                """
+                select count(*) from shoppilot_ticket.jobs
+                """
+            ).fetchone() == (0,)
+            print("Phase 12 private tables: 6/6 RLS; no browser or service-role schema access; no job residue.")
         if conn.execute("SELECT to_regnamespace('shoppilot_checkpoint')").fetchone()[0]:
             assert conn.execute(
                 """

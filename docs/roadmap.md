@@ -119,15 +119,16 @@ Completed:
 - Phase 8 — Customer orders and tickets, with display-only order context and customer-confirmed ticket creation.
 - Phase 9 — Verified conversation memory, private checkpoints, and corrected topic corroboration.
 - Phase 10 — Agent core at `9280c8b518219ce0f76ccada439fe8543f18f9dc`. Automated and controlled live evidence accepted (including the corrected policy follow-up); manual acceptance remains unconfirmed and its repetition is not a Phase 11 prerequisite.
+- Phase 11 — Typed customer tools and deterministic business execution (complete).
 
 ## Current target:
 
-Phase 11 — Typed customer tools and deterministic business execution
+Phase 12 — Multi-step Workflows
 
 
 ## Next target:
 
-Phase 12 — Multi-step workflows, after Phase 11 acceptance and the prerequisites below
+Phase 13 — Human-in-the-Loop
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -362,7 +363,7 @@ Add provider concurrency limits, bounded retries, and predictable HTTP errors.
 6.8 — Observability (complete)
 Add structured logs and latency/error metrics. Shipped: request-ID correlation middleware, `LOG_FORMAT` text/JSON structured logging, the in-process `ProviderMetrics` registry (16 series: provider admission/caller/worker/retry, RAG request, ingestion pipeline + failure stage, document lifecycle), best-effort instrumentation of retries/concurrency/RAG/ingestion/lifecycle, and the admin-only `GET /admin/metrics` aggregate snapshot. `docs/architecture.md` → "Observability (Phase 6.8)".
 
-## 6.9 — Database Security and AI Support Agent Architecture Correction
+6.9 — Database Security and AI Support Agent Architecture Correction
 
 6.9.1 Inspect existing database migrations, RBAC, RLS policies, endpoints and pytest coverage.
 
@@ -412,7 +413,7 @@ Progress: `docs/architecture.md` (enforced lifecycle matrix, messages, audit wri
 
 Do not implement LangGraph or autonomous ticket processing workers in this phase. Ticket assignment is prepared here; actual AI execution belongs to Phase 12.
 
-## 6.10 — RAG Security Remediation
+6.10 — RAG Security Remediation
 
 6.10.1 Add query length validation before provider calls.
 
@@ -439,7 +440,7 @@ separate live Gemini passes. Development document and audit rows were
 preserved. See [remediation.md](remediation.md#phase-610-implementation-and-verification)
 for the cutoff comparison, verification instructions, and limitations.
 
-## 6.11 — Backend Reliability Remediation
+ 6.11 — Backend Reliability Remediation
 
 6.11.1 Verify and fix blocking PDF extraction and chunking.
 
@@ -463,7 +464,7 @@ Implemented in Phase 6.11; verification evidence is recorded in
 - The RAG request schema owns 422 validation responses; internal type and value failures are sanitized 500 responses.
 - The Dockerfile runs one Uvicorn worker (no `--reload`); per-process limits and the local reload command are documented in `docs/architecture.md`.
 
-## 6.12 — Document Ingestion Reliability
+6.12 — Document Ingestion Reliability
 
 6.12.1 Implement stale processing document recovery.
 
@@ -484,7 +485,7 @@ is best effort. The additive claim migration requires a coordinated API
 deployment with ingestion downtime. See [architecture.md](architecture.md#document-ingestion-reliability-phase-612)
 and [remediation.md](remediation.md#phase-612-deployment-and-verification).
 
-## 6.13 — Commerce Remediation and Regression Verification
+6.13 — Commerce Remediation and Regression Verification
 
 6.13.1 Verify ticket assignment and lifecycle corrections from Phase 6.9.
 
@@ -514,7 +515,7 @@ Progress: the disposable-stack workflow (`Invoke-Phase610Tests.ps1 -Mode Verify`
 
 Progress: `docs/remediation.md` now separates implemented fixes, accepted limitations, deferred work (account lifecycle, index tuning) and future product decisions; `docs/architecture.md` records the order response contract and the replay-safe seed. The seed is replay-safe end to end; coverage: `tests/test_phase_6_13_seed_idempotency.py` and `tests/test_phase_6_13_account_lifecycle.py`.
 
-### Remediation Rules (Phases 6.9–6.13)
+Remediation Rules (Phases 6.9–6.13)
 
 - Use docs/remediation.md as the audit findings reference.
 - Reuse existing pytest files, fixtures and infrastructure.
@@ -715,6 +716,15 @@ rollback, controlled live, and three manual workflows before release acceptance.
 
 ## Phase 12 — Multi-step Workflows
 
+**Implemented and verified on disposable infrastructure; automated verification
+and focused live acceptance approved, manual acceptance unconfirmed.** The Phase 11 implementation
+checkpoint is `177acb86d42ebd690aa13d6f7e320008fa95b1c0`. Its automated and
+focused live results are the Phase 12 prerequisite; manual acceptance remains
+unconfirmed. Phase 12 uses a separate PostgreSQL-backed worker. The approved
+USD 50.00 limit is inclusive and applies only to the approved synthetic policy
+on a deployment-designated synthetic database. Verified production financial
+decisions and all settlement execution are outside Phase 12.
+
 **Mandatory prerequisites for actual return eligibility and autonomous refund
 decisions:** business-approved structured and versioned return rules, verified
 delivery and return facts (including condition and restrictions), historical
@@ -730,9 +740,12 @@ until these inputs and rules are independently approved and verified.
 get_order → check_return_policy → calculate_refund → decision
 
 
-12.2 If refund ≤ $50 → auto-approve path (still logs)
+12.2 If an explicitly confirmed, eligible synthetic full-order refund is USD
+50.00 or less, record an internal approval and reserve the calculated amount.
+Escalate it for fulfillment review; the decision is unsettled.
 
-12.3 If refund > $50 → route to HITL (stub for now: return "pending approval")
+12.3 An eligible synthetic amount above USD 50.00 creates a durable pending
+review record without a reservation. Human approval/resume belongs to Phase 13.
 
 12.4 Handle failure: order not found / policy rejects → explain to user gracefully
 

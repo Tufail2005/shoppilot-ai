@@ -653,16 +653,59 @@ Before worker activation, tickets remain open without fabricated AI processing r
 
 ## Durable Ticket Worker
 
+### Phase 12 implementation and boundary
+
+Ticket creation writes one initial job with the ticket and its creation audit,
+including for legacy unkeyed submissions. A deferred insert constraint on
+Phase 12 creations enforces this invariant and permits exact Phase 11 writes
+during a binary rollback. Keyed replays do not schedule work. Deployment
+operators enroll specific historical, reopened, or recoverable tickets
+explicitly, with dry-run as the default. A pending human review prevents
+ordinary re-enrollment.
+
+The Phase 12 job vocabulary is `queued`, `running`, `succeeded`, `failed`,
+`cancelled`. A delayed retry is `queued` with a future `available_at`. Claim
+and expired-job sweeps use `SKIP LOCKED` and only lock jobs. The common lock
+order for scoped work is **Auth account → customer profile → linked order
+(where required) → ticket → job → evidence**. The ticket trigger starts from
+the locked ticket and only locks child jobs. Claim tokens are generated per
+attempt; the database clock controls the 20-second lease, five-second renewal
+cadence and 50-second lease horizon. No provider operation holds a database
+lock or checkout.
+
+The worker login reaches application data only through scoped functions.
+Its frozen, claim-derived `TicketExecutionContext` has no JWT; authorization is
+rechecked in SQL. A separate LangGraph uses a closed classifier and bounded
+investigation with no checkpointer. Only the final database transaction derives
+and publishes permitted text, status, citations and pending actions. A
+knowledge answer requires a reviewed question/answer contract tied to the
+exact public ready document version, chunk digest and quote. Citation matching
+is rechecked at publication. The model supplies no financial decision,
+identity, ticket state or customer-visible prose.
+
+One actionable clarification links the AI message to the committed customer
+reply and its successor job. Order selection is verified against the customer;
+whole-order financial confirmation is explicitly stored with the actual order
+and clarification. The worker cannot resolve an unanswered remedy request.
+Failed infrastructure processing remains unresolved. Phase 13 owns human
+decisions and continuation.
+
+Financial activation requires an owner-only synthetic registration in
+PostgreSQL tied to a database marker. Runtime environment variables cannot
+enable it. The approved demonstration uses USD cents, UTC and an inclusive
+30-calendar-day window, verified condition and packaging, no final-sale item
+or prior return, discounts deducted, tax included and shipping excluded.
+Imported ledgers must certify full coverage within 24 hours; the latest
+revision is authoritative, including a conflict. A calculation is capped by
+the verified settlement less completed refunds and outstanding reservations;
+hypothetical partial allocations are sent to review. The order row serializes
+local decisions with fact import. USD 50.00 inclusive permits a synthetic
+internal reservation, with no settlement writer. Pending proposals reserve
+nothing. There is no verified production money path.
+
 The ticket worker runs from the existing backend codebase.
 
 PostgreSQL stores durable processing jobs.
-
-Job states:
-
-- pending
-- processing
-- completed
-- failed
 
 Required reliability properties:
 

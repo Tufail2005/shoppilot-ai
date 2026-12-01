@@ -42,7 +42,33 @@ export type TicketMessage = {
   sender_type: "customer" | "ai" | "admin";
   content: string;
   created_at: string;
+  citations?: { document_id: string; chunk_id: string; document_title: string }[] | null;
 };
+
+export type TicketProcessing = {
+  state: "idle" | "queued" | "processing" | "paused";
+  clarification_id: string | null;
+  reply_kind: "details" | "order" | "refund_confirmation" | null;
+};
+
+export type TicketReply = {
+  client_message_id: string;
+  in_reply_to_message_id: string;
+  content: string;
+  order_id: string | null;
+  confirm_whole_refund: boolean;
+};
+
+export function getTicketProcessing(token: string, id: string, signal?: AbortSignal) {
+  return authenticatedJson<TicketProcessing>(`/tickets/${id}/processing`, token, { signal },
+    typeof window !== "undefined");
+}
+
+export function submitTicketReply(token: string, id: string, reply: TicketReply, signal: AbortSignal) {
+  return authenticatedJson<TicketMessage>(`/tickets/${id}/messages`, token, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(reply), signal,
+  }, true);
+}
 
 export function uuidParam(value: unknown): string | null {
   return typeof value === "string" && value.length === 36 &&

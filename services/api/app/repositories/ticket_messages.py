@@ -22,7 +22,8 @@ _MESSAGE_COLUMNS = """
     sender_id,
     content,
     is_internal,
-    created_at
+    created_at,
+    citations
 """
 
 

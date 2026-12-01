@@ -133,7 +133,7 @@ def _assert_messages_model(conn: psycopg.Connection) -> None:
             "where table_schema = 'public' and table_name = 'ticket_messages'"
         )
     }
-    assert set(columns) == {
+    expected_columns = {
         "id",
         "ticket_id",
         "sender_type",
@@ -142,6 +142,10 @@ def _assert_messages_model(conn: psycopg.Connection) -> None:
         "is_internal",
         "created_at",
     }
+    if conn.execute("select to_regclass('shoppilot_ticket.jobs')").fetchone()[0] is not None:
+        expected_columns |= {"ai_job_id", "clarification_kind", "client_message_id", "in_reply_to_message_id",
+                             "reply_digest", "confirms_whole_refund", "confirmed_order_id", "citations"}
+    assert set(columns) == expected_columns
     assert columns["ticket_id"][1] == "NO"
     assert columns["sender_id"][1] == "YES"
 

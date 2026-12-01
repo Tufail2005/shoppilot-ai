@@ -1399,6 +1399,176 @@ supabase/migrations/20261130100000_phase_11_chat_tools.sql
 The original five deletions and one untracked file under `supabase/snippets/`
 are excluded. The untracked file still matches its original SHA-256.
 
+**Phase 12 baseline correction.** The exact committed Phase 11 checkpoint is
+`177acb86d42ebd690aa13d6f7e320008fa95b1c0`, with parent
+`9280c8b518219ce0f76ccada439fe8543f18f9dc`. The actual commit includes the
+39 allowlisted paths and the six scratch changes; `Untitled query 396.sql`
+is tracked and the five deletions are committed. Phase 12 did not restore or
+rewrite those paths. The focused live results above are accepted as the
+implementation prerequisite; the broad held-out matrix did not pass, and
+Phase 11 manual acceptance remains unconfirmed.
+
+## Phase 12 — Autonomous ticket processing
+
+### Implementation and release boundary
+
+- Migration `20261130110000` adds the private queue and reviewed knowledge
+  contracts, initial scheduling marker, customer/AI message lineage, and
+  ticket scope for escalations and tool runs. Migration `20261130111000`
+  adds private synthetic activation, immutable policy and order facts, and
+  refund decisions. Six new private tables use RLS. The worker has no direct
+  application-table privileges; its scoped function grants and database DDL
+  guard are tested using the actual worker login.
+- Confirmed and unkeyed customer tickets enqueue in the creation transaction.
+  The existing customer audit records the queue obligation. Locked current
+  ownership, role, assignment and fencing govern subsequent processing. The
+  worker uses a separate `load_verified_ticket_context → classify_ticket_issue
+  → investigate` graph without checkpoints and a database transaction for
+  publication. No provider call holds a row lock or connection checkout.
+- Knowledge uses an exact reviewed question, public/ready document version,
+  chunk digest and quote; the database rechecks them before disclosure.
+  Escalations carry only a closed review action and reason. The browser
+  displays persisted messages and the durable processing state, and replies
+  use a clarification ID and content-bound key.
+- Synthetic USD eligibility uses the approved calendar-day window, verified
+  delivery and item evidence, and the current policy/fact revision. In-order
+  malformed facts invalidate earlier financial facts without preserving
+  malformed input. Refundable amount is net merchandise plus permitted tax
+  and shipping, subject to exact charge reconciliation and the settled
+  balance less completed refunds and reservations. The synthetic policy
+  includes tax and excludes shipping. At USD 50.00, a confirmed whole-order
+  action can reserve an internal approval; USD 50.01 requires review and
+  reserves nothing. Both remain `not_settled`. The database rejects
+  production activation and has no settlement writer. No Phase 13 human
+  decision, takeover, or resume was added.
+
+### Disposable verification and live evidence
+
+- Completed deterministic Verify: **1,880 passed, 37 opt-in skips**.
+  The dedicated security rerun passed **413** tests. A focused actual-login
+  check separately confirmed exact API and worker function grants, trusted
+  owners, fixed search paths, no application-table privileges for the
+  worker, and denial of runtime temporary table creation.
+- The resumed targeted run passed **21 tests**, including real PostgreSQL
+  concurrency, killed-worker claim recovery, lost outcome acknowledgement,
+  competing customer replies, public evidence revocation, current fact
+  invalidation, reservation versus fact import, and network SSE. Fresh and
+  populated disposable migrations reached **23** versions; RLS checks
+  observed **14/14 public and 6/6 Phase 12 private tables**. Earlier targeted
+  failures exposed the restricted role's inability to cast an extension type
+  at the call site and an ambiguous PL/pgSQL variable. The vector now receives
+  bounded text and is cast within the scoped routine; knowledge publication
+  qualifies its normalized input separately from the contract's column.
+- A separate process test terminated an actual ticket worker during a
+  stalled provider call. After simulated clock expiry of the durable
+  lease, a fresh worker recovered the claim and confirmed the single
+  published outcome after a synthetic lost commit acknowledgement.
+- Frontend unit tests: **73 passed**. Typecheck and production build passed;
+  lint reported zero errors and four existing warnings. Host browser:
+  **19 passed**; Docker web: **4 passed**. In both modes, the restricted
+  worker asked for an owned order. The browser replayed the same reply
+  after the committed response was lost; the runner verified exactly one
+  successor job and the browser showed one resolved answer after reload.
+  Both runs passed the disposable database residue check. The Compose
+  worker profile validated, and the disabled worker exited without opening
+  a database or provider connection. Docker API verified the restricted runtime
+  and exact Phase 10 regression rollback. The exact Phase 11 archive,
+  `177acb86d42ebd690aa13d6f7e320008fa95b1c0`,
+  also ran against populated Phase 12: it replayed and freshly answered
+  chat, served the retained AI ticket message, created and replayed an
+  unscheduled rollback-window ticket, and preserved pending review.
+  Phase 12 then explicitly enrolled and claimed that rollback-window ticket.
+  A separate financial rollback check kept an actual USD 50.00 synthetic
+  reservation, decision, policy, escalation, message, job and audit records
+  intact before, during, and after an exact Phase 11 Docker run. The Phase 11
+  ticket API continued to show the escalated state and the no-settlement
+  message.
+- The initial controlled Gemini run misclassified a reviewed general policy
+  question as `return_inquiry`; it safely escalated without disclosing
+  unverified facts. Four other independent workflows succeeded. A
+  knowledge-only rerun after clarifying the classifier's general-versus-order
+  distinction and adding reviewed-contract routing resolved and cited the
+  approved evidence. No larger matrix was repeated.
+
+| Synthetic workflow | Observed path and persisted outcome | Logical / HTTP | Seconds |
+|---|---|---:|---:|
+| Knowledge — initial | `return_inquiry`; no linked order tool or cited answer; job succeeded, ticket escalated for review | 1 / 1 | 1.202 |
+| Linked order | `order` → `get_order`; persisted shipped status; ticket resolved, job succeeded | 1 / 1 | 1.069 |
+| Complete return facts | `return_inquiry` → `get_order` → `check_return_policy`; persisted eligibility; ticket resolved, job succeeded | 1 / 1 | 1.137 |
+| Missing order | `order`; no order read; persisted owned-order clarification; ticket waiting, job succeeded | 1 / 1 | 0.736 |
+| Explicit refund — initial | `refund_request` → `get_order` → `calculate_refund`; persisted confirmation request without reservation; ticket waiting, job succeeded | 1 / 1 | 0.819 |
+| Explicit refund — confirmed reply | Same two reads; committed USD 50.00 internal reservation and fulfillment review; ticket escalated, job succeeded, settlement `not_settled` | 1 / 1 | 0.833 |
+| Knowledge — focused correction | `knowledge` → embedding → `retrieve_public` → approved-answer validation; persisted approved text and exact citation, ticket resolved, job succeeded | 3 / 3 | 1.880 |
+
+The reported workflow HTTP calls returned 200; fixture embedding is separate.
+Initial semantic failure remains part of the record. `ticket.ai_outcome` and
+transition/claim audits were observed; refund additionally recorded
+`ticket.customer_replied`, `ticket.refund_decision` and `ticket.escalated`.
+The production quota allocation was not independently verified. Keep the
+provider-backed worker disabled by default. Manual acceptance of autonomous
+processing, the clarification loop and the synthetic refund boundary has not
+been performed. Published knowledge contracts are deployment-reviewed data;
+the implementation provides synthetic fixtures and does not assert any new
+production policy text. Process-local Gemini limits do not establish shared
+provider quota isolation. Verified production finance and settlement remain
+outside Phase 12. Account lifecycle work (COM-10), including deletion,
+erasure and retention policy, remains deferred.
+
+**Recommendation: accept the Phase 12 automated verification and the focused
+live acceptance recorded above.** The initial knowledge classification
+failure and its focused successful rerun both remain in the record. Manual
+acceptance remains unconfirmed.
+
+### Manual acceptance — unconfirmed
+
+1. **Unconfirmed — autonomous processing.** Submit a linked order-status or
+   approved knowledge ticket; observe the durable job, persisted AI message
+   and justified final status.
+2. **Unconfirmed — clarification.** Submit an unlinked order-status ticket,
+   select an owned order in the clarification reply, and verify exactly one
+   successor generation.
+3. **Unconfirmed — synthetic refund.** Verify the USD boundary and absence of
+   a settlement claim; verify an incomplete legacy order still reports
+   undetermined eligibility.
+
+### Phase 12 Git checkpoint allowlist
+
+```text
+apps/web/README.md
+apps/web/app/tickets/[id]/page.tsx
+apps/web/app/tickets/[id]/ticket-processing.tsx
+apps/web/e2e/commerce.spec.ts
+apps/web/lib/commerce.ts
+docker-compose.yml
+docs/architecture.md
+docs/remediation.md
+docs/roadmap.md
+services/api/README.md
+services/api/app/repositories/ticket_jobs.py
+services/api/app/repositories/ticket_messages.py
+services/api/app/repositories/tickets.py
+services/api/app/routers/tickets.py
+services/api/app/schemas/tickets.py
+services/api/app/services/ticket_context.py
+services/api/app/services/ticket_graph.py
+services/api/app/services/tickets.py
+services/api/app/ticket_schedule.py
+services/api/app/ticket_worker.py
+services/api/tests/Invoke-Phase610Tests.ps1
+services/api/tests/prepare_phase610_stack.py
+services/api/tests/run_phase8_browser.py
+services/api/tests/test_phase_12_financial_facts.py
+services/api/tests/test_phase_12_live.py
+services/api/tests/test_phase_12_queue.py
+services/api/tests/test_phase_6_9_3_migrations.py
+services/api/tests/test_phase_6_9_5_migrations.py
+services/api/tests/test_phase_6_9_6_migrations.py
+services/api/tests/test_phase_6_9_7_ticket_messages.py
+services/api/ticket-worker.env.example
+supabase/migrations/20261130110000_phase_12_ticket_processing.sql
+supabase/migrations/20261130111000_phase_12_return_refund_facts.sql
+```
+
 ### Historical checks
 
 | Test | Result | Interpretation |

@@ -489,13 +489,15 @@ def test_ordering_is_deterministic_by_created_at_then_id(
         _delete_ticket(ticket_id)
 
 
-def test_there_is_no_message_write_endpoint(customer_client: TestClient):
+def test_open_ticket_cannot_receive_a_customer_message(customer_client: TestClient):
     ticket_id = _create_ticket()
 
     try:
-        response = customer_client.post(
-            f"/tickets/{ticket_id}/messages", json={"content": "probe"}
-        )
-        assert response.status_code == 405
+        url = f"/tickets/{ticket_id}/messages"
+        payload = {"content": "probe", "client_message_id": str(uuid.uuid4()),
+                   "in_reply_to_message_id": str(uuid.uuid4())}
+        assert customer_client.post(url,json=payload).status_code == 409
+        assert customer_client.post(url,json=payload | {"is_internal": True}).status_code == 422
+        assert customer_client.get(url).json()["items"] == []
     finally:
         _delete_ticket(ticket_id)

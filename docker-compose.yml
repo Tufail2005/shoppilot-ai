@@ -13,6 +13,27 @@ services:
       - /app/.venv
     restart: unless-stopped
 
+  ticket-worker:
+    profiles: ["ticket-worker"]
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.ticket_worker"]
+    env_file:
+      - path: ./services/api/.env.ticket-worker
+        required: false
+    environment:
+      TICKET_WORKER_HEALTH_PATH: /tmp/shoppilot-ticket-worker-health
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.ticket_worker", "--health-check"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    stop_grace_period: 20s
+    restart: on-failure:3
+
   web:
     build:
       context: ./apps/web

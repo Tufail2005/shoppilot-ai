@@ -140,3 +140,71 @@ checkpoints, and all authoritative data. **Do not run the Phase 9 purge**.
 Verify owned committed replay, history/feedback, unanswered retry, and
 same-key ticket replay. Conversation ownership remains immutable through
 rollback; previous disclosures remain snapshots for the original owner.
+
+## Phase 12 ticket worker (acceptance pending)
+
+The API queues a job in the ticket creation transaction. The worker requires
+its own `shoppilot_ticket_worker` DSN, provisioned outside Git. The ticket
+worker is off by default. Start one provider-backed worker only after
+verifying an independently enforced allocation; another key in the API's
+project is insufficient. Disposable live verification can run in isolation
+with `TICKET_WORKER_QUOTA_MODE=disposable`. Set the other values from
+`ticket-worker.env.example` in a secret environment or the ignored Compose
+file `services/api/.env.ticket-worker`.
+
+Once the release is accepted, on an explicitly selected local deployment
+only, drain existing writers and apply the additive migrations from the root:
+
+```powershell
+npx.cmd --offline --yes supabase@3.4.0 migration list --local
+npx.cmd --offline --yes supabase@3.4.0 migration up --local
+npx.cmd --offline --yes supabase@3.4.0 migration list --local
+```
+
+Start the updated API and web, and verify one confirmed ticket queues one
+job. After validating the restricted role and quota, start the worker:
+
+```powershell
+Set-Location services/api
+uv run --frozen python -m app.ticket_worker
+```
+
+Or from the repository root use `docker compose --profile ticket-worker up
+--build ticket-worker`. An operator can preview `uv run --frozen python -m
+app.ticket_schedule <ticket-uuid>` from `services/api` with
+`TICKET_DEPLOYMENT_DATABASE_URL` set for the reviewed target. `--apply` makes
+the audited changes. `--operation reopen|recovery --predecessor <job-uuid>`
+requires one explicit predecessor and ticket. Do not run deployment commands
+against the development database for verification.
+
+Phase 12 synthetic activation is database-owned and off on migration. Only
+explicitly approved, isolated synthetic fixtures qualify. A checkout, worker
+flag, or client request cannot activate it. Decisions remain `not_settled`.
+
+Disposable verification commands (from the repository root):
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh -PortOffset 2701 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Verify -PortOffset 2621 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -PortOffset 2801 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -PortOffset 2681 -Offline -DockerWeb
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode TicketRollback -PortOffset 2681 -Offline
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode TicketRollbackFinancial -PortOffset 2681 -Offline
+```
+
+Both browser modes include a clarification replay against the restricted
+worker with a deterministic classifier. The runner verifies the two durable
+generations and checks the disposable database for residue.
+
+Use `-Mode TicketLive` only for the controlled synthetic Gemini suite;
+`-TicketKnowledgeOnly` runs only its knowledge workflow. Live provider
+failures are separate from deterministic acceptance.
+
+For binary rollback, stop claiming, drain or wait out the bounded lease and
+verify no valid claim remains. Stop the worker, roll back web before API,
+and run the exact Phase 11 image from
+`177acb86d42ebd690aa13d6f7e320008fa95b1c0`. Retain both additive migrations,
+business records and V2 chat checkpoints. Do not run the Phase 9 purge.
+After restoring Phase 12, preview and audit explicit enrollment of eligible
+rollback-window tickets with no prior job. Recheck outstanding reservations
+and retained jobs before starting claims.

@@ -4,14 +4,37 @@ import uuid
 
 from fastapi import HTTPException, status
 from psycopg import AsyncCursor, errors
+from psycopg_pool import PoolTimeout
 
 from app.repositories import audit as audit_repository
 from app.repositories import profiles as profiles_repository
+from app.repositories import ticket_jobs
 from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
-from app.repositories.tool_runs import lock_commerce
 
 from app.services import ownership
+
+
+def _checked_processing(result: dict) -> dict:
+    error = result.get("error")
+    if error is not None:
+        code, detail = {
+            "forbidden": (403, "Only customers can access ticket processing"),
+            "not_found": (404, "Ticket or order not found"),
+            "conflict": (409, "This reply conflicts with a previous submission or clarification"),
+            "invalid": (422, "Provide valid clarification details"),
+        }[error]
+        raise HTTPException(code, detail)
+    return result
+
+
+async def processing_status(cursor, *, user_id, ticket_id):
+    return _checked_processing(await ticket_jobs.processing_status(cursor, user_id, ticket_id))
+
+
+async def reply(cursor, *, user_id, ticket_id, payload):
+    return _checked_processing(await ticket_jobs.submit_reply(cursor, user_id, ticket_id, payload))
+
 
 async def _get_role(
     cursor: AsyncCursor,
@@ -105,7 +128,9 @@ async def create_ticket(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only customers can create tickets",
         )
-    if confirmation and (client_request_id is None or await lock_commerce(cursor, user_id, None) != "allowed"):
+    if (confirmation and client_request_id is None) or (
+        await ticket_jobs.authorize_creation(cursor, user_id, None) != "allowed"
+    ):
         raise HTTPException(403, "Only customers can create tickets")
 
     fingerprint = None
@@ -120,7 +145,7 @@ async def create_ticket(
 
     # A fresh link always uses the authenticated customer's owner predicate.
     if order_id is not None:
-        if confirmation and await lock_commerce(cursor, user_id, None, orders=(order_id,)) != "allowed":
+        if await ticket_jobs.authorize_creation(cursor, user_id, order_id) != "allowed":
             raise HTTPException(404, "Order not found")
         await ownership.require_order(
             cursor,
@@ -152,7 +177,12 @@ async def create_ticket(
                 return replay | {"disposition": "replayed"} if confirmation else replay
         raise RuntimeError("Ticket creation returned no row")
 
-    # Same transaction as the insert: an audit failure rolls the ticket
+    scheduling_audit = {}
+    if ticket["assigned_to_type"] == "ai":
+        job_id = await ticket_jobs.enqueue_initial(cursor, user_id, ticket["id"])
+        scheduling_audit = {"job_id": str(job_id), "job_status": "queued"}
+
+    # Same transaction as the insert: a scheduling or audit failure rolls the ticket
     # back. Only identifiers and lifecycle values are recorded; subject,
     # description and any other customer content stay out of audit.
     await audit_repository.insert_audit_log(
@@ -166,6 +196,7 @@ async def create_ticket(
             "status": ticket["status"],
             "priority": ticket["priority"],
             "assigned_to_type": ticket["assigned_to_type"],
+            **scheduling_audit,
         },
     )
 
@@ -182,14 +213,17 @@ def creation_fingerprint(subject, description, order_id) -> bytes:
 
 
 async def reconcile_creation(cursor, *, user_id, subject, description, order_id, client_request_id):
-    if await lock_commerce(cursor, user_id, None) != "allowed":
+    if await ticket_jobs.authorize_creation(cursor, user_id, None) != "allowed":
         raise HTTPException(403, "Only customers can create tickets")
     existing = await tickets_repository.get_creation_attempt(
         cursor, customer_id=user_id, client_request_id=client_request_id,
     )
     if existing is None:
         return None
-    return _replay_creation(existing, creation_fingerprint(subject, description, order_id))
+    replay = _replay_creation(existing, creation_fingerprint(subject, description, order_id))
+    if not await ticket_jobs.creation_scheduled(cursor, user_id, replay["id"]):
+        raise PoolTimeout("Ticket scheduling could not be confirmed")
+    return replay
 
 
 def _replay_creation(ticket: dict, fingerprint: bytes | None) -> dict:
