@@ -309,7 +309,7 @@ def _mentions(text, value):
 
 def corroborates(args, question: str) -> bool:
     text = normalized_request(question)
-    if conflicting_request(text) or (not isinstance(args, schema.ProductSearch) and unsupported_action(text)):
+    if conflicting_request(text) or unsupported_action(text):
         return False
     if isinstance(args, schema.Page):
         for field in ("limit", "offset"):

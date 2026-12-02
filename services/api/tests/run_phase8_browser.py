@@ -91,7 +91,7 @@ def serve_api(port):
             middleware.kwargs["allow_origins"] = [os.environ["E2E_BASE_URL"]]
     # Docker Desktop reaches this disposable API through the host gateway.
     host = "0.0.0.0" if os.environ.get("E2E_DOCKER_WEB") else "127.0.0.1"
-    api = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
+    api = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", proxy_headers=False))
     asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 
 
@@ -346,6 +346,8 @@ def run_browser(docker_web, *, manual=False):
                     wait_for(f"{web_url}/login", web)
                     subprocess.run([*playwright, "--output", "test-results/docker", "auth.spec.ts", "-g",
                                     "survives reload|logout clears|share one auth cookie"], cwd=WEB, env=env, check=True)
+                    subprocess.run([*playwright, "--output", "test-results/docker-admission", "commerce.spec.ts", "-g",
+                                    "chat keeps hostile text"], cwd=WEB, env=env, check=True)
                     verify_ticket_browser(playwright, env, "test-results/docker-ticket")
                     verify_handoff_browser(playwright, env, "test-results/docker-handoff")
                 finally:

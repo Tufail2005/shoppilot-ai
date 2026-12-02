@@ -86,6 +86,21 @@ class TestChatMessageContract:
 
         assert len(payload.message.encode("utf-8")) == 3200
 
+    @pytest.mark.parametrize("char", ["\x00", "\x07", "\x1b", "\x7f", "\ud800"])
+    def test_rejects_control_and_surrogate_characters(self, char):
+        with pytest.raises(ValidationError):
+            ChatMessageIn(
+                client_message_id=_uuid(), message=f"before{char}after"
+            )
+
+    def test_tab_newline_and_text_are_kept_verbatim(self):
+        # Phase 14.2 rejects; it never rewrites stored customer text.
+        message = "  ¿Dónde está mi pedido?\nLine two\tEnd 😀  "
+
+        payload = ChatMessageIn(client_message_id=_uuid(), message=message)
+
+        assert payload.message == message
+
 
 class TestFeedbackContract:
     @pytest.mark.parametrize("rating", [-1, 1])
@@ -357,6 +372,9 @@ class TestAdmissionRegistry:
             monkeypatch.setattr(conversations, "create_if_absent", AsyncMock())
             monkeypatch.setattr(conversations, "get_conversation", AsyncMock(return_value=conversation))
             monkeypatch.setattr(chat_service, "build_customer_request_context", AsyncMock())
+            monkeypatch.setattr(chat_service.durable_admission, "admit", AsyncMock())
+            monkeypatch.setattr(chat_service.durable_admission, "acquire", AsyncMock(return_value=_uuid()))
+            monkeypatch.setattr(chat_service.durable_admission, "release", AsyncMock())
             monkeypatch.setattr(messages, "get_by_client_message_id", AsyncMock(return_value=None))
             monkeypatch.setattr(messages, "insert_user_message", AsyncMock(return_value=message))
             monkeypatch.setattr(conversations, "touch", AsyncMock(return_value=1))

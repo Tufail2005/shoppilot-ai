@@ -445,10 +445,33 @@ class TestCitationValidation:
         assert "secret" not in str(exc.value)
 
     def test_matching_quote_does_not_prove_the_claim(self):
-        output = model_output(("Returns take only 7 days.", [(1, "within 30 days")]))
+        output = model_output(("Returns always take 30 days.", [(1, "within 30 days")]))
         answer, citations = validate_citations(output, _prompt().sources)
-        assert answer == "Returns take only 7 days. [1]"
+        assert answer == "Returns always take 30 days. [1]"
         assert len(citations) == 1
+
+    @pytest.mark.parametrize("claim", [
+        "Returns take only 7 days.",
+        "Returns take 3 days.",
+        "Your refund was issued.",
+        "We’ve just processed your refund.",
+        "The money is now back in your account.",
+        "Your order was canceled.",
+    ])
+    def test_rejects_unbound_values_and_explicit_action_reports(self, claim):
+        output = model_output((claim, [(1, "within 30 days")]))
+        assert validate_citations(output, _prompt().sources) == (INSUFFICIENT_EVIDENCE_MESSAGE, ())
+
+    @pytest.mark.parametrize("claim", [
+        "Your refund was not issued.",
+        "If your refund was issued, the policy applies.",
+        "Refunds may be processed within 30 days.",
+        "For example, “your refund was issued” could be a notification.",
+        "Ejemplo: si se emite un reembolso, consulte la política.",
+    ])
+    def test_action_screen_preserves_informational_forms(self, claim):
+        output = model_output((claim, [(1, "within 30 days")]))
+        assert validate_citations(output, _prompt().sources)[0] == f"{claim} [1]"
 
 
 class StubGenerationProvider:
@@ -680,6 +703,7 @@ def _settings_with(key, model="gemini-3.8-flash", timeout_seconds=30.0):
         gemini_generation_model=model,
         gemini_generation_timeout_seconds=timeout_seconds,
         gemini_retry_max_attempts=2,
+        gemini_shared_budget=False,
         gemini_retry_initial_delay_seconds=0.25,
         gemini_retry_window_seconds=3.0,
     )

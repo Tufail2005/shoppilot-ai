@@ -135,6 +135,14 @@ def _visibility_for_role(user_role: object) -> tuple[str, ...]:
         ) from None
 
 
+async def citations_still_visible(pool, citations, *, user_id, user_role) -> bool:
+    async with pool.connection() as conn, conn.cursor() as cursor:
+        return await retrieval_repository.citations_still_visible(
+            cursor, pairs=[(item.chunk_id, item.document_id) for item in citations],
+            user_id=user_id, role=user_role, visibility=_visibility_for_role(user_role),
+        )
+
+
 def _validated_query_vector(vector: object) -> list[float]:
     """Validate the query vector against the shared embedding contract.
 

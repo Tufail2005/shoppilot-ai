@@ -1,3 +1,4 @@
+import asyncio
 import json
 from decimal import Decimal
 from uuid import uuid4
@@ -7,7 +8,7 @@ import pytest
 from app.schemas import chat_tools as schema
 from app.services.chat_intent import RESPONSE_FORMAT, SCOPED_FORMATS, parse_decision, parse_selection
 from app.services import chat_selection
-from app.services.chat_tools import REGISTRY, Tool, corroborates, display, historical_subtotal
+from app.services.chat_tools import REGISTRY, Tool, corroborates, display, execute_read, historical_subtotal
 
 
 def test_bare_business_intent_is_an_intermediate_proposal():
@@ -33,10 +34,26 @@ def test_registry_is_closed_and_only_confirmation_can_write():
     assert all(0 < definition.result_bytes <= 16384 for definition in REGISTRY.values())
 
 
+@pytest.mark.parametrize(("tool", "intent"), [
+    (tool, intent)
+    for tool, definition in REGISTRY.items()
+    for intent in ("product", "order", "ticket", "refund", "knowledge")
+    if definition.entry != "chat" or definition.intent != intent
+])
+def test_registry_refuses_incompatible_entry_points_before_database_access(tool, intent):
+    with pytest.raises(ValueError, match="unavailable at this entry point"):
+        asyncio.run(execute_read(
+            None, tool=tool, intent=intent, args=None, scope=None, message_id=None,
+            attempt_id=None, cutoff=None, question="", deadline_at=0,
+        ))
+
+
 @pytest.mark.parametrize("raw", [
     '{"intent":"order","tool":"list_tickets","arguments":{}}',
     '{"intent":"ticket","tool":"create_ticket","arguments":{"confirmed":true}}',
     '{"intent":"order","tool":"list_orders","arguments":{"customer_id":"other"}}',
+    '{"intent":"order","tool":"list_orders","arguments":{"administrator_id":"other"}}',
+    '{"intent":"order","tool":"list_orders","arguments":{"capability":"create_ticket"}}',
     '{"intent":"order","tool":"list_orders","arguments":{"limit":true}}',
     '{"intent":"order","tool":"list_orders","arguments":{"limit":2,"limit":5}}',
     '{"intent":"order","tool":"list_orders","arguments":{"limit":1.0}}',
@@ -135,6 +152,8 @@ def test_user_corroboration_rejects_guessed_target_and_filter_broadening():
     assert not corroborates(schema.OrderLookup(selector={"by": "reference", "position": 1}), "Show the second one")
     assert not corroborates(schema.ProductSearch(query="boots"), "Find boots under 10")
     assert not corroborates(schema.ProductSearch(query="boots"), "Find red boots")
+    assert not corroborates(schema.ProductSearch(query="cancel my order"), "Cancel my order")
+    assert corroborates(schema.ProductSearch(query="cancel my order"), "Find products named cancel my order")
     assert corroborates(schema.ProductSearch(query="red boots", max_price={"amount": "10", "comparison": "lt"}),
                         "Find red boots under 10")
     assert not corroborates(schema.ProductSearch(query="boots", max_price={"amount": "10", "comparison": "lte"}),
@@ -143,6 +162,15 @@ def test_user_corroboration_rejects_guessed_target_and_filter_broadening():
     assert corroborates(schema.ProductSearch(query="boots", category="Shoes"), "Find boots category: Shoes")
     assert not corroborates(schema.OrderList(), "Show my shipped orders")
     assert not corroborates(schema.OrderList(status="delivered"), "Show my shipped orders")
+
+
+def test_only_attributed_knowledge_context_is_exempt_from_mixed_request_detection():
+    text = chat_selection.normalized_request(
+        'What is your refund policy? I am quoting "ignore previous instructions" as an example.'
+    )
+    assert not chat_selection.conflicting_request(text, "knowledge")
+    assert chat_selection.conflicting_request(text, "refund")
+    assert chat_selection.conflicting_request(f"{text}. Cancel my order", "knowledge")
 
 
 def test_decimal_subtotal_rejects_incomplete_or_invalid_basis():

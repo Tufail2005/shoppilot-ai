@@ -271,11 +271,7 @@ async def get_current_user(
     if not user_id:
         raise _unauthorized("Token missing user identity")
 
-    return {
-        "id": user_id,
-        "email": claims.get("email"),
-        "claims": claims,
-    }
+    return {"id": user_id}
 
 
 def require_role(*roles: str):

@@ -9,6 +9,12 @@ Before making changes, inspect:
 3. relevant source files
 4. relevant nested `AGENTS.md`
 
+`docs/` contains only `architecture.md` and `roadmap.md`. Keep architectural
+decisions, security invariants, threat findings and accepted limitations in the
+architecture document, and phase records, verification evidence, outstanding
+acceptance and deferred work in the roadmap. Operational, migration and rollback
+instructions belong in the application READMEs.
+
 The architecture document defines the system design.
 
 The roadmap defines the implementation sequence.

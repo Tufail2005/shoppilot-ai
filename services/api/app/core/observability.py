@@ -743,6 +743,21 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
             "timeout", "failed", "cancelled", "stale", "reset", "absent", "missing",
         }),
     },
+    # guardrail family (Phase 14.2). One counter per rejected request at
+    # the HTTP edge; no body content, path, identity, or header value.
+    "guardrail_request_rejections_total": {
+        "reason": frozenset({
+            "body_too_large", "duplicate_key", "excessive_depth",
+            "invalid_constant",
+        }),
+    },
+    "guardrail_outcomes_total": {
+        "outcome": frozenset({
+            "request_admitted", "request_rate_limit", "request_concurrency", "queue_capacity",
+            "provider_budget", "provider_cooldown", "provider_budget_unavailable", "unsupported_output",
+            "access_denied", "stale_candidate", "invalid_candidate", "resource_limit",
+        }),
+    },
 }
 
 _DURATION_SERIES = frozenset(
@@ -1084,6 +1099,10 @@ class ProviderMetrics:
 # The per-process registry. Later Phase 6.8 steps instrument production
 # call sites against this instance; recording into it is best-effort.
 provider_metrics = ProviderMetrics()
+
+
+def record_guardrail_outcome(outcome: str) -> None:
+    provider_metrics.record_counter("guardrail_outcomes_total", {"outcome": outcome})
 
 
 def metrics_payload(snapshot: MetricsSnapshot) -> dict[str, object]:

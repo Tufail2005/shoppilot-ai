@@ -503,7 +503,7 @@ def test_schema_and_database_privileges():
         )
 
         # Residual (cannot be revoked for one role): PUBLIC keeps TEMP on
-        # the database. Recorded in docs/remediation.md.
+        # the database. Recorded in docs/architecture.md.
         assert granted(
             "select has_database_privilege(%s, current_database(), 'TEMP')"
         ), "PUBLIC TEMP residual changed; update the remediation notes"

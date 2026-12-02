@@ -86,6 +86,11 @@ accounts, and cleans up the disposable stack:
 .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -DockerWeb
 ```
 
+The browser checks cover plain-text chat and citation rendering, account
+switches, the ticket handoff workflow, and retrying a sanitized temporary
+admission rejection with the original message key. Use the disposable
+runner for the Phase 14 guardrail checks.
+
 The host run builds the web app with the disposable endpoints. Run it
 separately from other Next builds or dev servers in the same checkout.
 

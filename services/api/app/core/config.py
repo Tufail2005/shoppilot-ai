@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     supabase_service_role_key: SecretStr
 
     gemini_api_key: SecretStr | None = None
+    gemini_shared_budget: bool = False
 
 
     # Default: Gemini 3.5 Flash Lite.
@@ -153,6 +154,13 @@ class Settings(BaseSettings):
     document_cleanup_max_concurrency: int = 2
     document_cleanup_max_outstanding: int = 16
     document_cleanup_shutdown_grace_seconds: float = 5.0
+
+    # Phase 14.2: bounded request bodies, counted from bytes actually
+    # received (never only from Content-Length). The multipart ceiling is
+    # the 20 MiB document cap in app.services.documents plus 1 MiB of
+    # multipart envelope and form fields; keep the two in step.
+    max_json_body_bytes: int = 64 * 1024
+    max_multipart_body_bytes: int = 21 * 1024 * 1024
 
     @field_validator(
         "gemini_embedding_timeout_seconds",
@@ -246,6 +254,26 @@ class Settings(BaseSettings):
             name=info.field_name,
             minimum=0,
             maximum=300_000,
+        )
+
+    @field_validator(
+        "max_json_body_bytes",
+        "max_multipart_body_bytes",
+        mode="before",
+    )
+    @classmethod
+    def _validate_body_limits(cls, value: object, info) -> int:
+        # Bounds keep a typo from disabling the Phase 14.2 ceiling.
+        minimum, maximum = {
+            "max_json_body_bytes": (8 * 1024, 1024 * 1024),
+            "max_multipart_body_bytes": (1024 * 1024, 128 * 1024 * 1024),
+        }[info.field_name]
+
+        return _coerce_int(
+            value,
+            name=info.field_name,
+            minimum=minimum,
+            maximum=maximum,
         )
 
     @field_validator(
@@ -432,6 +460,8 @@ def validate_provider_budget(settings: Settings) -> None:
         + 2 * settings.gemini_retry_window_seconds
         + 2 * settings.rag_provider_concurrency_wait_seconds
     )
+    if settings.rag_request_deadline_seconds > 240:
+        raise ValueError("rag_request_deadline_seconds must be at most 240 seconds for request leases")
 
     if provider_budget >= settings.rag_request_deadline_seconds:
         raise ValueError(

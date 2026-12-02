@@ -4,6 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.text_admission import reject_disallowed_control_characters
+
 
 # Mirrors public.ticket_status. The database enum remains the storage
 # contract; this Literal is what turns an unknown value into HTTP 422
@@ -48,10 +50,8 @@ class TicketListOut(BaseModel):
 
 
 def validate_ticket_text(value: str) -> str:
-    if "\x00" in value:
-        raise ValueError("Ticket text contains an invalid character")
     value.encode("utf-8")
-    return value
+    return reject_disallowed_control_characters(value)
 
 
 class TicketCreateIn(BaseModel):

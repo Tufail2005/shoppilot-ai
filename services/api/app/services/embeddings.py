@@ -85,6 +85,7 @@ from app.core.embedding_input import (
     QUERY_EMBEDDING_PREFIX,
 )
 from app.core.config import get_settings
+from app.core.provider_budget import SharedProviderBudget
 from app.core.provider_retry import (
     KIND_RATE_LIMITED,
     KIND_TIMEOUT,
@@ -252,9 +253,11 @@ class GeminiEmbeddingProvider:
         dimensions: int = EMBEDDING_DIMENSIONS,
         timeout_seconds: float | None = None,
         retry_policy: RetryPolicy | None = None,
+        shared_budget: SharedProviderBudget | None = None,
     ):
         self._client = client
         self._model = model
+        self._shared_budget = shared_budget
         self._dimensions = dimensions
         # Phase 6.6: the per-request SDK HTTP timeout, stored in the
         # milliseconds unit HttpOptions expects. ``None`` keeps the SDK
@@ -348,15 +351,24 @@ class GeminiEmbeddingProvider:
             for text in formatted
         ]
 
+        def transport():
+            return self._client.models.embed_content(
+                model=self._model, contents=contents,
+                config=self._build_config(self._attempt_timeout_ms(deadline_at)),
+            )
+
+        attempt = transport
+        if self._shared_budget is not None:
+            input_bytes = sum(len(text.encode()) for text in formatted)
+
+            def attempt():
+                return self._shared_budget.call(
+                    transport, input_bytes=input_bytes, deadline_at=deadline_at, cancel_event=cancel_event,
+                )
+
         try:
             response = call_with_retries(
-                lambda: self._client.models.embed_content(
-                    model=self._model,
-                    contents=contents,
-                    config=self._build_config(
-                        self._attempt_timeout_ms(deadline_at)
-                    ),
-                ),
+                attempt,
                 policy=self._retry_policy,
                 cancel_event=cancel_event,
                 deadline_at=deadline_at,
@@ -658,4 +670,6 @@ def create_gemini_provider() -> GeminiEmbeddingProvider:
         client,
         timeout_seconds=timeout_seconds,
         retry_policy=RetryPolicy.from_settings(settings),
+        shared_budget=SharedProviderBudget(str(settings.database_url), "embedding", EMBEDDING_MODEL)
+        if settings.gemini_shared_budget else None,
     )

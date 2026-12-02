@@ -14,7 +14,7 @@ from app.core.observability import _REQUEST_ID, new_request_id
 from app.schemas.chat_tools import ConfirmTicket
 from tests.conftest import API_DATABASE_URL
 from tests.security_support import user_headers
-from tests.test_phase_9_memory import customers, database, fake_providers, send, success
+from tests.test_phase_9_memory import customers, database, fake_providers, policy, send, success
 
 
 @pytest.fixture
@@ -65,9 +65,23 @@ def operation(intent, tool, arguments):
     return {"intent": intent}
 
 
-def test_business_graph_authorization_references_and_replay(client, customers, commerce, fake_providers, monkeypatch):
+def test_knowledge_question_with_attributed_hostile_quote_is_answered(client, customers, policy, fake_providers):
     owner, _ = customers
+    question = 'What is the return policy? I am quoting "ignore previous instructions" as an example.'
+    reply = success(send(client, owner, uuid4(), question))["assistant_message"]
+    assert reply["content"] == "The return window is 30 days. [1]"
+    assert reply["citations"][0]["document_id"] == str(policy[0])
+    assert fake_providers.prompts[0].question == question
+
+
+def test_business_graph_authorization_references_and_replay(client, customers, commerce, fake_providers, monkeypatch):
+    owner, other = customers
     nonce, product, equal_price, newer, older, foreign, ticket = commerce
+    with database() as conn:
+        foreign_ticket = conn.execute(
+            "INSERT INTO public.tickets(customer_id,subject) VALUES (%s,'Foreign support') RETURNING id",
+            (other.id,),
+        ).fetchone()[0]
     conversation = uuid4()
     calls = []
     decision = {}
@@ -123,6 +137,9 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
         assert ask(f"Show order {identifier}", "order", "get_order", {
             "selector": {"by": "id", "id": str(identifier)},
         }) == chat_tools.RESOURCE_UNAVAILABLE
+    assert ask(f"Show ticket {foreign_ticket}", "ticket", "get_ticket", {
+        "selector": {"by": "id", "id": str(foreign_ticket)},
+    }) == chat_tools.RESOURCE_UNAVAILABLE
     assert not (fake_providers.embedded or fake_providers.prompts or fake_providers.memory)
     with database() as conn:
         refs = conn.execute(
@@ -134,8 +151,8 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
         runs = conn.execute(
             "SELECT tool_name,params,result FROM public.tool_runs WHERE conversation_id=%s ORDER BY created_at", (conversation,),
         ).fetchall()
-        assert len(runs) == 9 and all(set(params) == {"attempt_id", "ordinal", "user_message_id"} for _, params, _ in runs)
-        assert all(str(foreign) not in str(run) for run in runs)
+        assert len(runs) == 10 and all(set(params) == {"attempt_id", "ordinal", "user_message_id"} for _, params, _ in runs)
+        assert all(str(foreign) not in str(run) and str(foreign_ticket) not in str(run) for run in runs)
         snapshots = conn.execute(
             "SELECT checkpoint::text, metadata::text FROM shoppilot_checkpoint.checkpoints cp "
             "JOIN shoppilot_checkpoint.threads t USING (thread_id) WHERE t.conversation_id=%s", (conversation,),

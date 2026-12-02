@@ -145,7 +145,9 @@ async def _mutate(
         except (*_UNAVAILABLE, Error, ValueError):
             pass
         raise HTTPException(503, "The ticket handoff outcome could not be confirmed.") from None
-    except Error:
+    except Error as exc:
+        if exc.diag.constraint_name == "ticket_queue_capacity":
+            raise
         raise HTTPException(500, "The ticket handoff could not be recorded.") from None
 
 

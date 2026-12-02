@@ -71,6 +71,23 @@ def _subject(prefix: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("char", ["\x00", "\x07", "\x1b", "\x7f"])
+def test_create_schema_rejects_control_characters(char):
+    with pytest.raises(ValidationError):
+        TicketCreateIn(
+            subject="Valid ticket subject",
+            description=f"before{char}after",
+        )
+
+
+def test_create_schema_keeps_multiline_description_verbatim():
+    description = "Línea uno\nLínea dos\tCon tab  😀"
+
+    payload = TicketCreateIn(subject="Valid ticket subject", description=description)
+
+    assert payload.description == description
+
+
 @pytest.mark.parametrize("field", ASSIGNMENT_FIELDS)
 def test_create_schema_rejects_assignment_fields(field):
     with pytest.raises(ValidationError):

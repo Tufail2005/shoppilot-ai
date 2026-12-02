@@ -14,6 +14,7 @@ from storage3 import SyncStorageClient
 from app.core.bounded_executor import BoundedExecutorBusy, BoundedExecutorClosed
 from app.core.config import settings
 from app.core.observability import provider_metrics as _provider_metrics
+from app.core.observability import record_guardrail_outcome
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import documents as documents_repository
@@ -32,6 +33,8 @@ _PDF_SIGNATURE = b"%PDF-"
 _READ_CHUNK_SIZE = 64 * 1024
 _TITLE_MAX_LENGTH = 200
 _DEFAULT_TITLE = "Untitled Document"
+_MAX_PDF_PAGES = 500
+_MAX_EXTRACTED_UTF8_BYTES = 4 * 1024 * 1024
 
 
 class PDFExtractionError(Exception):
@@ -85,12 +88,26 @@ def extract_text(file: bytes | BinaryIO) -> str:
             "PDF is encrypted and cannot be extracted without a password"
         )
 
+    page_texts = []
+    extracted_bytes = 0
     try:
-        page_texts = [page.extract_text() for page in reader.pages]
+        if len(reader.pages) > _MAX_PDF_PAGES:
+            record_guardrail_outcome("resource_limit")
+            raise PDFExtractionError("PDF exceeds the page limit")
+        for page in reader.pages:
+            page_text = page.extract_text()
+            if page_text.strip():
+                extracted_bytes += len(page_text.encode("utf-8")) + bool(page_texts)
+                if extracted_bytes > _MAX_EXTRACTED_UTF8_BYTES:
+                    record_guardrail_outcome("resource_limit")
+                    raise PDFExtractionError("PDF exceeds the extracted text limit")
+                page_texts.append(page_text)
+    except PDFExtractionError:
+        raise
     except Exception as exc:
         raise PDFExtractionError("PDF text could not be extracted") from exc
 
-    text = "\n".join(page_text for page_text in page_texts if page_text.strip())
+    text = "\n".join(page_texts)
 
     if not text.strip():
         raise PDFExtractionError("PDF contains no extractable text")

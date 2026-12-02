@@ -43,6 +43,7 @@ from fastapi import HTTPException, status
 from psycopg import AsyncCursor
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
+from app.core import admission as durable_admission
 from app.core.observability import log_dependency_failure
 from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
@@ -144,10 +145,15 @@ class ChatLease:
         self._conversation_id = conversation_id
         self._request_id = request_id
         self._released = False
+        self.durable: tuple[AsyncConnectionPool, uuid.UUID] | None = None
 
     async def release(self) -> None:
         if self._conversation_id not in self._registry._settling:
             self._release()
+            if self.durable is not None:
+                pool, token = self.durable
+                self.durable = None
+                await durable_admission.release(pool, token)
 
     def _release(self) -> None:
         if self._released:
@@ -168,6 +174,8 @@ class ChatLease:
     def _graph_settled(self, _task: asyncio.Task) -> None:
         self._registry._settling.pop(self._conversation_id, None)
         self._release()
+        if self.durable is not None:
+            asyncio.create_task(self.release())
 
 
 class ChatAdmissionRegistry:
@@ -433,6 +441,10 @@ async def prepare_chat(
                             reply_to_message_id=existing["id"],
                             user_id=user_id,
                         )
+                        if reply is None:
+                            lease.durable = (pool, await durable_admission.acquire(
+                                cursor, "interactive", user_id, conversation=payload.conversation_id,
+                            ))
 
                         return PreparedChat(
                             conversation=conversation,
@@ -484,6 +496,10 @@ async def prepare_chat(
                             reply_to_message_id=existing["id"],
                             user_id=user_id,
                         )
+                        if reply is None:
+                            lease.durable = (pool, await durable_admission.acquire(
+                                cursor, "interactive", user_id, conversation=payload.conversation_id,
+                            ))
 
                         return PreparedChat(
                             conversation=conversation,
@@ -494,6 +510,10 @@ async def prepare_chat(
                             lease=lease,
                         )
 
+                    await durable_admission.admit(cursor, "chat_send", user_id)
+                    lease.durable = (pool, await durable_admission.acquire(
+                        cursor, "interactive", user_id, conversation=payload.conversation_id,
+                    ))
                     touched = await conversations_repository.touch(
                         cursor,
                         conversation_id=payload.conversation_id,

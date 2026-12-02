@@ -136,7 +136,8 @@ from app.services.generation import (
     create_gemini_generation_provider,
     generate_rag_answer,
 )
-from app.services.retrieval import RetrievalError
+from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
+from app.services.retrieval import RetrievalError, citations_still_visible
 
 
 logger = logging.getLogger(__name__)
@@ -301,6 +302,7 @@ async def answer_query(
     topic_hint: str | None = None,
     require_topic: bool = False,
     chat_scope: bool = False,
+    disclosure_user_id=None,
 ) -> RagAnswer:
     """Answer one knowledge-base question (Phase 6.8: metrics observED).
 
@@ -316,6 +318,8 @@ async def answer_query(
     started = now_seconds()
 
     scope = {"chat_scope": True} if chat_scope else {}
+    if disclosure_user_id is not None:
+        scope["disclosure_user_id"] = disclosure_user_id
     try:
         answer = await _answer_query(
             pool,
@@ -358,6 +362,7 @@ async def _answer_query(
     topic_hint: str | None = None,
     require_topic: bool = False,
     chat_scope: bool = False,
+    disclosure_user_id=None,
 ) -> RagAnswer:
     """Answer one knowledge-base question with validated citations.
 
@@ -413,6 +418,10 @@ async def _answer_query(
                 deadline_at=deadline_at,
                 **memory,
             )
+            if disclosure_user_id is not None and result.citations and not await citations_still_visible(
+                pool, result.citations, user_id=disclosure_user_id, user_role=user_role,
+            ):
+                result = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
             if asyncio.get_running_loop().time() >= deadline_at:
                 raise HTTPException(status_code=504, detail=DETAIL_REQUEST_TIMEOUT)
             return result

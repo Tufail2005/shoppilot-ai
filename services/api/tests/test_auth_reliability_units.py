@@ -146,7 +146,7 @@ class TestClientReuse:
             monkeypatch.setattr(app_auth, "get_auth_client", lambda: client)
             tokens = [
                 jwt.encode(
-                    {"sub": f"user-{index}", "exp": int(time.time()) + 60},
+                    {"sub": f"user-{index}", "exp": int(time.time()) + 60, "email": "private@example.test"},
                     key,
                     algorithm="RS256",
                     headers={"kid": jwk["kid"]},
@@ -155,7 +155,7 @@ class TestClientReuse:
             ]
 
             async def scenario():
-                assert (await app_auth.get_current_user(_credentials(tokens[0])))["id"] == "user-0"
+                assert await app_auth.get_current_user(_credentials(tokens[0])) == {"id": "user-0"}
                 results = await asyncio.gather(
                     *(app_auth.get_current_user(_credentials(token)) for token in tokens[1:])
                 )

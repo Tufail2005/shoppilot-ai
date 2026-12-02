@@ -205,6 +205,16 @@ def _document_exists(doc_id: str) -> bool:
     return _fetch_document(doc_id) is not None
 
 
+def _document_count() -> int:
+    with psycopg.Connection.connect(
+        _DATABASE_URL,
+        connect_timeout=5,
+    ) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT count(*) FROM public.documents")
+            return cursor.fetchone()[0]
+
+
 def _delete_document(doc_id: str) -> None:
     with psycopg.Connection.connect(
         _DATABASE_URL,
@@ -318,10 +328,11 @@ class TestSuccessfulUpload:
         response = admin_client.post(
             "/admin/documents",
             files={"file": ("doc.pdf", _VALID_PDF, "application/pdf")},
-            data={"visibility": "customers"},
+            data={"visibility": "secret-validation-sentinel"},
         )
 
         assert response.status_code == 422
+        assert "secret-validation-sentinel" not in response.text
         assert state.uploads == []
 
 
@@ -356,6 +367,7 @@ class TestContentValidation:
         _install_fake_storage(state)
 
         oversized_pdf = _VALID_PDF + b"x" * (MAX_DOCUMENT_SIZE - len(_VALID_PDF) + 1)
+        before = _document_count()
 
         response = admin_client.post(
             "/admin/documents",
@@ -365,6 +377,7 @@ class TestContentValidation:
         assert response.status_code == 413
         assert state.uploads == []
         assert state.removes == []
+        assert _document_count() == before
 
     def test_pdf_at_exact_limit_is_accepted(self, admin_client: TestClient):
         state = FakeStorageState()
@@ -391,6 +404,66 @@ class TestContentValidation:
         assert row is not None
 
         _delete_document(document["id"])
+
+
+class TestMultipartStructureRejection:
+    """Phase 14.2 parse-time bounds reject before any write happens."""
+
+    def test_more_than_one_file_creates_no_row_or_storage_object(
+        self, admin_client: TestClient
+    ):
+        state = FakeStorageState()
+        _install_fake_storage(state)
+        before = _document_count()
+
+        response = admin_client.post(
+            "/admin/documents",
+            files=[
+                ("file", ("a.pdf", _VALID_PDF, "application/pdf")),
+                ("file", ("b.pdf", _VALID_PDF, "application/pdf")),
+            ],
+        )
+
+        assert response.status_code == 400
+        assert state.uploads == []
+        assert state.removes == []
+        assert _document_count() == before
+
+    def test_more_than_four_form_fields_creates_no_row_or_storage_object(
+        self, admin_client: TestClient
+    ):
+        state = FakeStorageState()
+        _install_fake_storage(state)
+        before = _document_count()
+
+        response = admin_client.post(
+            "/admin/documents",
+            files={"file": ("a.pdf", _VALID_PDF, "application/pdf")},
+            data={f"field{index}": "x" for index in range(5)},
+        )
+
+        assert response.status_code == 400
+        assert state.uploads == []
+        assert state.removes == []
+        assert _document_count() == before
+
+    def test_an_oversized_non_file_part_creates_no_row_or_storage_object(
+        self, admin_client: TestClient
+    ):
+        state = FakeStorageState()
+        _install_fake_storage(state)
+        before = _document_count()
+
+        response = admin_client.post(
+            "/admin/documents",
+            files={"file": ("a.pdf", _VALID_PDF, "application/pdf")},
+            data={"note": "x" * (8 * 1024 + 1)},
+        )
+
+        assert response.status_code == 400
+        assert state.uploads == []
+        assert state.removes == []
+        assert _document_count() == before
 
 
 class TestFailureConsistency:

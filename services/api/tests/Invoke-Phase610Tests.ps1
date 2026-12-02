@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -37,7 +37,7 @@ $envKeys = @(
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
     'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE', 'TOOLS_LIVE',
-    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE'
+    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE', 'PHASE14_LIVE'
 )
 $savedEnv = @{}
 foreach ($key in $envKeys) {
@@ -117,6 +117,7 @@ try {
     $env:AGENT_LIVE = '0'
     $env:TICKET_LIVE = '0'
     $env:PHASE13_LIVE = '0'
+    $env:PHASE14_LIVE = '0'
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -203,6 +204,26 @@ try {
     Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$phase13Clarification") -Destination $scratchMigrations
     Invoke-IsolatedSupabase migration up --local
     Invoke-TestPython -B $prep check-final-phase13
+    if ($Mode -eq 'Phase14Upgrade') {
+        Push-Location -LiteralPath $apiDir
+        try {
+            Invoke-TestPython -B -m tests.phase14_upgrade before (Join-Path $scratch 'before-phase14.json')
+        } finally { Pop-Location }
+    }
+    $phase14Migrations = $migrations | Where-Object { $_.Name -gt $phase13Clarification }
+    if ($phase14Migrations) {
+        foreach ($migration in $phase14Migrations) {
+            Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
+        }
+        Invoke-IsolatedSupabase migration up --local
+    }
+    if ($Mode -eq 'Phase14Upgrade') {
+        Push-Location -LiteralPath $apiDir
+        try {
+            Invoke-TestPython -B -m tests.phase14_upgrade after (Join-Path $scratch 'before-phase14.json')
+        } finally { Pop-Location }
+        return
+    }
 
     Push-Location -LiteralPath $apiDir
     try {
@@ -246,6 +267,19 @@ try {
             Invoke-TestPython -B -m tests.phase13_rollback
             return  # Retain business records until the disposable stack is discarded.
         }
+        if ($Mode -eq 'Phase14Rollback') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Invoke-TestPython -B -m tests.phase13_rollback --phase14
+            return
+        }
+        if ($Mode -eq 'Phase14Live') {
+            $env:PHASE14_LIVE = '1'
+            if ($TestPath) {
+                Invoke-TestPython @pytest -s @TestPath
+            } else {
+                Invoke-TestPython @pytest -s 'tests/test_phase14_live.py'
+            }
+        }
         if ($Mode -eq 'Phase13Manual') {
             $env:E2E_ANON_KEY = $stack.ANON_KEY
             Invoke-TestPython -B -m tests.run_phase8_browser --phase13-manual
@@ -280,7 +314,9 @@ try {
             Invoke-TestPython @pytest 'tests/test_rag_query_integration.py' 'tests/test_retrieval_integration.py'
             Invoke-TestPython @pytest -s 'tests/test_db_reliability_integration.py' `
                 'tests/test_ingestion_integration.py::test_large_document_with_statement_timeout'
-            Invoke-TestPython @pytest
+            $phase14Report = Join-Path $scratch 'phase14-verification.xml'
+            Invoke-TestPython @pytest "--junitxml=$phase14Report"
+            Invoke-TestPython -B -m tests.phase14_results $phase14Report
             $security = @(
                 'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
@@ -292,7 +328,8 @@ try {
                 'tests/test_phase_13_handoff.py',
                 'tests/test_phase_13_cross_operation.py',
                 'tests/test_phase_13_live.py::test_phase13_live_acceptance[restricted-finance]',
-                'tests/test_phase_13_continuation.py'
+                'tests/test_phase_13_continuation.py',
+                'tests/test_phase14_admission.py'
             )
             $security += Get-ChildItem -LiteralPath 'tests' -Filter 'test_phase_6_9_*.py' -File |
                 Select-Object -ExpandProperty FullName

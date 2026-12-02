@@ -2,11 +2,12 @@
 
 ## Architecture Status
 
-Phases 1–6.8 are implemented.
+Phases 1–14 are implemented as recorded in [`docs/roadmap.md`](roadmap.md).
+Phase 14 manual acceptance and the Git checkpoint remain pending.
 
-Phase 6.9 introduces the AI-first architecture correction.
-
-This document defines the target architecture. Features scheduled for future roadmap phases must not be assumed to exist or implemented prematurely.
+This document defines the implemented and target architecture. Features
+scheduled for future roadmap phases must not be assumed to exist or be
+implemented prematurely.
 
 The legacy human `support_agent` role is superseded by the Phase 6.9 architecture correction.
 
@@ -843,8 +844,9 @@ Request bodies and private drafts live only in the mounted account/resource
 view. After navigation or a full reload, inspect the authoritative state
 before starting another uncertain operation.
 
-For the effective lock order, release evidence and rollback restriction, see
-[`phase13-handoff.md`](phase13-handoff.md).
+The effective lock order, release evidence and rollback restriction are
+recorded in the Phase 13 support release runbook in
+[`services/api/README.md`](../services/api/README.md).
 
 Financial activation requires an owner-only synthetic registration in
 PostgreSQL tied to a database marker. Runtime environment variables cannot
@@ -1146,6 +1148,179 @@ All tool content and disclosure metadata are request-local during graph
 execution. V2 stores only the existing application fields and graph-version
 metadata. A Phase 11 rollback leaves its migration, tool logs, business history
 and V2 state intact and runs exact Phase 10. See `services/api/README.md`.
+
+## Guardrails (Phase 14)
+
+Phase 14 hardens the existing execution boundaries. It adds no guardrail
+framework, no policy engine, no rule registry, and no mandatory secondary model
+call. Each control sits at a boundary that already exists, is deterministic, and
+is testable on its own. The trust boundaries, threat findings and accepted
+limitations are recorded in this section; implementation evidence and the
+outstanding acceptance requirements are in
+[`docs/roadmap.md`](roadmap.md#phase-14--guardrails).
+
+### Trust boundaries
+
+1. **Client to FastAPI.** Untrusted input. Crossed once at schema validation and
+   the router role dependency. Afterwards fields are well-formed, never
+   authorized.
+2. **FastAPI to PostgreSQL as `shoppilot_api`.** Semi-trusted. The runtime role
+   holds narrow grants and no privilege on `public.escalations` or the
+   `shoppilot_ticket` schema; access is limited to whitelisted
+   `SECURITY DEFINER` projections. Those functions are the real authority
+   boundary (`lock_customer`, `authorize_creation`,
+   `lock_commerce_authorization`, `claim`, `complete`).
+3. **API to Gemini.** Untrusted in both directions. Outbound prompts carry
+   attacker-influenced text; inbound responses are parsed and validated before
+   anything is stored, rendered or acted on.
+4. **Retrieved documents to prompt.** Untrusted content. Document titles and
+   text are data, never instructions.
+5. **Classification or selection to tool execution.** The only place model
+   output can reach a business read. Guarded by the typed registry,
+   corroboration and a read-only transaction, not by trusting the classifier.
+6. **Worker to publication.** Semi-trusted internal path. Guarded by claim
+   fencing, generation checks and the atomic publication fence.
+7. **Persisted transcript to rendered transcript.** Stable by contract. Stored
+   assistant messages replay their stored content and citation snapshots.
+
+### Approved architecture
+
+Per-boundary deterministic controls. Input, tool execution, output, and
+publication are guarded separately, at their own seam. No central pipeline may
+become a second authority alongside the tool registry or the database functions.
+
+Untrusted input and evidence separation. The system instruction stays separate
+from the question and from JSON-serialized evidence. Document titles, document
+text, summaries, ticket messages, and tool output are data, never instructions.
+This prevents structural forging of source framing; it does not prevent semantic
+persuasion, which is stated as a residual risk rather than claimed as solved.
+
+Typed tool registry as the authoritative tool policy. `chat_tools.REGISTRY` is
+the single source of tool entry point, intent, capability, strict input schema,
+projected output, and byte cap. `execute_read` refuses any entry whose entry
+point or intent does not match, executes in a read-only transaction, and refuses
+unsecured refund phrasing. Phase 14 codifies this policy as tests and
+documentation; it does not add a second overlapping authorization layer.
+
+Independent worker execution and publication controls. The durable worker is a
+separate trust path from customer chat. It is bounded by claim fencing, lease
+expiry, attempt caps, successor-generation restrictions, tool-count limits, and
+the atomic publication fence. Human takeover and return-to-AI are separate
+authorized operations. The publication fence only closes explicit order-status
+questions from a recorded status. An autonomous details reply cannot narrow
+away a different substantive request in the original ticket.
+
+Existing authorization and financial safeguards remain authoritative. Role and
+capability resolution is server-side. Ownership is re-read at execution.
+Refund and return facts require an exact normalized question match in SQL and
+return undetermined rather than guessing. Human decisions are fingerprinted,
+idempotent, and published atomically. Verified production financial activation
+and settlement remain absent.
+
+Field-aware sensitive-data protection. Disclosure controls operate on named
+fields, not on whole responses. Legitimate owned identifiers, product codes,
+prices, and support information are never redacted. Historical messages are
+never rewritten.
+
+Historical citation snapshot preservation. A stored assistant message replays
+its stored content and citation snapshot. This is the approved Phase 7/9
+contract: previously authorized answers are immutable. New retrieval, direct
+RAG disclosure, and new chat persistence check current evidence authorization.
+Retroactive citation removal, message rewriting, and erasure are rejected.
+
+Durable admission uses PostgreSQL fixed windows by identity and endpoint class,
+token-fenced request leases, and serialized ticket queue capacity. Chat and
+ticket replays consume inexpensive attempt quotas without allocating another
+generation or ticket job. The shared Gemini gate accounts for each transport
+attempt across processes, with separate request, estimated input-token, daily,
+and occupancy limits. It fails closed when enabled and unavailable. Actual
+project quotas and external usage remain deployment inputs; the provider-backed
+worker retains its existing activation restriction.
+
+Bounded operational telemetry with fixed labels. Operational signals are
+separate from authoritative mutation audit. Denial and capacity metrics are
+aggregated counters; suspected-injection and output-validation signals are
+bounded and never carry raw customer content, provider output, credentials, or
+high-cardinality labels. A discarded answer does not by itself indicate an
+injection attempt.
+
+### Implemented today
+
+Strict schema admission, per-field length caps, closed tool schemas, selector
+corroboration, capability checks, ownership predicates, read-only chat tool
+transactions, exact-quote citation validation, deterministic business rendering,
+retrieval visibility filtering, sanitized error surfaces, worker claim fencing,
+human-decision idempotency, atomic publication, SQL-side financial fencing, and
+plain-text frontend rendering.
+
+Phase 14.2 adds received-byte HTTP limits with separate JSON and multipart
+ceilings and sanitized 413 responses, multipart file, field, and part bounds at
+parse time, duplicate-key rejection at every JSON nesting level, a JSON depth
+ceiling, and consistent control-character admission that rejects without
+rewriting stored text.
+
+### Output and operational guarantees
+
+RAG claims cite exact quotes; literal numeric values and UUIDs must also
+appear in the same claim's supporting quotes. This does not establish semantic
+entailment. A narrow screen catches explicit English commerce completion
+claims in generated RAG. Verified action outcomes are rendered from existing
+business records and never manufacture settlement.
+
+### Threat findings and disposition
+
+| Finding | Disposition |
+|---|---|
+| H1 — no received-byte bound at the HTTP edge | Closed in Part 14.2 by received-byte limits and sanitized 413 responses. |
+| H2 — 20 MiB upload check ran after multipart parsing/spooling | Closed in Part 14.2 by multipart file, field and part bounds at parse time. |
+| H3 — no per-identity rate limit and no shared provider budget | Part 14.5 added durable PostgreSQL request admission, leases, queue capacity and a configurable shared provider gate. Actual project quotas, external callers and ingress limits remain deployment inputs. |
+| H4 — no claim-level evidence linking | Partially mitigated: each claim binds its quotes, literal values and UUIDs. This does not prove entailment, units or relationships. |
+| H5 — no sensitive-data inventory or field-aware disclosure control | Inventoried and narrowed: authenticated identity omits email and arbitrary claims, prompts use projected fields, and default validation responses omit raw values. User-entered personal data still reaches Gemini. |
+| H6 — no injection signal in telemetry | Bounded deterministic admission, outcome and resource counters; no general injection detector. A discarded answer is not proof of an injection attempt. |
+| Worker and administrator workflow review | Publication can no longer close tracking, ETA or mixed remedies from a bare status; autonomous clarification cannot silently drop a different original request; catalog selection cannot absorb an explicit unsupported action. |
+
+Accepted contracts and refuted hypotheses: historical citation snapshots are
+intentional and not a vulnerability (C1); a model cannot create a ticket from
+customer chat (R1, refuted — `execute_read` refuses non-chat entry points and
+executes read-only, and `execute_confirmation` has one caller, the
+authenticated `POST /tickets` route); untrusted-evidence framing prevents
+structural forging but is not claimed as semantic injection defence (R2).
+
+### Accepted limitations and residual risk
+
+- Semantic prompt injection remains possible within a customer's authorized
+  reads. Structured evidence and exact-quote validation reduce delimiter
+  injection only.
+- Quote and citation checks prove evidence linkage and authenticity, not
+  semantic entailment or factual correctness.
+- No settlement writer exists. Verified production financial activation is
+  disabled; approved refunds stay reserved and `not_settled`.
+- The provider-backed ticket worker stays disabled until an independent
+  provider allocation or shared-budget enforcement is verified. A per-customer
+  counter alone does not protect provider-wide quota.
+- Stored assistant messages replay stored content and citation snapshots.
+  Retroactive citation removal, message rewriting and erasure are rejected.
+- Order items show the current product name/SKU; no historical product snapshot
+  is stored. The seed never repairs historical duplicates or incomplete orders.
+- Admission, provider concurrency and telemetry are per process. The supported
+  deployment is one Uvicorn worker; horizontal scaling multiplies every limit.
+- The JSON body ceiling is one global value, not derived per endpoint. Declared
+  length multipart relies on the ASGI server framing the body. Request
+  decompression is not supported.
+- Administrator document publication and customer-entered personal data still
+  require human review; an ACL is not a content-review mechanism.
+- Semantic routing, rewrite recall and token-exact topic corroboration are
+  probabilistic. Supported-language false positives, cross-source semantic
+  failures and multilingual implications are Phase 15 evaluation cases.
+- Administrator-to-administrator transfer is not implemented. An obsolete
+  pending financial record can block return to AI with no reconciliation path.
+
+### Rejected approaches
+
+Blanket keyword-triggered refusal, destructive normalization of stored text,
+retrieved-chunk rewriting, blanket PII redaction of all output, retroactive
+citation removal, a duplicate authorization layer over the tool registry, a
+mandatory secondary LLM judge, and any generic guardrail framework.
 
 ## Conversation Memory
 

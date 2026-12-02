@@ -240,6 +240,22 @@ def _post(client: TestClient, payload: dict, headers: dict | None = None):
 
 
 class TestRoleAccess:
+    def test_customer_does_not_receive_evidence_hidden_during_generation(
+        self, customer_client: TestClient, providers: Providers, kb: Seed, monkeypatch,
+    ):
+        generate = providers.generation.generate
+
+        def hide_after_retrieval(prompt, **kwargs):
+            assert prompt.sources[0].document_id == kb.public_id
+            with _connect() as conn:
+                conn.execute("UPDATE public.documents SET visibility='internal' WHERE id=%s", (kb.public_id,))
+            return generate(prompt, **kwargs)
+
+        monkeypatch.setattr(providers.generation, "generate", hide_after_retrieval)
+        response = _post(customer_client, {"query": _QUERY})
+        assert response.status_code == 200
+        assert response.json() == {"answer": INSUFFICIENT_EVIDENCE_MESSAGE, "citations": []}
+
     def test_customer_receives_public_only_citations(
         self, customer_client: TestClient, providers: Providers, kb: Seed
     ):

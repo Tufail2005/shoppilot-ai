@@ -15,13 +15,16 @@ from uuid import uuid4
 import psycopg
 from google import genai
 from google.genai import types
+from pydantic import TypeAdapter
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from app.core.observability import record_guardrail_outcome
+from app.core.provider_budget import SharedProviderBudget
 from app.core.provider_concurrency import ProviderBusyError, ProviderLimiters
 from app.core.provider_retry import SDK_RETRY_ATTEMPTS_DISABLED, RetryPolicy, provider_failure_kind, retry_after_seconds
 from app.repositories.ticket_jobs import WorkerDatabase
-from app.services.embeddings import EmbeddingError, GeminiEmbeddingProvider
+from app.services.embeddings import EMBEDDING_MODEL, EmbeddingError, GeminiEmbeddingProvider
 from app.services.generation import GenerationError, GeminiGenerationProvider
 from app.services.ticket_context import TicketClaim
 from app.services.ticket_graph import Investigation, LostClaim, compile_graph
@@ -165,6 +168,7 @@ class TicketWorker:
         if result and result.get("error") == "evidence_changed":
             await self.release(claim, "evidence_changed")
         elif result and result.get("error"):
+            record_guardrail_outcome("invalid_candidate")
             await self.release(claim, "internal_error")
         elif result:
             self.counts["completed"] += 1
@@ -173,6 +177,8 @@ class TicketWorker:
             if result["refund_decision_id"] is not None:
                 self.counts["refund_decision"] += 1
             logger.info("Ticket outcome committed: %s", result["status"])
+        else:
+            record_guardrail_outcome("stale_candidate")
 
     async def once(self):
         job = await self.database.call("SELECT shoppilot_ticket.claim(%s)", self.instance_id)
@@ -237,6 +243,7 @@ async def run():
     daily = int(os.environ["TICKET_WORKER_DAILY_HTTP_LIMIT"])
     if not 3 <= daily <= 100000:
         raise RuntimeError("Invalid worker HTTP quota")
+    shared_budget_enabled = TypeAdapter(bool).validate_python(os.getenv("GEMINI_SHARED_BUDGET", "false"))
     async with AsyncConnectionPool(dsn, min_size=1, max_size=2, timeout=.5, max_waiting=4,
                                    kwargs={"connect_timeout": 5}, open=False) as pool:
         await pool.wait(timeout=10)
@@ -256,9 +263,17 @@ async def run():
         worker = None
         try:
             policy = RetryPolicy(max_attempts=1)
-            generation = GeminiGenerationProvider(client, model=os.getenv("TICKET_GEMINI_GENERATION_MODEL",
-                "gemini-3.5-flash-lite"), timeout_seconds=10, retry_policy=policy)
-            embedding = GeminiEmbeddingProvider(client, timeout_seconds=6, retry_policy=policy)
+            model = os.getenv("TICKET_GEMINI_GENERATION_MODEL", "gemini-3.5-flash-lite")
+            generation_budget = embedding_budget = None
+            if shared_budget_enabled:
+                generation_budget = SharedProviderBudget(dsn, "generation", model)
+                embedding_budget = SharedProviderBudget(dsn, "embedding", EMBEDDING_MODEL)
+                await asyncio.to_thread(generation_budget.ensure_ready)
+                await asyncio.to_thread(embedding_budget.ensure_ready)
+            generation = GeminiGenerationProvider(client, model=model, timeout_seconds=10, retry_policy=policy,
+                                                  shared_budget=generation_budget)
+            embedding = GeminiEmbeddingProvider(client, timeout_seconds=6, retry_policy=policy,
+                                                shared_budget=embedding_budget)
             health_path = os.getenv("TICKET_WORKER_HEALTH_PATH")
             worker = TicketWorker(db,generation,embedding,WorkerQuota(daily),Path(health_path) if health_path else None)
             stop = asyncio.Event()

@@ -2,6 +2,8 @@ import hashlib
 import json
 import uuid
 
+from app.core.admission import admit
+
 from fastapi import HTTPException, status
 from psycopg import AsyncCursor, errors
 from psycopg_pool import PoolTimeout
@@ -178,6 +180,7 @@ async def create_ticket(
                 return replay | {"disposition": "replayed"} if confirmation else replay
         raise RuntimeError("Ticket creation returned no row")
 
+    await admit(cursor, "ticket_create", user_id)
     scheduling_audit = {}
     if ticket["assigned_to_type"] == "ai":
         job_id = await ticket_jobs.enqueue_initial(cursor, user_id, ticket["id"])
@@ -247,6 +250,7 @@ async def update_ticket(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only admins can update tickets",
         )
+    await admit(cursor, "admin_write", user_id)
 
     # Refuse an empty PATCH request.
     if not updates:

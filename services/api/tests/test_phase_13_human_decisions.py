@@ -199,6 +199,17 @@ def test_strict_admin_decision_body(admin_client, generic):
     assert _post(admin_client, uuid4(), "reject", payload).status_code == 404
 
 
+@pytest.mark.parametrize("path", [
+    "/admin/escalations?status=private-validation-sentinel",
+    "/admin/tickets/private-validation-sentinel/handoff-state",
+])
+def test_admin_read_validation_does_not_echo_input(admin_client, path):
+    response = admin_client.get(path)
+    assert response.status_code == 422
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "private-validation-sentinel" not in response.text
+
+
 def test_auth_database_failure_is_sanitized_and_no_store(admin_client, generic, monkeypatch):
     target = _generic(generic)
     payload = _payload(generic.db, target, reason="Needs review")
@@ -464,6 +475,7 @@ def test_worker_and_human_compete_after_fact_import(finance):
         future = executor.submit(worker)
         ready.wait()
         assert _decision(api, target, "approve", old) == {"error": "stale_fingerprint"}
+        api.commit()
         assert future.result(timeout=5)["refund_decision_id"]
     assert finance.reserved() == Decimal("50.00")
 

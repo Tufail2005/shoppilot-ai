@@ -4,6 +4,7 @@ from contextlib import aclosing, asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
@@ -15,8 +16,11 @@ from app.core.observability import (
     CorrelationMiddleware,
     configure_logging,
     log_dependency_failure,
+    record_guardrail_outcome,
 )
+from app.core.provider_budget import SharedProviderBudget
 from app.core.provider_concurrency import ProviderLimiters, SHUTDOWN_GRACE_SECONDS
+from app.core.request_limits import RequestLimitMiddleware, sanitized_validation_response
 from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
 from app.routers import (
     admin,
@@ -36,6 +40,7 @@ from app.services.document_recovery import (
     stop_document_recovery,
 )
 from app.services.documents import aclose_document_cancellation
+from app.services.embeddings import EMBEDDING_MODEL
 from app.services.ingestion import close_cpu_executor, start_cpu_executor
 from app.storage import (
     close_cleanup_executor,
@@ -80,9 +85,25 @@ async def _database_capacity_handler(request, exc):
     return _database_unavailable(exc)
 
 
+async def _queue_capacity_handler(request, exc):
+    if exc.diag.constraint_name != "ticket_queue_capacity":
+        return _database_unavailable(exc)
+    record_guardrail_outcome("queue_capacity")
+    headers = {"Retry-After": "5"}
+    if request.url.path.startswith("/admin/"):
+        headers["Cache-Control"] = "no-store"
+    return JSONResponse(status_code=503, content={"detail": "Ticket processing is at capacity."}, headers=headers)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_provider_budget(settings)
+    if settings.environment.casefold() == "production" and settings.gemini_api_key and not settings.gemini_shared_budget:
+        raise RuntimeError("Production Gemini requires a verified shared quota configuration")
+    if settings.gemini_shared_budget:
+        for group, model in (("generation", settings.gemini_generation_model), ("embedding", EMBEDDING_MODEL)):
+            budget = SharedProviderBudget(str(settings.database_url), group, model)
+            await asyncio.to_thread(budget.ensure_ready)
 
     limiters = ProviderLimiters.from_settings(settings)
     app.state.provider_limiters = limiters
@@ -134,7 +155,18 @@ app.add_exception_handler(TooManyRequests, _database_capacity_handler)
 app.add_exception_handler(PoolClosed, _database_capacity_handler)
 app.add_exception_handler(psycopg.errors.QueryCanceled, _database_capacity_handler)
 app.add_exception_handler(psycopg.OperationalError, _database_capacity_handler)
+app.add_exception_handler(psycopg.errors.RaiseException, _queue_capacity_handler)
+app.add_exception_handler(RequestValidationError, sanitized_validation_response)
 
+
+app.add_middleware(
+    RequestLimitMiddleware,
+    json_limit=settings.max_json_body_bytes,
+    multipart_limit=settings.max_multipart_body_bytes,
+    # The only route that parses multipart. Everything else stays at the
+    # JSON ceiling even if it claims multipart/form-data.
+    multipart_paths=("/admin/documents",),
+)
 
 app.add_middleware(
     CORSMiddleware,

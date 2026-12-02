@@ -50,6 +50,7 @@ _LABEL_KEYS = {
     "rating",
     "route",
     "tool",
+    "reason",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}

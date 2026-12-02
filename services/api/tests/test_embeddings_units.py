@@ -375,6 +375,7 @@ def _settings_with(key, timeout_seconds=10.0):
         gemini_api_key=key,
         gemini_embedding_timeout_seconds=timeout_seconds,
         gemini_retry_max_attempts=2,
+        gemini_shared_budget=False,
         gemini_retry_initial_delay_seconds=0.25,
         gemini_retry_window_seconds=3.0,
     )

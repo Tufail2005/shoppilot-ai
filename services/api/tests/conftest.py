@@ -250,6 +250,27 @@ def client():
         yield test_client
 
 
+@pytest.fixture(scope="session")
+def admission_test_database():
+    if not os.environ.get("TEST_STACK_ID"):
+        yield None
+        return
+    _require_isolated_stack()
+    with Connection.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        yield conn
+
+
+@pytest.fixture(autouse=True)
+def isolate_operational_admission(request, admission_test_database):
+    """Keep shared seed users from spending another test's admission window."""
+    yield
+    if admission_test_database is not None and (
+        "client" in request.fixturenames or "queue_db" in request.fixturenames
+    ):
+        admission_test_database.execute("DELETE FROM shoppilot_guardrail.request_windows")
+        admission_test_database.execute("DELETE FROM shoppilot_guardrail.request_leases")
+
+
 @pytest.fixture
 def customer_client(client: TestClient) -> Generator[TestClient, None, None]:
     """TestClient authenticated as a customer."""

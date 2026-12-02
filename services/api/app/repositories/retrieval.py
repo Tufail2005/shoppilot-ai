@@ -69,7 +69,22 @@ async def retrieve_chunks(
     return [dict(zip(column_names, row, strict=True)) for row in rows]
 
 
-# The repository module deliberately exposes no helper beyond
-# retrieve_chunks: chunk creation/deletion stays with
-# repositories/documents.py (ingestion), and results carry no
-# embedding values.
+async def citations_still_visible(cursor, *, pairs, user_id, role, visibility) -> bool:
+    chunks, documents = zip(*pairs)
+    await cursor.execute(
+        """
+        SELECT NOT EXISTS (
+            SELECT 1 FROM unnest(%s::uuid[], %s::uuid[]) AS cited(chunk_id, document_id)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM public.document_chunks c
+                JOIN public.documents d ON d.id=c.document_id
+                WHERE c.id=cited.chunk_id AND d.id=cited.document_id
+                  AND d.status='ready' AND d.visibility::text=ANY(%s)
+            )
+        ) AND EXISTS (
+            SELECT 1 FROM public.profiles WHERE id=%s AND role::text=%s
+        )
+        """,
+        (list(chunks), list(documents), list(visibility), user_id, role),
+    )
+    return (await cursor.fetchone())[0]

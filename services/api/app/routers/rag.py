@@ -18,6 +18,7 @@ from psycopg_pool import AsyncConnectionPool
 from starlette.exceptions import HTTPException
 
 from app.auth import require_role
+from app.core.admission import expensive_request
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
 from app.db import get_db
 from app.schemas.rag import RagCitationOut, RagQueryIn, RagQueryOut
@@ -89,14 +90,16 @@ async def query_knowledge_base(
 ):
     # The role comes exclusively from the server-side profiles lookup;
     # the request body has no influence on it (extra="forbid").
-    result = await rag_service.answer_query(
-        pool,
-        embedding_provider,
-        generation_provider,
-        query=payload.query,
-        user_role=current_user["role"],
-        limiters=limiters,
-    )
+    async with expensive_request(pool, operation="rag_query", kind="interactive", actor=current_user["id"]):
+        result = await rag_service.answer_query(
+            pool,
+            embedding_provider,
+            generation_provider,
+            query=payload.query,
+            user_role=current_user["role"],
+            disclosure_user_id=current_user["id"],
+            limiters=limiters,
+        )
 
     return RagQueryOut(
         answer=result.answer,

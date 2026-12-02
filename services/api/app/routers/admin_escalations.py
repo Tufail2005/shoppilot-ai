@@ -2,13 +2,14 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from app.auth import require_role
+from app.core.admission import admit_attempt
+from app.core.request_limits import sanitized_validation_response
 from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
 from app.schemas.escalations import (
     EscalationDetailOut,
@@ -38,7 +39,7 @@ class EscalationRoute(APIRoute):
                         status_code=422, content={"detail": "Provide valid escalation decision fields."},
                     )
                 else:
-                    response = await request_validation_exception_handler(request, exc)
+                    response = await sanitized_validation_response(request, exc)
             except (*DATABASE_UNAVAILABLE_ERRORS, PoolTimeout, PoolClosed, TooManyRequests):
                 # Dependency failures can happen before the decision service
                 # takes over (for example during the initial admin lookup).
@@ -118,6 +119,7 @@ async def approve_escalation(
     current_user: Annotated[dict, Depends(escalations_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await escalations_service.decide(
         pool, user_id=uuid.UUID(current_user["id"]), escalation_id=escalation_id, action="approve", payload=payload,
     )
@@ -129,6 +131,7 @@ async def reject_escalation(
     current_user: Annotated[dict, Depends(escalations_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await escalations_service.decide(
         pool, user_id=uuid.UUID(current_user["id"]), escalation_id=escalation_id, action="reject", payload=payload,
     )
@@ -140,6 +143,7 @@ async def acknowledge_escalation(
     current_user: Annotated[dict, Depends(escalations_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await escalations_service.decide(
         pool, user_id=uuid.UUID(current_user["id"]), escalation_id=escalation_id, action="acknowledge", payload=payload,
     )

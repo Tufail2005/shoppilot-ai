@@ -36,7 +36,7 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     const foreign = await order(await customer());
 
     await visit(page, "/tickets/new", owner);
-    await page.getByLabel("Subject").fill("Where is my order?");
+    await page.getByLabel("Subject").fill("What is the status of my order?");
     await page.getByRole("button", { name: "Create ticket", exact: true }).click();
     await expect(page.getByText("Please select the order you want me to check.")).toBeVisible();
     const picker = page.getByLabel("Related order");
@@ -63,6 +63,32 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await expect(page.getByText("Please check this order.", { exact: true })).toHaveCount(1);
     await expect(page.getByText("Your linked order status is: shipped.")).toHaveCount(1);
     await expect(page.getByText("Resolved", { exact: true })).toBeVisible();
+  });
+
+  test("chat keeps hostile text inert and retries temporary admission rejection with the same key", async ({ page }) => {
+    await visit(page, "/chat", await customer());
+    const attempts: unknown[] = [];
+    await page.route("**/conversations/*/messages", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      attempts.push(route.request().postDataJSON());
+      if (attempts.length > 1) return route.continue();
+      return route.fulfill({
+        status: 429,
+        headers: { "Retry-After": "1", "Access-Control-Allow-Origin": new URL(page.url()).origin },
+        json: { detail: "Too many requests. Try again shortly." },
+      });
+    });
+    const hostile = '<img src=x onerror="window.__phase14Executed=true"><script>alert(1)</script> [click](javascript:alert(1)) \u202E [source 99]';
+    await page.locator("#chat-message").fill(hostile);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByText("Too many requests. Try again shortly.")).toBeVisible();
+    await page.getByRole("button", { name: "Retry last message" }).click();
+    const message = page.getByRole("article").filter({ hasText: hostile });
+    await expect(message).toHaveCount(1);
+    await expect(message.locator("img, script, a")).toHaveCount(0);
+    expect(await page.evaluate(() => "__phase14Executed" in window)).toBe(false);
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toEqual(attempts[0]);
   });
 
   test("a follow-up uses committed conversation memory after reload", async ({ page }) => {

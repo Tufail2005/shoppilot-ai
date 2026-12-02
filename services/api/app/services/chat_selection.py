@@ -19,6 +19,10 @@ _MIXED = re.compile(
     r"|\b(?:orders?|tickets?|purchases|support requests?)\s+(?:and|or)\s+(?:my |the )?(?:orders?|tickets?|refunds?)\b"
     r"|\?\s+\S"
 )
+_ATTRIBUTED_QUOTE = re.compile(
+    r'(?P<question>[^?]+\?) (?:i am|i\'m) quoting (?:"[^"]+"|“[^”]+”)'
+    r"(?: as (?:an example|context))?"
+)
 _ACTION_PREFIX = (
     r"^(?:please )?(?:(?:can|could|would|will) you |(?:i want|i need|i'd like) (?:you )?to )?(?:please )?"
 )
@@ -55,6 +59,9 @@ def unavailable_order_facts(text: str) -> bool:
 
 
 def conflicting_request(text: str, intent: str | None = None) -> bool:
+    if intent == "knowledge" and (quoted := _ATTRIBUTED_QUOTE.fullmatch(text)):
+        # This is only a routing predicate. The question and quote still reach RAG intact.
+        text = quoted["question"]
     ids = re.findall(rf"(?<![\w-]){_UUID}(?![\w-])", text)
     if _MIXED.search(text) or len(ids) > 1:
         return True

@@ -4,13 +4,14 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from app.auth import require_role
+from app.core.admission import admit_attempt
+from app.core.request_limits import sanitized_validation_response
 from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
 from app.schemas.ticket_handoff import (
     AdminTicketMessageIn,
@@ -40,7 +41,7 @@ class TicketHandoffRoute(APIRoute):
                         status_code=422, content={"detail": "Provide valid ticket handoff fields."},
                     )
                 else:
-                    response = await request_validation_exception_handler(request, exc)
+                    response = await sanitized_validation_response(request, exc)
             except (*DATABASE_UNAVAILABLE_ERRORS, PoolTimeout, PoolClosed, TooManyRequests):
                 response = JSONResponse(
                     status_code=503, content={"detail": "Database temporarily unavailable."},
@@ -83,6 +84,7 @@ async def takeover(
     current_user: Annotated[dict, Depends(admin_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await handoff_service.takeover(
         pool, user_id=uuid.UUID(current_user["id"]), ticket_id=ticket_id, payload=payload,
     )
@@ -95,6 +97,7 @@ async def post_message(
     current_user: Annotated[dict, Depends(admin_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await handoff_service.post_message(
         pool, user_id=uuid.UUID(current_user["id"]), ticket_id=ticket_id, payload=payload,
     )
@@ -107,6 +110,7 @@ async def return_to_ai(
     current_user: Annotated[dict, Depends(admin_access)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await handoff_service.return_to_ai(
         pool, user_id=uuid.UUID(current_user["id"]), ticket_id=ticket_id, payload=payload,
     )

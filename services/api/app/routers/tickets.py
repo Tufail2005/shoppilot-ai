@@ -9,6 +9,7 @@ from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool
 
 from app.auth import get_current_user
+from app.core.admission import admit_attempt
 from app.db import get_db
 from app.schemas.chat_tools import ConfirmTicket
 from app.schemas.tickets import (
@@ -108,6 +109,7 @@ async def create_ticket(
     user_id = uuid.UUID(current_user["id"])
 
     if payload.client_request_id is not None:
+        await admit_attempt(pool, "ticket_attempt", user_id)
         async def watch_disconnect(scope):
             while (await request.receive())["type"] != "http.disconnect":
                 pass
@@ -131,6 +133,7 @@ async def create_ticket(
             raise error
         return JSONResponse(status_code=499, content={"detail": "Client disconnected"})
 
+    await admit_attempt(pool, "ticket_attempt", user_id)
     async with pool.connection() as conn:
         async with conn.cursor() as cursor:
             ticket = await tickets_service.create_ticket(
@@ -217,6 +220,7 @@ async def reply_to_ticket(
     current_user: Annotated[dict, Depends(get_current_user)],
     pool: AsyncConnectionPool = Depends(get_db),
 ):
+    await admit_attempt(pool, "customer_reply", uuid.UUID(current_user["id"]))
     async with pool.connection(timeout=.5) as conn, conn.cursor() as cursor:
         await cursor.execute("SET LOCAL statement_timeout = '2s'")
         await cursor.execute("SET LOCAL lock_timeout = '1s'")

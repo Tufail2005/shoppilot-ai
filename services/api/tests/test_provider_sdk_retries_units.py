@@ -33,6 +33,7 @@ def _settings(**overrides):
         "gemini_generation_timeout_seconds": 5.0,
         "gemini_generation_model": "gemini-test",
         "gemini_retry_max_attempts": 1,
+        "gemini_shared_budget": False,
         "gemini_retry_initial_delay_seconds": 0.01,
         "gemini_retry_window_seconds": 5.0,
     }

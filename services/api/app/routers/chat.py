@@ -35,6 +35,7 @@ from app.auth import require_role
 from app.core.config import get_settings
 from app.core.observability import log_dependency_failure
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
+from app.core.admission import admit_attempt
 from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
 from app.schemas.chat import (
     ChatIn,
@@ -274,6 +275,7 @@ async def send_message(
     budget = asyncio.timeout_at(deadline_at)
     try:
         async with budget:
+            await admit_attempt(pool, "chat_attempt", user_id)
             prepared = await chat_service.prepare_chat(
                 pool,
                 user_id=user_id,

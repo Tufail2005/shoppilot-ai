@@ -916,11 +916,18 @@ def escalation_shape_failures(conn):
     ).format(sql.SQL(predicate))).fetchall()
 
 
-def check_final_phase13(conn):
+def check_final_phase13(conn, *, fresh_replay=False):
     migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
-    expected = {path.name.split("_")[0] for path in migrations.glob("*.sql")}
+    expected = {
+        version for path in migrations.glob("*.sql")
+        if (version := path.name.split("_")[0]) <= "20261201180000"
+    }
+    assert len(expected) == 27
     actual = {row[0] for row in conn.execute("select version from supabase_migrations.schema_migrations")}
-    assert actual == expected and len(actual) == 27
+    if fresh_replay:
+        # The fresh caller also verifies the complete migration inventory.
+        actual = {version for version in actual if version <= "20261201180000"}
+    assert actual == expected
     assert escalation_shape_failures(conn) == []
     assert conn.execute(
         "select p.prosecdef,p.proconfig,pg_get_userbyid(p.proowner),array("
@@ -980,7 +987,7 @@ def main():
             check_claim_schema(conn)
             check_phase11_schema(conn)
             check_phase13_schema(conn, decisions=True, handoff=True)
-            check_final_phase13(conn)
+            check_final_phase13(conn, fresh_replay=True)
             check_clean_database(conn, audit_count=0)
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:

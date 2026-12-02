@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
+from app.core.text_admission import reject_disallowed_control_characters
+
 # Mirrors public.escalation_status plus the Phase 13 review value.
 EscalationStatus = Literal[
     "pending",
@@ -154,7 +156,10 @@ def _normalize_decision_reason(value):
     if isinstance(value, str):
         if "\x00" in value or any("\ud800" <= char <= "\udfff" for char in value):
             raise ValueError("Invalid Unicode in decision reason")
-        return re.sub(r"[ \t\n\r\f\v]+", " ", value).strip(" ")
+        normalized = re.sub(r"[ \t\n\r\f\v]+", " ", value).strip(" ")
+        # Phase 14.2: the existing whitespace contract stays; control
+        # characters are rejected, never rewritten.
+        return reject_disallowed_control_characters(normalized)
     return value
 
 

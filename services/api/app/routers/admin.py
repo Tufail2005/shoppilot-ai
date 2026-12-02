@@ -1,11 +1,22 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.routing import APIRoute
 from psycopg_pool import AsyncConnectionPool
 from storage3 import SyncStorageClient
 
 from app.auth import require_role
+from app.core.admission import admit_attempt, expensive_request
 from app.core.provider_concurrency import ProviderLimiters, get_provider_limiters
 from app.db import get_db
 from app.schemas.documents import (
@@ -18,9 +29,47 @@ from app.services.embeddings import EmbeddingProvider, get_embedding_provider
 from app.storage import get_storage
 
 
+# Phase 14.2: Starlette defaults allow 1000 files and 1000 fields per
+# multipart body. The upload route accepts exactly one file plus a few
+# short form fields, and FastAPI parses the form before dependencies and
+# handlers run, so the parse itself must be bounded here.
+_MAX_UPLOAD_FILES = 1
+_MAX_UPLOAD_FIELDS = 4
+_MAX_UPLOAD_PART_BYTES = 8 * 1024
+
+
+class BoundedFormRoute(APIRoute):
+    """Parse the multipart body once, with explicit structural limits.
+
+    The parsed form is cached on the request, so FastAPI's own
+    ``request.form()`` reuses it instead of parsing again.
+    """
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def bounded(request: Request):
+            try:
+                await request.form(
+                    max_files=_MAX_UPLOAD_FILES,
+                    max_fields=_MAX_UPLOAD_FIELDS,
+                    max_part_size=_MAX_UPLOAD_PART_BYTES,
+                )
+            except Exception:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="There was an error parsing the body",
+                ) from None
+
+            return await handler(request)
+
+        return bounded
+
+
 router = APIRouter(
     prefix="/admin",
     tags=["admin"],
+    route_class=BoundedFormRoute,
 )
 
 # Module-level so tests can override the resolved user through
@@ -86,15 +135,16 @@ async def upload_document(
     ] = None,
 ):
     try:
-        return await documents_service.upload_document(
-            pool,
-            storage,
-            user_role=current_user["role"],
-            upload=file,
-            visibility=visibility,
-            embedding_provider=embedding_provider,
-            limiters=limiters,
-        )
+        async with expensive_request(pool, operation="document_upload", kind="upload", actor=current_user["id"]):
+            return await documents_service.upload_document(
+                pool,
+                storage,
+                user_role=current_user["role"],
+                upload=file,
+                visibility=visibility,
+                embedding_provider=embedding_provider,
+                limiters=limiters,
+            )
     finally:
         await file.close()
 
@@ -116,6 +166,7 @@ async def delete_document(
     # Admin-only: deletion is destructive and irreversible, and the
     # documents table has no creator column to scope any non-admin
     # deletion right to their own uploads.
+    await admit_attempt(pool, "admin_write", current_user["id"])
     await documents_service.delete_document(
         pool,
         storage,
@@ -141,6 +192,7 @@ async def update_document_visibility(
     # non-admin update right to their own uploads (the same rationale as
     # the admin-only deletion in Phase 5.8). Changing
     # visibility never touches Storage, chunks, or embeddings.
+    await admit_attempt(pool, "admin_write", current_user["id"])
     return await documents_service.update_document_visibility(
         pool,
         document_id=document_id,

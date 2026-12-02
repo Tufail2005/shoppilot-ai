@@ -25,6 +25,8 @@ from app.core.provider_concurrency import (
     ProviderLimiters,
     run_bounded,
 )
+from app.core.observability import record_guardrail_outcome
+from app.core.provider_budget import SharedProviderBudget
 from app.core.provider_retry import (
     KIND_RATE_LIMITED,
     KIND_TIMEOUT,
@@ -113,9 +115,11 @@ class GeminiGenerationProvider:
         model: str,
         timeout_seconds: float | None = None,
         retry_policy: RetryPolicy | None = None,
+        shared_budget: SharedProviderBudget | None = None,
     ):
         self._client = client
         self._model = model
+        self._shared_budget = shared_budget
         # Phase 6.6: the per-request SDK HTTP timeout, in seconds (the
         # unit ``interactions.create(timeout=...)`` expects). ``None``
         # omits the keyword entirely, so a directly constructed provider
@@ -228,9 +232,19 @@ class GeminiGenerationProvider:
 
             return self._client.interactions.create(**kwargs)
 
+        attempt = _attempt
+        if self._shared_budget is not None:
+            input_bytes = len(instruction.encode()) + sum(len(item.text.encode()) for item in contents)
+            input_bytes += len(str(response_format).encode())
+
+            def attempt():
+                return self._shared_budget.call(
+                    _attempt, input_bytes=input_bytes, deadline_at=deadline_at, cancel_event=cancel_event,
+                )
+
         try:
             response = call_with_retries(
-                _attempt,
+                attempt,
                 policy=policy,
                 cancel_event=cancel_event,
                 deadline_at=deadline_at,
@@ -343,6 +357,26 @@ _CITATION_MARKUP = re.compile(
     re.IGNORECASE,
 )
 
+# Compare literal values, not their meanings, units or relationships.
+_CLAIM_VALUE = re.compile(
+    r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    r"|(?<!\w)\d+(?:[.,]\d+)*(?!\w)", re.IGNORECASE,
+)
+# shortcut: explicit English action reports only; evaluate broader semantic coverage in Phase 15.
+_ACTION_REPORT = re.compile(
+    r"^(?:"
+    r"(?:we|i)(?: have|'ve)? (?:already |just )?(?:issued|processed|approved|completed|settled|sent) your (?:refund|payment)\b"
+    r"|(?:we|i)(?: have|'ve)? (?:already |just )?(?:cancelled|canceled|replaced|closed|resolved) your (?:order|item|ticket)\b"
+    r"|your (?:refund|payment|order|replacement|ticket) (?:was|is|has been) (?:already |just )?"
+    r"(?:issued|processed|approved|completed|settled|cancelled|canceled|sent|shipped|closed|resolved)\b"
+    r"|(?:the |your )?(?:funds|money) (?:are|is) (?:now |already )?back in your account\b"
+    r")", re.IGNORECASE,
+)
+
+
+def _claim_values(text: str) -> set[str]:
+    return set(_CLAIM_VALUE.findall(unicodedata.normalize("NFKC", text).casefold()))
+
 
 def validate_citations(
     output_text: str,
@@ -352,6 +386,7 @@ def validate_citations(
     try:
         model_answer = parse_model_answer(output_text)
     except (ValueError, RecursionError):
+        record_guardrail_outcome("unsupported_output")
         raise GenerationError(
             "The generation response does not match the RAG response schema",
             stage="invalid_output",
@@ -364,10 +399,15 @@ def validate_citations(
     citations: dict[int, Citation] = {}
     lines = []
     for claim in model_answer.claims:
-        if _CITATION_MARKUP.search(unicodedata.normalize("NFKC", claim.text)):
+        normalized = unicodedata.normalize("NFKC", claim.text)
+        if _CITATION_MARKUP.search(normalized) or _ACTION_REPORT.match(
+            " ".join(normalized.replace("’", "'").split())
+        ):
+            record_guardrail_outcome("unsupported_output")
             return INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
         claim_numbers: dict[int, None] = {}
+        supported_values: set[str] = set()
         for item in claim.support:
             source = allowed.get(item.source_number)
             quote = item.quote.strip()
@@ -377,9 +417,11 @@ def validate_citations(
                 or quote.casefold() in {"none", "unknown", "placeholder"}
                 or item.quote not in source.content
             ):
+                record_guardrail_outcome("unsupported_output")
                 return INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
             claim_numbers[source.number] = None
+            supported_values.update(_claim_values(item.quote))
             if source.number not in citations:
                 citations[source.number] = Citation(
                     number=source.number,
@@ -389,6 +431,9 @@ def validate_citations(
                     chunk_index=source.chunk_index,
                 )
 
+        if not _claim_values(claim.text) <= supported_values:
+            record_guardrail_outcome("unsupported_output")
+            return INSUFFICIENT_EVIDENCE_MESSAGE, ()
         markers = ", ".join(str(number) for number in claim_numbers)
         lines.append(f"{claim.text.strip()} [{markers}]")
 
@@ -554,4 +599,6 @@ def create_gemini_generation_provider() -> GeminiGenerationProvider:
         model=model,
         timeout_seconds=timeout_seconds,
         retry_policy=RetryPolicy.from_settings(settings),
+        shared_budget=SharedProviderBudget(str(settings.database_url), "generation", model)
+        if settings.gemini_shared_budget else None,
     )

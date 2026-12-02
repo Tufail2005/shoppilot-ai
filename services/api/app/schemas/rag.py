@@ -2,6 +2,8 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from app.core.text_admission import reject_disallowed_control_characters
+
 
 MAX_QUERY_BYTES = 3200
 
@@ -20,7 +22,9 @@ def validate_rag_query(value: object) -> str:
         raise ValueError("Query exceeds the byte limit")
     if not value.strip():
         raise ValueError("Query must contain a non-whitespace character")
-    return value
+    # Phase 14.2: reject control characters rather than rewriting them.
+    # The same rule covers chat messages, which reuse this validator.
+    return reject_disallowed_control_characters(value)
 
 
 class RagQueryIn(BaseModel):

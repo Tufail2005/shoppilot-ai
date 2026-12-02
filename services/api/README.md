@@ -43,7 +43,7 @@ for the saver’s session settings and pipelining. Use the deployment role
 only for migrations; startup performs read-only validation. For an approved
 local migration outside verification, run `npx.cmd supabase@3.4.0 migration up --local`
 from the repository root after confirming the target. Verification instead
-uses the disposable commands in `docs/remediation.md`.
+uses the disposable commands in this README.
 For an approved remote release, use the deployment DSN:
 `npx.cmd supabase@3.4.0 migration up --remote="$env:DEPLOYMENT_DATABASE_URL"`.
 
@@ -53,13 +53,53 @@ loop does not support async psycopg):
 ```powershell
 Set-Location services\api
 uv sync --frozen
-uv run --frozen python -c "import asyncio, uvicorn; asyncio.run(uvicorn.Server(uvicorn.Config('app.main:app', port=8000)).serve(), loop_factory=asyncio.SelectorEventLoop)"
+uv run --frozen python -c "import asyncio, uvicorn; asyncio.run(uvicorn.Server(uvicorn.Config('app.main:app', port=8000, proxy_headers=False)).serve(), loop_factory=asyncio.SelectorEventLoop)"
 ```
 
 Drain the old API before starting the next writer. On rollback, keep all
 additive schema and data and redeploy the Phase 8 binary. Message inserts
 from that binary continue to receive a database-generated memory position.
 The inherited PostgreSQL `TEMP` privilege is unchanged.
+
+## Document ingestion claims (Phase 6.12)
+
+`supabase/migrations/20261126120000_phase_6_12_ingestion_claims.sql` adds two
+nullable claim columns and two CHECK constraints in one atomic `ALTER TABLE`.
+It makes no grant or RLS change and preserves existing rows.
+
+Deploy with document ingestion downtime. Drain old API workers and stop old
+document mutations; mixed versions are unsupported. Preview and apply with the
+deployment target's normal runner (`npx.cmd --yes supabase@3.4.0 db push
+--dry-run`, then `db push`), confirm the claim migration history entry, and
+check startup health before restoring traffic.
+
+On rollback, keep the additive migration. Use a build that retains
+database-first DELETE, or disable document DELETE until one is available. Stop
+and drain ingestion and recovery, inspect affected `processing` rows, then
+transition abandoned claims in one transaction while keeping their chunks and
+Storage objects:
+
+```sql
+BEGIN;
+SELECT id, ingestion_expires_at
+FROM public.documents
+WHERE status = 'processing' AND ingestion_attempt IS NOT NULL
+FOR UPDATE;
+UPDATE public.documents
+SET status = 'failed',
+    failure_stage = 'stale_recovery',
+    failure_message = 'Ingestion was abandoned during rollback',
+    ingestion_attempt = NULL,
+    ingestion_expires_at = NULL,
+    updated_at = now()
+WHERE status = 'processing' AND ingestion_attempt IS NOT NULL;
+COMMIT;
+```
+
+A recovery-only rollback can set `INGESTION_RECOVERY_ENABLED=false`, which
+leaves fencing and delete ordering in place. Rerunning the raw migration SQL
+after success fails because the definitions already exist; inspect migration
+history and the table definition if deployment is interrupted.
 
 ## Phase 10 chat routing and application rollback
 
@@ -88,8 +128,8 @@ To roll back Phase 10 to Phase 9:
 
 The Phase 9 rollback exercise is available in `tests.run_phase8_browser`
 with `--phase9-rollback` on a marked disposable stack; `-Mode AgentLive` is opt-in and
-sends synthetic data to Gemini. See `docs/remediation.md` for results and
-manual acceptance.
+sends synthetic data to Gemini. See `docs/roadmap.md` for Phase 9 verification
+results and acceptance status.
 
 ## Phase 11 customer tools
 
@@ -238,7 +278,7 @@ Run each service in its own terminal from the repository root:
 # API on Windows
 Set-Location services/api
 uv sync --frozen
-uv run --frozen python -c "import asyncio, uvicorn; asyncio.run(uvicorn.Server(uvicorn.Config('app.main:app', port=8000)).serve(), loop_factory=asyncio.SelectorEventLoop)"
+uv run --frozen python -c "import asyncio, uvicorn; asyncio.run(uvicorn.Server(uvicorn.Config('app.main:app', port=8000, proxy_headers=False)).serve(), loop_factory=asyncio.SelectorEventLoop)"
 ```
 
 ```powershell
@@ -357,3 +397,65 @@ calls are not needed.
 Record operator, date and outcome for A/B/C separately. Automated browser
 verification is not manual acceptance. Phase 12 manual acceptance remains
 unconfirmed.
+
+## Phase 14 guardrails
+
+From the repository root, apply the additive migration to the intended local
+stack with `npx --yes supabase@3.4.0 migration up --local`. Restart the API
+using the startup command above. Automated verification uses the disposable
+runner; it does not apply migrations to the developer stack.
+
+The database owner can tune the rows in `shoppilot_guardrail.request_policy`,
+`concurrency_policy`, and `queue_policy`. The public catalog uses the transport
+peer, with proxy headers disabled in the supported API start commands. Deploy
+behind an ingress that enforces connection, upload and authenticated/anonymous
+rate limits suitable for that environment.
+
+Development request defaults and accounting points:
+
+| Request class | Default | Accounting point |
+|---|---:|---|
+| `chat_attempt` | 60/min | Every authenticated send attempt, including committed replay, duplicates and conflicting keys |
+| `chat_send` | 20/min | Fresh user-message transaction, once the new key wins; replay and retry of the same unfinished message do not consume a second send |
+| `rag_query` | 20/min | Admission and interactive lease before retrieval or provider work |
+| `ticket_attempt` | 30/min | Every authenticated create attempt, including a committed replay |
+| `ticket_create` | 10/hour | Winning ticket insert, in the same transaction as queue and audit creation |
+| `customer_reply` | 30/min | Customer clarification attempts, including receipt replay |
+| `admin_write` | 60/min | Document visibility/deletion, human escalation decisions, takeover, messages and return to AI |
+| `document_upload` | 5/min | After multipart parsing and authorization, before document processing |
+| `public_catalog` | 300/min/bucket | One of 256 fixed transport-peer hash buckets; detail and list share the class |
+
+Quotas are fixed, epoch-aligned windows against the PostgreSQL clock. A denial
+returns the rounded-up remaining window as `Retry-After`. Interactive leases
+permit 64 global and 4 per actor; uploads permit 4 global and 2 per admin.
+Queue capacity defaults to 256 global and 32 per customer; failure rolls back
+the operation and returns a retryable 503 with a 5-second hint. Provider
+permits remain held through synchronous transport settlement. See
+[`docs/architecture.md`](../../docs/architecture.md#guardrails-phase-14) for the
+architectural controls and accepted limits.
+
+Before enabling Gemini in production, verify the Google project, exact model
+names, provider limits and any sharing with other applications. Have the
+database owner insert one row per model in `shoppilot_guardrail.provider_budget`:
+
+| `quota_group` | `model` | Required verified configuration |
+|---|---|---|
+| `generation` | Configured `GEMINI_GENERATION_MODEL` | `rpm`, input `tpm`, `max_active`, and `rpd` if the limit applies |
+| `embedding` | `gemini-embedding-2` | `rpm`, input `tpm`, `max_active`, and `rpd` if the limit applies |
+
+Set `ENVIRONMENT=production` and `GEMINI_SHARED_BUDGET=true` in the API
+environment, then start the API. Startup checks both model policies. No
+provider limit is seeded by the migration. Leave `TICKET_WORKER_ENABLED=0`
+unless the established independent allocation and deployment gate have been
+verified; the disposable worker and API can be tested against a common
+synthetic policy. The database does not account for external callers.
+
+During an exact Phase 13 binary rollback, stop the provider-backed worker
+and drain surviving provider operations. Remove the old API's Gemini key
+and block `POST /conversations/{id}/messages`, `POST /rag/query`, and
+`POST /admin/documents` at the ingress. The old process cannot enforce the
+Phase 14 request or shared provider budgets. Keep the
+additive schema and all operational and business records. Before restoring
+provider traffic, restart Phase 14, verify policy availability and re-establish
+admission state against the provider's current windows; do not run mixed-version
+provider-backed traffic.

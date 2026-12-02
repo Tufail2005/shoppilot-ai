@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
+from app.core.text_admission import reject_disallowed_control_characters
 from app.schemas.escalations import DecisionReason
 from app.schemas.tickets import TicketPriority, TicketStatus
 
@@ -101,10 +102,10 @@ class TakeoverIn(BaseModel):
 
 def _normalize_body(value: str) -> str:
     # Identical to shoppilot_ticket.normalize_message_body: ASCII whitespace
-    # edges only, then a hard NUL and Unicode surrogate rejection.
-    if "\x00" in value or any("\ud800" <= char <= "\udfff" for char in value):
-        raise ValueError("Invalid Unicode in message body")
-    return re.sub(r"^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$", "", value)
+    # edges only. The admitted value is returned byte-for-byte; Phase 14.2
+    # only rejects disallowed control and surrogate characters.
+    trimmed = re.sub(r"^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$", "", value)
+    return reject_disallowed_control_characters(trimmed)
 
 
 MessageBody = Annotated[str, BeforeValidator(_normalize_body)]

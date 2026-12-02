@@ -28,9 +28,10 @@ from tests.test_phase_12_financial_facts import (
 from tests.test_phase_13_live import human_followup
 
 BASELINE = "c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60"
+PHASE13 = "4dc6c33306c0ee3f2d141e69daf5adf4a92005fb"
 
 
-def rollback_ingress(app):
+def rollback_ingress(app, phase):
     import re
     from starlette.responses import JSONResponse
 
@@ -43,7 +44,7 @@ def rollback_ingress(app):
             )
             if not allowed:
                 await JSONResponse(
-                    {"detail": "Operation disabled during Phase 12 rollback."},
+                    {"detail": f"Operation disabled during Phase {phase} rollback."},
                     status_code=403, headers={"Cache-Control": "no-store"},
                 )(scope, receive, send)
                 return
@@ -53,7 +54,7 @@ def rollback_ingress(app):
 
 
 @contextmanager
-def old_api(path, port, env):
+def old_api(path, port, env, phase):
     source = inspect.getsource(rollback_ingress)
     command = f"""
 import asyncio, os, uvicorn
@@ -67,7 +68,7 @@ for middleware in app.user_middleware:
     if 'allow_origins' in middleware.kwargs:
         middleware.kwargs['allow_origins'] = [os.environ['E2E_BASE_URL']]
 {source}
-api = uvicorn.Server(uvicorn.Config(rollback_ingress(app), host='127.0.0.1', port={port}, log_level='warning'))
+api = uvicorn.Server(uvicorn.Config(rollback_ingress(app, {phase}), host='127.0.0.1', port={port}, log_level='warning', proxy_headers=False))
 asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 """
     # The only socket serves the filtered ASGI app; no listener exposes the raw app.
@@ -90,7 +91,7 @@ def web(path, cli, port, env):
         yield
 
 
-def verify_rollback():
+def verify_rollback(*, phase14=False):
     _require_isolated_stack()
     root = WEB.parents[1]
     api_port, web_port = free_port(), free_port()
@@ -100,6 +101,7 @@ def verify_rollback():
         "TICKET_DEPLOYMENT_DATABASE_URL", "TICKET_WORKER_DATABASE_URL",
     )} | {
         "E2E_BASE_URL": web_url, "GEMINI_API_KEY": "", "TICKET_WORKER_ENABLED": "0",
+        "GEMINI_SHARED_BUDGET": "false",
         "NEXT_TELEMETRY_DISABLED": "1",
     }
     supabase = f"http://127.0.0.1:{os.environ['TEST_SUPABASE_HTTP_PORT']}"
@@ -111,8 +113,9 @@ def verify_rollback():
         "NEXT_TELEMETRY_DISABLED": "1",
     }
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
-    with tempfile.TemporaryDirectory(prefix="shoppilot_phase13_rollback_") as folder:
-        archive = subprocess.check_output(["git", "archive", BASELINE, "apps/web", "services/api"], cwd=root)
+    baseline = PHASE13 if phase14 else BASELINE
+    with tempfile.TemporaryDirectory(prefix=f"shoppilot_phase{14 if phase14 else 13}_rollback_") as folder:
+        archive = subprocess.check_output(["git", "archive", baseline, "apps/web", "services/api"], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as source:
             source.extractall(folder, filter="data")
         historical_web = Path(folder) / "apps" / "web"
@@ -127,11 +130,11 @@ def verify_rollback():
             wait_for(f"{api_url}/health/db", current)
             webs.enter_context(web(WEB, new_cli, web_port, web_env))
             exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
-                     api_port, web_port, api_env, web_env)
+                     api_port, web_port, api_env, web_env, phase14=phase14)
 
 
 def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
-             api_port, web_port, api_env, web_env):
+             api_port, web_port, api_env, web_env, *, phase14=False):
     api_url = f"http://localhost:{api_port}"
     customer, admin = create_user(), create_user(role="admin")
     customer_headers = user_headers(customer.access_token)
@@ -242,6 +245,12 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
             rows[table] = db.execute(sql.SQL(
                 "select to_jsonb(t) from {} t where {} in (select id from public.tickets where customer_id=%s) order by id"
             ).format(sql.Identifier("public", table), sql.Identifier(key)), (customer.id,)).fetchall()
+        if phase14:
+            for schema, table in (("public", "audit_logs"), ("shoppilot_guardrail", "request_windows"),
+                                  ("shoppilot_guardrail", "provider_budget")):
+                rows[table] = db.execute(sql.SQL("select to_jsonb(t)::text from {} t order by 1").format(
+                    sql.Identifier(schema, table),
+                )).fetchall()
         return rows
 
     # Stop claims (no worker is running), fence the known stale token and disable
@@ -249,6 +258,12 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
     assert db.execute("select count(*) from shoppilot_ticket.jobs where status='running'").fetchone() == (0,)
     db.execute("delete from shoppilot_ticket.synthetic_activation where singleton")
     assert db.execute("select shoppilot_ticket.synthetic_enabled()").fetchone() == (False,)
+    if phase14:
+        assert db.execute("select count(*) from shoppilot_guardrail.provider_permits").fetchone() == (0,)
+        db.execute(
+            "insert into shoppilot_guardrail.provider_budget(quota_group,model,rpm,tpm,rpd,max_active,requests_day) "
+            "values('generation','synthetic rollback',1,1000,2,1,1)"
+        )
     before = snapshot()
     browser_env = web_env | {"E2E_BASE_URL": api_env["E2E_BASE_URL"], "E2E_PHASE13_ROLLBACK": json.dumps({
         "customer": {"id": customer.id, "email": customer.email, "password": TEMP_PASSWORD},
@@ -260,13 +275,13 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
         subprocess.run(
             ["node", "node_modules/@playwright/test/cli.js", "test", "phase13-rollback.spec.ts",
              "--output", f"test-results/phase13-{phase}"],
-            cwd=WEB, env=browser_env | {"E2E_ROLLBACK_PHASE": phase}, check=True,
+            cwd=WEB, env=browser_env | {"E2E_ROLLBACK_PHASE": phase, "E2E_PHASE14_ROLLBACK": str(int(phase14))}, check=True,
         )
 
     webs.close()
     webs.enter_context(web(historical_web, old_cli, web_port, web_env))
     apis.close()
-    apis.enter_context(old_api(historical_api, api_port, api_env))
+    apis.enter_context(old_api(historical_api, api_port, api_env, 13 if phase14 else 12))
     assert request("GET", "/me").json()["id"] == customer.id
     assert request("GET", "/orders").json()["total"] == 2
     assert request("GET", f"/tickets/{owned}").json()["assigned_to_type"] == "admin"
@@ -294,7 +309,10 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
     # checkpoints of the captured run may legitimately be removed by the exact
     # Phase 12 writer; the rollback must retain the thread and its v2 head.
     assert max(checkpoints_before) in checkpoints()
-    print(f"Exact Phase 12 web and API ({BASELINE}) retained Phase 13 records, authenticated, served chat and "
+    if phase14:
+        assert "disabled during" in request("POST", "/rag/query", code=403, body={"query": "Synthetic policy"}).text
+    print(f"Exact Phase {13 if phase14 else 12} web and API ({PHASE13 if phase14 else BASELINE}) "
+          "retained support records, authenticated, served chat and "
           "created/replayed a ticket with one queued job; the sole ingress blocked unsafe writes.", flush=True)
 
     apis.close()
@@ -334,9 +352,17 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
     assert db.execute("select generation,status,work_scope,return_input_id::text from shoppilot_ticket.jobs where id=%s",
                       (returned["job"]["id"],)).fetchone() == (2, "queued", "nonfinancial", input_id)
     assert db.execute("select count(*) from shoppilot_ticket.escalation_decisions").fetchone() == (3,)
-    print("Phase 13 API then web restored; receipts replayed without writes, bindings and reservations survived, "
+    if phase14:
+        charged = db.execute(
+            "select coalesce(sum(used),0) from shoppilot_guardrail.request_windows where actor=%s", (customer.id,),
+        ).fetchone()[0]
+        assert chat(chat_body) == first_response
+        assert db.execute(
+            "select coalesce(sum(used),0) from shoppilot_guardrail.request_windows where actor=%s", (customer.id,),
+        ).fetchone()[0] == charged + 1
+    print(f"Phase {14 if phase14 else 13} API then web restored; receipts replayed without writes, bindings and reservations survived, "
           "and one restricted generation recovered without duplicate jobs.", flush=True)
 
 
 if __name__ == "__main__":
-    verify_rollback()
+    verify_rollback(phase14="--phase14" in sys.argv[1:])

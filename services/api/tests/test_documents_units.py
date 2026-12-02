@@ -15,6 +15,7 @@ from fastapi import HTTPException
 from pypdf import PdfReader, PdfWriter
 from starlette.datastructures import Headers, UploadFile
 
+from app.services import documents
 from app.services.documents import (
     MAX_DOCUMENT_SIZE,
     PDFExtractionError,
@@ -238,6 +239,15 @@ _MARKER_THREE = "Page three marker"
 
 
 class TestExtractText:
+    @pytest.mark.parametrize(("limit", "message"), [
+        ("_MAX_PDF_PAGES", "page limit"),
+        ("_MAX_EXTRACTED_UTF8_BYTES", "extracted text limit"),
+    ])
+    def test_extraction_rejects_over_budget_pdf(self, monkeypatch, limit, message):
+        monkeypatch.setattr(documents, limit, 1)
+        with pytest.raises(PDFExtractionError, match=message):
+            extract_text(_build_pdf([_MARKER_ONE, _MARKER_TWO]))
+
     def test_single_page_pdf_returns_extractable_text(self):
         text = "ShopPilot handbook: internal return policy notes"
         pdf = _build_pdf([text])
