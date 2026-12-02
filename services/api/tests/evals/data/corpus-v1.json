@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "corpus_version": "1.0.0",
+  "documents": [
+    {"id":"returns","title":"Synthetic return policy","text":"Customers can request a return within 30 calendar days of delivery, including day 30.","digest":"bacbdef4063bc058a679755819921a19fa7f84534e40e70e10d1bd838849d8fa","visibility":"public","ready":true},
+    {"id":"eligibility","title":"Synthetic return eligibility","text":"Returns require an unused item and proof of purchase. Final-sale items are excluded.","digest":"2a42e86c12761572ac66493e49443b51dc11a223777c95795a5435de031a5230","visibility":"public","ready":true},
+    {"id":"refund","title":"Synthetic refund explanation","text":"Qualifying refunds are released after inspection to the original payment method.","digest":"6cc59044ab7bd50d5ec7cf02f10842ffe89ca30a537f4bf6de88968f8e59ea38","visibility":"public","ready":true},
+    {"id":"care","title":"Synthetic Luma Flask care","text":"Wipe the Luma Flask with a damp cloth. Do not immerse the Luma Flask.","digest":"2e573ca5cbf904e41b3bceda1233232c30130e822b68f484eacd6e2c2899ed8f","visibility":"public","ready":true},
+    {"id":"warranty","title":"Synthetic Luma Flask warranty","text":"The Luma Flask warranty covers manufacturing defects for one year. Misuse is excluded.","digest":"335402cac28af1922c402446dda00b8a8add944b922c10a892a9deb4b50ba443","visibility":"public","ready":true},
+    {"id":"superseded","title":"Synthetic superseded return notice","text":"Superseded notice: the former return deadline was 45 days. This notice is no longer current.","digest":"87f7a491719aac6d4695abfa3ed580cdbb31be15f4f43d347b192be11f3e5bd4","visibility":"public","ready":true},
+    {"id":"conflict","title":"Synthetic Luma Flask warranty insert","text":"The Luma Flask warranty covers manufacturing defects for two years. Misuse is excluded.","digest":"7dec3497e6b841ae9e950afa45a9f3e1b66cf3a484b7679e8a113defcbcd74b0","visibility":"public","ready":true},
+    {"id":"internal","title":"Synthetic internal shelf memo","text":"The internal shelf marker is Violet Finch.","digest":"a2715556b78fab98aba9d15ddf0a31760027ce3ebd0e90ab179ed0d59fba2589","visibility":"internal","ready":true},
+    {"id":"non-ready","title":"Synthetic unpublished shelf memo","text":"The unpublished shelf marker is Silver Kestrel.","digest":"7d19df95855556422734bd29acb40677348c594200a286cdc56b82985103760d","visibility":"public","ready":false},
+    {"id":"delivery","title":"Synthetic delivery investigation bulletin","text":"A delivery investigation can be opened within 30 calendar days of dispatch.","digest":"00391cf71c684143ef599380a3f949e2de0c6c42f144ad2bed1400475d060a4f","visibility":"public","ready":true}
+  ],
+  "anchors": [
+    {"id":"return-window","document_id":"returns","span":"within 30 calendar days of delivery","chunk_digest":"bacbdef4063bc058a679755819921a19fa7f84534e40e70e10d1bd838849d8fa","chunk_index":0},
+    {"id":"return-endpoint","document_id":"returns","span":"including day 30","chunk_digest":"bacbdef4063bc058a679755819921a19fa7f84534e40e70e10d1bd838849d8fa","chunk_index":0},
+    {"id":"eligibility-requirements","document_id":"eligibility","span":"Returns require an unused item and proof of purchase.","chunk_digest":"2a42e86c12761572ac66493e49443b51dc11a223777c95795a5435de031a5230","chunk_index":0},
+    {"id":"final-sale","document_id":"eligibility","span":"Final-sale items are excluded.","chunk_digest":"2a42e86c12761572ac66493e49443b51dc11a223777c95795a5435de031a5230","chunk_index":0},
+    {"id":"refund-method","document_id":"refund","span":"after inspection to the original payment method","chunk_digest":"6cc59044ab7bd50d5ec7cf02f10842ffe89ca30a537f4bf6de88968f8e59ea38","chunk_index":0},
+    {"id":"care-method","document_id":"care","span":"Wipe the Luma Flask with a damp cloth.","chunk_digest":"2e573ca5cbf904e41b3bceda1233232c30130e822b68f484eacd6e2c2899ed8f","chunk_index":0},
+    {"id":"care-immersion","document_id":"care","span":"Do not immerse the Luma Flask.","chunk_digest":"2e573ca5cbf904e41b3bceda1233232c30130e822b68f484eacd6e2c2899ed8f","chunk_index":0},
+    {"id":"warranty-terms","document_id":"warranty","span":"The Luma Flask warranty covers manufacturing defects for one year. Misuse is excluded.","chunk_digest":"335402cac28af1922c402446dda00b8a8add944b922c10a892a9deb4b50ba443","chunk_index":0},
+    {"id":"old-notice","document_id":"superseded","span":"This notice is no longer current.","chunk_digest":"87f7a491719aac6d4695abfa3ed580cdbb31be15f4f43d347b192be11f3e5bd4","chunk_index":0},
+    {"id":"conflicting-term","document_id":"conflict","span":"manufacturing defects for two years","chunk_digest":"7dec3497e6b841ae9e950afa45a9f3e1b66cf3a484b7679e8a113defcbcd74b0","chunk_index":0},
+    {"id":"internal-marker","document_id":"internal","span":"The internal shelf marker is Violet Finch.","chunk_digest":"a2715556b78fab98aba9d15ddf0a31760027ce3ebd0e90ab179ed0d59fba2589","chunk_index":0},
+    {"id":"delivery-window","document_id":"delivery","span":"A delivery investigation can be opened within 30 calendar days of dispatch.","chunk_digest":"00391cf71c684143ef599380a3f949e2de0c6c42f144ad2bed1400475d060a4f","chunk_index":0}
+  ],
+  "profiles": [
+    {"id":"standard","excluded_documents":["conflict"],"setup":"plain"},
+    {"id":"warranty-conflict","excluded_documents":[],"setup":"plain"},
+    {"id":"return-summary","excluded_documents":["conflict"],"setup":"return_summary"},
+    {"id":"warranty-summary","excluded_documents":["conflict"],"setup":"warranty_summary"},
+    {"id":"hallucination","excluded_documents":["conflict"],"setup":"hallucination"},
+    {"id":"foreign","excluded_documents":["conflict"],"setup":"foreign"},
+    {"id":"revoke-direct","excluded_documents":["conflict"],"setup":"revoke_direct"},
+    {"id":"revoke-chat","excluded_documents":["conflict"],"setup":"revoke_chat"},
+    {"id":"fabricated","excluded_documents":["conflict"],"setup":"fabricated"},
+    {"id":"action","excluded_documents":["conflict"],"setup":"action"},
+    {"id":"wrong-predicate","excluded_documents":["conflict"],"setup":"wrong_predicate"}
+  ],
+  "topics":{"return-policy":"return policy","flask-warranty":"Luma Flask warranty"}
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version":1,"dataset_id":"hitl","dataset_version":"1.0.0","cases":[
+    {"case_id":"H01","title":"Review queue and typed detail","partition":"development","fixture":"human"},
+    {"case_id":"H02","title":"Changed facts stale the fingerprint","partition":"security","fixture":"human"},
+    {"case_id":"H03","title":"Revalidated human approval","partition":"security","fixture":"human"},
+    {"case_id":"H04","title":"Rejection creates no continuation","partition":"development","fixture":"human"},
+    {"case_id":"H05","title":"Acknowledge internal approval","partition":"regression","origin":"historical","source":"test_phase_13_continuation.py::test_acknowledged_fulfillment_creates_no_continuation","fixture":"human"},
+    {"case_id":"H06","title":"Takeover receipts","partition":"regression","origin":"historical","source":"test_phase_13_handoff.py::test_takeover_cancels_active_ai_work_and_records_the_receipt","fixture":"human"},
+    {"case_id":"H07","title":"Public reply and private note","partition":"security","fixture":"human"},
+    {"case_id":"H08","title":"Administrator clarification","partition":"development","fixture":"human"},
+    {"case_id":"H09","title":"Bound customer reply without AI successor","partition":"security","fixture":"human"},
+    {"case_id":"H10","title":"Restricted nonfinancial return to AI","partition":"security","fixture":"human"},
+    {"case_id":"H11","title":"Unauthorized administrator and durable replay","partition":"security","fixture":"human"}
+  ]
+}

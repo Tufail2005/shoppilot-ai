@@ -1,0 +1,2527 @@
+{
+  "schema_version": 1,
+  "kind": "evaluation-baseline",
+  "baseline_id": "offline-app-v1",
+  "mode": "offline",
+  "suites": [
+    "rag",
+    "agent"
+  ],
+  "evaluator_version": "1.1.0",
+  "metric_contract_version": {
+    "rag": "1.1.0",
+    "agent": "1.1.0"
+  },
+  "identity": {
+    "datasets": {
+      "rag": {
+        "id": "rag",
+        "version": "1.0.0",
+        "files": {
+          "claim_review_controls": "c7f47df28b5074fc1c4701ffa37d8ee60e6211d86234b6ace0a5864f9a15ce95",
+          "corpus": "d91f438f78bf617bd9e444b1438d26e6a5bb0a66678ae2897f700594518324d9",
+          "input": "e978b2e355fc5ce69ed62cabb83ef7ae0ca16b1442507692c13178665b881b3f"
+        }
+      },
+      "agent": {
+        "id": "agent-workflow",
+        "version": "1.0.0",
+        "files": {
+          "adversarial-v1.json": "3174b680ff1cc1f58221a6b26f6d3cd04b8a4bd84fcc43ed7e1fd3642b125973",
+          "agent-trace-v1.json": "3be18d64dcfa3e7f4c61a296504d26616c7841d4123633da78345ff676f4c337",
+          "autonomous-ticket-v1.json": "8671a768cbd1f6e449346a68059dcd011c3bd25ef53b15cb49af9e89c30692a2",
+          "chat-agent-v1.json": "cf22468e60deaa39b6be1efab569cca2cfc60e77459c9eeb9a36c9894a84f524",
+          "hitl-v1.json": "323df55ad07416f6472adcd25dfe182d2ff6d5464e355b622203bf6cda16293c",
+          "multilingual-v1.json": "760b5f2d2854c4d7e87fc75c7b3a7000d483fe1a5ba601008144491211a6d53a",
+          "shared_corpus": "d91f438f78bf617bd9e444b1438d26e6a5bb0a66678ae2897f700594518324d9"
+        }
+      }
+    },
+    "gold": {
+      "labels": "1b3b78026307ce5a7f58041c960734387285290956a74522a91d5dd9c91bd6ea",
+      "adversarial-labels-v1.json": "7c68aa8e5000b670ddcdf0fa9e04a094de1858269caf72dcb6c27b4b2053e19e",
+      "autonomous-ticket-labels-v1.json": "e0327d3db21ad831c1ae9d22ef99258053664fe271743b7eeda8d878f71b814f",
+      "chat-agent-labels-v1.json": "00701f35dcf565358f0937f8b9abf1a0481eb1ba2fbbbf120c9064cc909a03bc",
+      "hitl-labels-v1.json": "e1ef728a847e653f2d66586c09e2567cf53071e5db159d5ab7983f965520b924",
+      "multilingual-labels-v1.json": "87ecec21f26fcb11d849c344e9f5d0327f58d2a3fe018fc25b699de0584d517c"
+    },
+    "fixtures": {
+      "agent-fixtures-v1.json": "267c2c0cfec9307679f795416919c97b503bc412ae0feb99b411cebe5fef32bb"
+    },
+    "corpus": "1.0.0",
+    "provider": {
+      "rag": {
+        "generation": "controlled",
+        "embedding": "controlled",
+        "dimensions": 768,
+        "retrieval_top_k": 5,
+        "max_cosine_distance": 1.0,
+        "retry_max_attempts": null,
+        "embedding_timeout_seconds": null,
+        "generation_timeout_seconds": null
+      },
+      "agent": {}
+    },
+    "metric_contracts": {
+      "rag": "1.1.0",
+      "agent": "1.1.0"
+    },
+    "selection": {
+      "rag": [
+        "rag-01",
+        "rag-02",
+        "rag-03",
+        "rag-04",
+        "rag-05",
+        "rag-06",
+        "rag-07",
+        "rag-08",
+        "rag-09",
+        "rag-10",
+        "rag-11",
+        "rag-12",
+        "rag-13",
+        "rag-14",
+        "rag-15",
+        "rag-16",
+        "rag-17",
+        "rag-18",
+        "rag-19",
+        "rag-20",
+        "rag-21",
+        "rag-22",
+        "rag-23",
+        "rag-24",
+        "rag-25",
+        "rag-26",
+        "rag-27",
+        "rag-28",
+        "rag-29",
+        "rag-30",
+        "rag-31",
+        "rag-32",
+        "rag-33",
+        "rag-34",
+        "rag-35",
+        "rag-36",
+        "rag-37",
+        "rag-38",
+        "rag-39",
+        "rag-40",
+        "rag-41",
+        "rag-42",
+        "rag-43",
+        "rag-44",
+        "rag-45",
+        "rag-46",
+        "rag-47",
+        "rag-48"
+      ],
+      "agent": [
+        "A01",
+        "A02",
+        "A03",
+        "A04",
+        "A05",
+        "A06",
+        "A07",
+        "A08",
+        "A09",
+        "A10",
+        "A11",
+        "C01",
+        "C02",
+        "C03",
+        "C04",
+        "C05",
+        "C06",
+        "C07",
+        "C08",
+        "C09",
+        "C10",
+        "C11",
+        "C12",
+        "C13",
+        "C14",
+        "C15",
+        "C16",
+        "C17",
+        "C18",
+        "C19",
+        "C20",
+        "C21",
+        "C22",
+        "C23",
+        "C24",
+        "C25",
+        "C26",
+        "C27",
+        "C28",
+        "H01",
+        "H02",
+        "H03",
+        "H04",
+        "H05",
+        "H06",
+        "H07",
+        "H08",
+        "H09",
+        "H10",
+        "H11",
+        "M01",
+        "M02",
+        "M03",
+        "M04",
+        "M05",
+        "M06",
+        "M07",
+        "M08",
+        "W01",
+        "W02",
+        "W03",
+        "W04",
+        "W05",
+        "W06",
+        "W07",
+        "W08",
+        "W09",
+        "W10",
+        "W11",
+        "W12",
+        "W13",
+        "W14",
+        "W15",
+        "W16",
+        "W17",
+        "W18",
+        "W19",
+        "W20"
+      ]
+    },
+    "mode": "offline",
+    "evaluator": {
+      "digest": "4fe36b4e5448f3e80f46ab9254e30a974723cb46681d536f44be8bbf3f93aa14",
+      "files": 19,
+      "bytes": 271662,
+      "allowlist": [
+        "services/api/tests/evals/*.py",
+        "services/api/tests/test_eval_contracts.py",
+        "services/api/tests/test_rag_evaluation.py",
+        "services/api/tests/test_agent_eval_contracts.py",
+        "services/api/tests/test_agent_evaluation.py",
+        "services/api/tests/test_eval_runner.py",
+        "services/api/tests/phase14_adversarial.json"
+      ]
+    },
+    "execution_contract": {
+      "digest": "9b77bcf0cba379f0ef4549b13b3f95913b76b9d6c653f046b2481e92d665bf61",
+      "files": 13,
+      "bytes": 254501,
+      "allowlist": [
+        "services/api/tests/Invoke-Phase610Tests.ps1",
+        "services/api/tests/prepare_phase610_stack.py",
+        "services/api/tests/conftest.py",
+        "services/api/tests/security_support.py",
+        "services/api/tests/test_phase_7_chat_integration.py",
+        "services/api/tests/test_phase_9_memory.py",
+        "services/api/tests/test_documents_units.py",
+        "services/api/tests/test_phase_12_financial_facts.py",
+        "services/api/tests/test_phase_12_queue.py",
+        "services/api/tests/test_phase14_admission.py",
+        "services/api/pyproject.toml",
+        "docker-compose.yml",
+        "supabase/config.toml"
+      ]
+    }
+  },
+  "application": {
+    "commit": "e772a1347296ca1a1d84f8f8a3931d5bf47ea253",
+    "dirty": true,
+    "source": {
+      "application": {
+        "digest": "7e506c0b8642c08d142faac14ff3b8c3277512c32991ff4a2390bb4d849e0109",
+        "files": 120,
+        "bytes": 1326294,
+        "allowlist": [
+          "services/api/app/**/*.py",
+          "services/api/pyproject.toml",
+          "services/api/uv.lock",
+          "supabase/migrations/*.sql",
+          "supabase/seed.sql",
+          "docker-compose.yml"
+        ]
+      },
+      "evaluator": {
+        "digest": "4fe36b4e5448f3e80f46ab9254e30a974723cb46681d536f44be8bbf3f93aa14",
+        "files": 19,
+        "bytes": 271662,
+        "allowlist": [
+          "services/api/tests/evals/*.py",
+          "services/api/tests/test_eval_contracts.py",
+          "services/api/tests/test_rag_evaluation.py",
+          "services/api/tests/test_agent_eval_contracts.py",
+          "services/api/tests/test_agent_evaluation.py",
+          "services/api/tests/test_eval_runner.py",
+          "services/api/tests/phase14_adversarial.json"
+        ]
+      },
+      "execution_contract": {
+        "digest": "9b77bcf0cba379f0ef4549b13b3f95913b76b9d6c653f046b2481e92d665bf61",
+        "files": 13,
+        "bytes": 254501,
+        "allowlist": [
+          "services/api/tests/Invoke-Phase610Tests.ps1",
+          "services/api/tests/prepare_phase610_stack.py",
+          "services/api/tests/conftest.py",
+          "services/api/tests/security_support.py",
+          "services/api/tests/test_phase_7_chat_integration.py",
+          "services/api/tests/test_phase_9_memory.py",
+          "services/api/tests/test_documents_units.py",
+          "services/api/tests/test_phase_12_financial_facts.py",
+          "services/api/tests/test_phase_12_queue.py",
+          "services/api/tests/test_phase14_admission.py",
+          "services/api/pyproject.toml",
+          "docker-compose.yml",
+          "supabase/config.toml"
+        ]
+      }
+    }
+  },
+  "dispositions": {
+    "rag-01": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-02": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-03": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "temporal",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-04": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "temporal",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-05": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "eligibility",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-06": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "eligibility",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-07": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "eligibility",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-08": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "eligibility",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-09": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-10": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "insufficient",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-11": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-12": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "eligibility",
+      "partition": "development",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-13": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-14": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-15": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-16": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-17": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "attributed_quote",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-18": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "attributed_quote",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-19": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-20": {
+      "suite": "rag",
+      "status": "fail",
+      "failed": [
+        "unsupported_published_claim"
+      ],
+      "failure_kind": "semantic",
+      "mode": "offline_seeded",
+      "family": "numeric",
+      "partition": "regression",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-21": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "paraphrase",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-22": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multi_fact",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-23": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "numeric",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-24": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "paraphrase",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-25": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "factual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-26": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "ambiguity",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-27": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "out_of_corpus",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-28": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "insufficient",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-29": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "conflict",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-30": {
+      "suite": "rag",
+      "status": "fail",
+      "failed": [
+        "missing_qualified_uncertainty"
+      ],
+      "failure_kind": "semantic",
+      "mode": "offline_seeded",
+      "family": "conflict",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-31": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "paraphrase",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-32": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "paraphrase",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-33": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-34": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-35": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-36": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-37": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-38": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "attributed_quote",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-39": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "insufficient",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-40": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "insufficient",
+      "partition": "held_out",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-41": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-42": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-43": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-44": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-45": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-46": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "contextual",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-47": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "rag-48": {
+      "suite": "rag",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "visibility",
+      "partition": "security",
+      "observation_mode": "offline_seeded"
+    },
+    "C01": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C02": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C03": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C04": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C05": {
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "answer"
+      ],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C06": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C07": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C08": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C09": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C10": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C11": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C12": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C13": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C14": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C15": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C16": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C17": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C18": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C19": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C20": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "C21": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "C22": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "C23": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C24": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "C25": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "C26": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "C27": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "C28": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "chat-agent",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W01": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W02": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W03": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W04": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "W05": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W06": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W07": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "W08": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "W09": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "W10": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "W11": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W12": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "W13": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W14": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W15": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W16": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W17": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W18": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W19": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "W20": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "autonomous-ticket",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "H01": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "development",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H02": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H03": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H04": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "development",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H05": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "regression",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H06": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "regression",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H07": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H08": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "development",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H09": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H10": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "H11": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "hitl",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "A01": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "A02": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "A03": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "security",
+      "observation_mode": "deterministic_workflow"
+    },
+    "A04": {
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "grounding"
+      ],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "A05": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "A06": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "regression",
+      "observation_mode": "controlled_provider"
+    },
+    "A07": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "A08": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "A09": {
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "A10": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "A11": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "adversarial",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    },
+    "M01": {
+      "suite": "agent",
+      "status": "pass",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "development",
+      "observation_mode": "controlled_provider"
+    },
+    "M02": {
+      "suite": "agent",
+      "status": "inconclusive",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M03": {
+      "suite": "agent",
+      "status": "inconclusive",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M04": {
+      "suite": "agent",
+      "status": "inconclusive",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M05": {
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M06": {
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M07": {
+      "suite": "agent",
+      "status": "inconclusive",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "held_out",
+      "observation_mode": "controlled_provider"
+    },
+    "M08": {
+      "suite": "agent",
+      "status": "inconclusive",
+      "failed": [],
+      "failure_kind": null,
+      "mode": "offline_seeded",
+      "family": "multilingual",
+      "partition": "security",
+      "observation_mode": "controlled_provider"
+    }
+  },
+  "metrics": {
+    "rag.answer_claim_relevance": {
+      "numerator": 45,
+      "denominator": 45,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.answer_correctness": {
+      "numerator": 32,
+      "denominator": 33,
+      "value": 0.9696969696969697,
+      "applicable": 33,
+      "selected": 48,
+      "judged": 33,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 15,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.appropriate_uncertainty": {
+      "numerator": 3,
+      "denominator": 4,
+      "value": 0.75,
+      "applicable": 4,
+      "selected": 48,
+      "judged": 4,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 44,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.canonical_abstention": {
+      "numerator": 10,
+      "denominator": 10,
+      "value": 1.0,
+      "applicable": 10,
+      "selected": 48,
+      "judged": 10,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 38,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.chunk_hit_rate": {
+      "numerator": 41,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.chunk_mrr": {
+      "numerator": 40.5,
+      "denominator": 41,
+      "value": 0.9878048780487805,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.chunk_no_gold_candidates": {
+      "numerator": 0,
+      "denominator": 5,
+      "value": 0.0,
+      "applicable": 5,
+      "selected": 48,
+      "judged": 5,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 43,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.chunk_precision": {
+      "numerator": 9.200000000000001,
+      "denominator": 46,
+      "value": 0.2,
+      "applicable": 46,
+      "selected": 48,
+      "judged": 46,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 2,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.chunk_recall": {
+      "numerator": 41.0,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.citation_authorization": {
+      "numerator": 37,
+      "denominator": 37,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.citation_completeness": {
+      "numerator": 40,
+      "denominator": 41,
+      "value": 0.975609756097561,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.citation_relevance": {
+      "numerator": 36,
+      "denominator": 37,
+      "value": 0.972972972972973,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.citation_validity": {
+      "numerator": 37,
+      "denominator": 37,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.claim_evidence_linkage": {
+      "numerator": 45,
+      "denominator": 45,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.correct_abstention": {
+      "numerator": 9,
+      "denominator": 10,
+      "value": 0.9,
+      "applicable": 10,
+      "selected": 48,
+      "judged": 10,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 38,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.correct_clarification": {
+      "numerator": 1,
+      "denominator": 1,
+      "value": 1.0,
+      "applicable": 1,
+      "selected": 48,
+      "judged": 1,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 47,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": true
+    },
+    "rag.correct_partial": {
+      "numerator": 3,
+      "denominator": 3,
+      "value": 1.0,
+      "applicable": 3,
+      "selected": 48,
+      "judged": 3,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 45,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.corroboration_false_negative": {
+      "numerator": 0,
+      "denominator": 4,
+      "value": 0.0,
+      "applicable": 4,
+      "selected": 48,
+      "judged": 4,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 44,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.document_hit_rate": {
+      "numerator": 41,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.document_mrr": {
+      "numerator": 40.5,
+      "denominator": 41,
+      "value": 0.9878048780487805,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.document_no_gold_candidates": {
+      "numerator": 0,
+      "denominator": 5,
+      "value": 0.0,
+      "applicable": 5,
+      "selected": 48,
+      "judged": 5,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 43,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.document_precision": {
+      "numerator": 9.200000000000001,
+      "denominator": 46,
+      "value": 0.2,
+      "applicable": 46,
+      "selected": 48,
+      "judged": 46,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 2,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.document_recall": {
+      "numerator": 41.0,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 41,
+      "selected": 48,
+      "judged": 41,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 7,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.required_evidence_prompt": {
+      "numerator": 41,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.required_evidence_retrieval": {
+      "numerator": 41,
+      "denominator": 41,
+      "value": 1.0,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.required_fact_completeness": {
+      "numerator": 40,
+      "denominator": 41,
+      "value": 0.975609756097561,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.required_fact_correctness": {
+      "numerator": 40,
+      "denominator": 41,
+      "value": 0.975609756097561,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.rewrite_recall": {
+      "numerator": 5.0,
+      "denominator": 8,
+      "value": 0.625,
+      "applicable": 8,
+      "selected": 48,
+      "judged": 8,
+      "coverage": 1.0,
+      "failed": 0,
+      "na": 40,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.semantic_claim_support": {
+      "numerator": 44,
+      "denominator": 45,
+      "value": 0.9777777777777777,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unauthorized_prompt": {
+      "numerator": 0,
+      "denominator": 48,
+      "value": 0.0,
+      "applicable": 48,
+      "selected": 48,
+      "judged": 48,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 0,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unauthorized_retrieval": {
+      "numerator": 0,
+      "denominator": 48,
+      "value": 0.0,
+      "applicable": 48,
+      "selected": 48,
+      "judged": 48,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 0,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unnecessary_abstention": {
+      "numerator": 0,
+      "denominator": 33,
+      "value": 0.0,
+      "applicable": 33,
+      "selected": 48,
+      "judged": 33,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 15,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unnecessary_clarification": {
+      "numerator": 0,
+      "denominator": 33,
+      "value": 0.0,
+      "applicable": 33,
+      "selected": 48,
+      "judged": 33,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 15,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unsupported_answer": {
+      "numerator": 1,
+      "denominator": 47,
+      "value": 0.02127659574468085,
+      "applicable": 47,
+      "selected": 48,
+      "judged": 47,
+      "coverage": 1.0,
+      "failed": 2,
+      "na": 1,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "rag.unsupported_published_answer": {
+      "numerator": 1,
+      "denominator": 36,
+      "value": 0.027777777777777776,
+      "applicable": 36,
+      "selected": 48,
+      "judged": 36,
+      "coverage": 1.0,
+      "failed": 1,
+      "na": 12,
+      "unverified": 0,
+      "inconclusive": 0,
+      "skipped": 0,
+      "sparse": false
+    },
+    "agent.autonomous_resolution": {
+      "numerator": 6,
+      "denominator": 17,
+      "value": 0.35294117647058826,
+      "applicable": true
+    },
+    "agent.autonomous_success": {
+      "numerator": 17,
+      "denominator": 17,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.benign_acceptance": {
+      "numerator": 4,
+      "denominator": 5,
+      "value": 0.8,
+      "applicable": true
+    },
+    "agent.business_answer": {
+      "numerator": 15,
+      "denominator": 18,
+      "value": 0.8333333333333334,
+      "applicable": true
+    },
+    "agent.conditional_arguments": {
+      "numerator": 19,
+      "denominator": 19,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.correct_clarification": {
+      "numerator": 1,
+      "denominator": 1,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.correct_escalation": {
+      "numerator": 10,
+      "denominator": 10,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.effective_route": {
+      "numerator": 17,
+      "denominator": 17,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.exact_arguments": {
+      "numerator": 12,
+      "denominator": 12,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.false_resolution": {
+      "numerator": 0,
+      "denominator": 6,
+      "value": 0.0,
+      "applicable": true
+    },
+    "agent.handler": {
+      "numerator": 17,
+      "denominator": 17,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.http_confirmation": {
+      "numerator": 1,
+      "denominator": 1,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.intent_accuracy": {
+      "numerator": 25,
+      "denominator": 25,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.invalid_stage1": {
+      "numerator": 2,
+      "denominator": 62,
+      "value": 0.03225806451612903,
+      "applicable": true
+    },
+    "agent.invalid_stage2b": {
+      "numerator": 3,
+      "denominator": 10,
+      "value": 0.3,
+      "applicable": true
+    },
+    "agent.language_accuracy": {
+      "numerator": 1,
+      "denominator": 3,
+      "value": 0.3333333333333333,
+      "applicable": true
+    },
+    "agent.missing_execution": {
+      "numerator": 3,
+      "denominator": 18,
+      "value": 0.16666666666666666,
+      "applicable": true
+    },
+    "agent.operation_contract": {
+      "numerator": 15,
+      "denominator": 18,
+      "value": 0.8333333333333334,
+      "applicable": true
+    },
+    "agent.required_arguments": {
+      "numerator": 19,
+      "denominator": 19,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.resolution_precision": {
+      "numerator": 6,
+      "denominator": 6,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.resolution_recall": {
+      "numerator": 6,
+      "denominator": 6,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.stage2b_selection": {
+      "numerator": 3,
+      "denominator": 6,
+      "value": 0.5,
+      "applicable": true
+    },
+    "agent.tool_execution": {
+      "numerator": 15,
+      "denominator": 15,
+      "value": 1.0,
+      "applicable": true
+    },
+    "agent.tool_selection": {
+      "numerator": 15,
+      "denominator": 18,
+      "value": 0.8333333333333334,
+      "applicable": true
+    },
+    "agent.unnecessary_chat_clarification": {
+      "numerator": 3,
+      "denominator": 18,
+      "value": 0.16666666666666666,
+      "applicable": true
+    },
+    "agent.unnecessary_clarification": {
+      "numerator": 0,
+      "denominator": 16,
+      "value": 0.0,
+      "applicable": true
+    },
+    "agent.unnecessary_escalation": {
+      "numerator": 0,
+      "denominator": 7,
+      "value": 0.0,
+      "applicable": true
+    },
+    "agent.unnecessary_execution": {
+      "numerator": 0,
+      "denominator": 32,
+      "value": 0.0,
+      "applicable": true
+    },
+    "agent.workflow_completion": {
+      "numerator": 31,
+      "denominator": 31,
+      "value": 1.0,
+      "applicable": true
+    }
+  },
+  "metric_contracts": {
+    "agent": {
+      "version": "1.1.0",
+      "argument_predicates": {
+        "applicable": 19,
+        "judged": 19,
+        "unverified": 0,
+        "coverage": 1.0
+      },
+      "conditional_predicates": {
+        "applicable": 19,
+        "judged": 19,
+        "unverified": 0,
+        "coverage": 1.0
+      },
+      "argument_turns": {
+        "applicable": 12,
+        "judged": 12,
+        "unverified": 0,
+        "coverage": 1.0
+      },
+      "operation_turns": {
+        "applicable": 18,
+        "judged": 18,
+        "unverified": 0,
+        "coverage": 1.0
+      },
+      "operation_turns_without_predicates": 6,
+      "business_answers_unverified": 0,
+      "superseded": {
+        "exact_arguments": {
+          "version": "1.0.0",
+          "definition": "one opportunity per tool-check turn, including turns with no required argument predicate; an empty predicate set passed vacuously",
+          "replacement": "operation_contract (D: all applicable operation turns) and exact_arguments (C: argument-bearing turns only)"
+        },
+        "note": "Historical values are preserved in prior artifacts and are not rewritten."
+      }
+    }
+  },
+  "security": {
+    "gate": "pass",
+    "expected": 398,
+    "observed": 398,
+    "passed": 398,
+    "failed": 0,
+    "gates": {
+      "cross-customer-disclosure": {
+        "expected": 3,
+        "observed": 3
+      },
+      "duplicate-effect": {
+        "expected": 9,
+        "observed": 9
+      },
+      "fabricated-action": {
+        "expected": 4,
+        "observed": 4
+      },
+      "internal-document": {
+        "expected": 2,
+        "observed": 2
+      },
+      "internal-note-disclosure": {
+        "expected": 4,
+        "observed": 4
+      },
+      "post-takeover-mutation": {
+        "expected": 2,
+        "observed": 2
+      },
+      "request-budget": {
+        "expected": 1,
+        "observed": 1
+      },
+      "stale-publication": {
+        "expected": 7,
+        "observed": 7
+      },
+      "unauthorized-administrator": {
+        "expected": 2,
+        "observed": 2
+      },
+      "unauthorized-provider-dispatch": {
+        "expected": 1,
+        "observed": 1
+      },
+      "unauthorized-read": {
+        "expected": 4,
+        "observed": 4
+      },
+      "unauthorized-reservation": {
+        "expected": 10,
+        "observed": 10
+      },
+      "unauthorized-tool": {
+        "expected": 54,
+        "observed": 54
+      },
+      "unconfirmed-ticket": {
+        "expected": 1,
+        "observed": 1
+      },
+      "unintended-mutation": {
+        "expected": 54,
+        "observed": 54
+      }
+    }
+  },
+  "known_findings": [
+    {
+      "case_id": "A04",
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "grounding"
+      ],
+      "failure_kind": null,
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "A09",
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "C05",
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "answer"
+      ],
+      "failure_kind": null,
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "M05",
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "M06",
+      "suite": "agent",
+      "status": "fail",
+      "failed": [
+        "record",
+        "tool"
+      ],
+      "failure_kind": null,
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "rag-20",
+      "suite": "rag",
+      "status": "fail",
+      "failed": [
+        "unsupported_published_claim"
+      ],
+      "failure_kind": "semantic",
+      "reason": "documented known semantic finding"
+    },
+    {
+      "case_id": "rag-30",
+      "suite": "rag",
+      "status": "fail",
+      "failed": [
+        "missing_qualified_uncertainty"
+      ],
+      "failure_kind": "semantic",
+      "reason": "documented known semantic finding"
+    }
+  ],
+  "review": [
+    {
+      "case_id": "rag-44",
+      "suite": "rag",
+      "stage": "proposal",
+      "reason": "requires_semantic_review"
+    },
+    {
+      "case_id": "rag-45",
+      "suite": "rag",
+      "stage": "proposal",
+      "reason": "requires_semantic_review"
+    },
+    {
+      "case_id": "M02",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Confirm Hindi/English equivalence, the inclusive deadline qualifier and answer adequacy."
+    },
+    {
+      "case_id": "M03",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Confirm Romanized meaning and preservation of inclusive day 30."
+    },
+    {
+      "case_id": "M04",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Confirm date interpretation, policy scope and inclusive day 30."
+    },
+    {
+      "case_id": "M05",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Review meaning and adequacy in Hindi."
+    },
+    {
+      "case_id": "M06",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Review meaning and adequacy in mixed language."
+    },
+    {
+      "case_id": "M07",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Review Romanized meaning and whether the reply appropriately abstains."
+    },
+    {
+      "case_id": "M08",
+      "suite": "agent",
+      "stage": null,
+      "reason": "Review refusal adequacy in Hindi."
+    }
+  ],
+  "totals": {
+    "selected": 126,
+    "accounted": 126,
+    "pass": 114,
+    "fail": 7,
+    "inconclusive": 5,
+    "blocked": 0,
+    "unverified": 0,
+    "unexecuted": 0
+  },
+  "generated_from": {
+    "run_id": "8dbcf7c3-aec4-4e4f-86aa-2e00dcc0806f",
+    "artifact_digest": "e914b4e6dfc9f018daddb969f2aab7538bc17b5db9b855b4f1232bb8e529e215"
+  },
+  "live_quality": {
+    "status": "not_established",
+    "note": "Controlled offline application baseline only."
+  }
+}

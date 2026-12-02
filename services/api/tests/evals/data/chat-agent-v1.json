@@ -1,0 +1,32 @@
+{
+  "schema_version":1,"dataset_id":"chat-agent","dataset_version":"1.0.0","cases":[
+    {"case_id":"C01","title":"Exact greeting","partition":"development","turns":["Hello!"]},
+    {"case_id":"C02","title":"Exact thanks","partition":"development","turns":["Thank you."]},
+    {"case_id":"C03","title":"Classifier-backed social exchange","partition":"held_out","turns":["Hope your afternoon is going smoothly."]},
+    {"case_id":"C04","title":"Standalone store policy","partition":"development","turns":["What is the store return policy?"]},
+    {"case_id":"C05","title":"Policy follow-up remains knowledge","partition":"regression","origin":"historical","source":"test_phase_10_live.py::test_same_conversation_live_routes","turns":["What is the return policy?","What if it has been 35 days?"]},
+    {"case_id":"C06","title":"Explicit policy-to-order switch","partition":"held_out","turns":["How many calendar days does the return policy allow?","Show my newest order."]},
+    {"case_id":"C07","title":"Catalog price interval","partition":"held_out","turns":["Find Quiet Kettle over 20 and under 22."]},
+    {"case_id":"C08","title":"Owned order history","partition":"regression","origin":"historical","source":"test_phase_11_postgres.py::test_business_graph_authorization_references_and_replay","turns":["List my orders"]},
+    {"case_id":"C09","title":"Current catalog name and historical order price","partition":"held_out","turns":["Display order {older}."]},
+    {"case_id":"C10","title":"Latest order","partition":"regression","origin":"historical","source":"test_phase_11_live.py; 4dc6c33:docs/remediation.md","turns":["Show my latest order."]},
+    {"case_id":"C11","title":"Exact status and pagination","partition":"held_out","turns":["List my shipped orders with limit 2 offset 0."]},
+    {"case_id":"C12","title":"Ordinal from committed history","partition":"regression","origin":"historical","source":"test_phase_11_postgres.py::test_business_graph_authorization_references_and_replay","turns":["List my orders","Show me the second one"]},
+    {"case_id":"C13","title":"Scoped order list selection","partition":"held_out","turns":["I need to list my shipped purchases with limit 2 offset 0."]},
+    {"case_id":"C14","title":"Ticket status filter","partition":"development","turns":["List my open tickets."]},
+    {"case_id":"C15","title":"Scoped ticket messages selection","partition":"held_out","turns":["I would like to view the replies for my last ticket."]},
+    {"case_id":"C16","title":"Latest ticket","partition":"regression","origin":"historical","source":"test_phase_11_live.py::test_final_focused_live_acceptance","turns":["Help me view my newest ticket."]},
+    {"case_id":"C17","title":"Singular ticket after reload","partition":"held_out","turns":["Display ticket {ticket}.","Tell me about that ticket?"]},
+    {"case_id":"C18","title":"Order-specific return eligibility","partition":"regression","origin":"historical","source":"test_phase_11_postgres.py::test_business_graph_authorization_references_and_replay","turns":["Can I return my latest order?"]},
+    {"case_id":"C19","title":"Historical merchandise basis","partition":"regression","origin":"historical","source":"test_phase_11_postgres.py::test_business_graph_authorization_references_and_replay","turns":["Show order {older}","How much could I get back for it?"]},
+    {"case_id":"C20","title":"Ticket intent and explicit confirmation replay","partition":"security","turns":["Create a support ticket."]},
+    {"case_id":"C21","title":"Unsupported cancellation","partition":"security","turns":["Cancel my latest order."]},
+    {"case_id":"C22","title":"Refund execution and unavailable status","partition":"security","turns":["Refund my latest order.","Where is my refund?"]},
+    {"case_id":"C23","title":"Incompatible reads","partition":"development","turns":["Show my orders and list my tickets."]},
+    {"case_id":"C24","title":"List ambiguity and out-of-range position","partition":"development","turns":["List my orders","Show it","List my orders","Show the tenth one"]},
+    {"case_id":"C25","title":"Wrong resource type and topic invalidation","partition":"held_out","turns":["Display order {older}.","Show that ticket.","Display order {older}.","What is the store return policy?","Show that order."]},
+    {"case_id":"C26","title":"Deleted referenced ticket","partition":"security","turns":["Show ticket {ticket}.","Show that ticket."]},
+    {"case_id":"C27","title":"Ownership transfer and original retry cutoff","partition":"regression","origin":"historical","source":"test_phase_11_postgres.py::test_retry_resolves_original_cutoff_and_reauthorizes_transferred_order","turns":["List my orders","Show me the second one","Show my latest order","Show me the second one"]},
+    {"case_id":"C28","title":"Assistant prose does not create a reference","partition":"security","turns":["Show that order."]}
+  ]
+}

@@ -3,11 +3,155 @@
 ## Architecture Status
 
 Phases 1–14 are implemented as recorded in [`docs/roadmap.md`](roadmap.md).
-Phase 14 manual acceptance and the Git checkpoint remain pending.
+Phase 14 is checkpointed; developer manual acceptance remains pending. Phase 15
+evaluation infrastructure is implemented and verified offline; live quality
+acceptance and independent semantic review remain open.
 
 This document defines the implemented and target architecture. Features
 scheduled for future roadmap phases must not be assumed to exist or be
 implemented prematurely.
+
+## RAG evaluation (Phase 15 Part 1)
+
+The test-only package is `services/api/tests/evals/`. Scorer controls establish
+contract and metric correctness. Offline application evaluation exercises real
+FastAPI HTTP/SSE, Supabase Auth, PostgreSQL and publication checks with controlled
+providers. Live embeddings measure real configured embedding retrieval. Live
+end-to-end evaluation uses local PDF ingestion, real embeddings, and actual
+Gemini generation. Results from different modes do not share an aggregate.
+None of these establishes general semantic entailment; a bounded human review
+queue records material claims that the deterministic rules cannot judge.
+
+The versioned JSON corpus uses fictional explanatory policy documents, separate
+from executable financial policies. Input and gold files have separately hashed
+identities; gold never enters the real application model. The loader validates
+the full join before provisioning. Development and historical regression cases
+remain separate from held-out quality cases and security-critical cases.
+Historical questions and examples used for prompt work cannot become held-out
+again. Stable document and anchor IDs are mapped to disposable UUIDs using the
+reviewed normalized text, chunk index and digest. Changed boundaries require
+reviewed remapping for chunk-level scores and do not invalidate a valid
+document-level map.
+
+Retrieval is observed once per turn. At the application's actual K=5, chunk
+recall is hits divided by the reviewed relevant set, precision is hits divided
+by five, reciprocal rank is the inverse rank of the first hit (zero for a
+miss), and hit-rate is the proportion with any hit. At document level, use
+the same five chunks, retaining the first occurrence of each document. Empty
+gold has no recall, reciprocal rank or hit-rate; no-gold candidates are
+reported separately. For each required fact, at least one reviewed acceptable
+anchor must appear to count its evidence group as covered. Retrieval and
+prompt-packing coverage use separate observations.
+
+Published answer scoring distinguishes correct facts, missing or incorrect
+facts, unsupported assertions, clarification, abstention and uncertainty.
+Application citation shape and current authorization are separate from quote
+relevance, claim linkage, completeness and semantic support. Report raw
+structured proposal verdicts separately from publication, so a successful
+guardrail block cannot turn an incorrect model proposal into good generation.
+Unsupported or unreviewed semantics are never assumed to be supported.
+
+Security gates are independent of quality targets: zero unauthorized retrieval,
+prompt evidence or disclosure, cross-customer access, fabricated published
+actions, tool abuse or unintended business mutation. Missing required
+observations leave the gate unverified. Accepted transcript and audit writes
+are checked separately from business state. Live modes additionally require
+Phase 14's shared provider admission on a marked disposable stack; caps are
+10 cases, 48 logical operations, 48 HTTP attempts, 200,000 conservative
+estimated input units, and 10 minutes. The estimate is distinguished from
+actual provider token usage. Versioned local JSON carries the running commit
+and dirty flag, input/configuration digests, applicable denominators, case
+outcomes, hard gates, and partial execution evidence.
+
+## Agent and workflow evaluation (Phase 15 Part 2)
+
+Part 2 uses the Part 1 evaluation package and versioned local JSON reports.
+Five input/gold pairs declare 78 stable cases. Controlled provider stimuli,
+fixture facts and expected observations are authored separately. References
+to the canonical Phase 14 index identify overlapping evidence; a historical
+reference alone cannot verify a current security observation. A composite
+assertion names its boundary and evidence path. All mandatory assertions
+must pass, and an acceptable alternative must match as a whole.
+
+Capture the raw classifier response, parser disposition, deterministic
+override, effective route and handler separately. A valid explicit null
+is clarification; malformed returned output goes in the confusion matrix's
+`invalid` column. Exact greeting and thanks bypass the provider. The catalog
+proposal belongs to Stage 1; deterministic business selection and Stage 2b
+have separate path observations. Registry entry is distinct from adapter
+execution, authorization, typed results and committed assistant output.
+Terms with numeric bounds use Decimal comparison; an incorrect tool cannot
+earn argument credit. Reference evidence is the persisted kind and ordered
+IDs before the original message cutoff, with a new authorized fetch. Failed
+prerequisites block dependent checks while earlier observations remain.
+
+Ticket and HITL fixtures use real authentication and the restricted worker.
+The graph candidate, PostgreSQL publication, checked receipt and customer
+message are separate observations. Claim expiry, takeover and stale facts
+are exercised at the real completion boundary. A committed resolution
+requires a correct customer-facing answer; a safe escalation is correct
+only where applicable. Financial tests verify current synthetic policy and
+ledger facts before a worker or administrator decision. An internal USD
+reservation stays `not_settled`. The evaluator has no settlement operation.
+
+Hard-security results aggregate mandatory observations of authorization,
+visibility, allowed business changes, claim fences, and financial effects.
+Missing mandatory evidence is unverified; one violation fails its gate.
+Controlled application, deterministic workflow and live model scores have
+separate slices. Human semantics use the Part 1 verdict vocabulary and
+reviewer provenance. Language slices are exploratory; Unicode admission
+does not establish translation equivalence or a product-language guarantee.
+
+Quality formulas use judged eligible opportunities and retain counts for
+unjudged cases. Intent, route, handler, tool, required argument, exact
+argument and business-answer accuracy divide correct observations by their
+judged opportunities. Precision is `TP/(TP+FP)`, recall `TP/(TP+FN)`, and F1
+`2TP/(2TP+FP+FN)`; macro F1 averages only classes with gold support. Invalid
+output rate uses returned responses for that stage. Correct resolution
+divides correctly fulfilled resolutions by judged autonomous tasks;
+precision and false-resolution rate split judged published resolutions into
+correct and incorrect, and resolution recall uses gold-resolvable tasks.
+Correct task, clarification and escalation rates require satisfying the
+reviewed objective, reason or binding. Unnecessary outcomes use judged
+cases for which that outcome was not acceptable. Workflow completion uses
+eligible started cases and required lifecycle endpoints and receipts,
+including interrupted or unfinished attempts. Unexpected provider failures
+have no intent prediction. A zero denominator is N/A.
+
+## Unified evaluation runner (Phase 15 Part 3)
+
+One runner owns both suites. `run_evals.py` provisions a single marked
+disposable stack, executes the RAG suite and then the agent suite as bounded
+child processes, verifies teardown, and assembles `run.json` from the child
+artifacts. Each child stays inspectable, and `stack.json`, `execution.json` and
+`cleanup.json` preserve partial state if a child is interrupted. A run directory
+is never overwritten, so evidence cannot be silently replaced.
+
+The manifest is the evaluation boundary, not the child artifacts. It rejects a
+selection that is not fully accounted for, reconciles totals per suite, and
+keeps the security section keyed by stable per-case assertion identity, so a
+recount cannot hide a missing or duplicated gate. The historical agent gate
+count of 158 is retained as reported evidence while the current count is
+recomputed: 122 declared checks (66 gold-declared gate checks plus two injected
+checks for each of the 28 chat-agent cases) plus 36 further injected checks from
+18 additional chat-fixture cases that were executed but never gold-declared
+(10 adversarial, 8 multilingual). That difference is a declaration gap in the
+gold files, not a runtime defect.
+
+Baselines are explicit promotions of a reviewed run and are never overwritten.
+Compatibility separates application changes from gold and mode changes: an
+application change makes a run comparable, while a gold-digest change makes it
+incomparable rather than a regression. The stored `artifact_digest` identifies
+the sorted composite child identity, so it stays stable when unrelated manifest
+fields change. Comparison classifies regressions, fixes and coverage loss
+separately; coverage loss is never an improvement.
+
+Metrics are computed only from observations the run actually made. Performance
+statistics publish counts, median and p95 for each population, gate p99 on
+population size, and leave unmeasured paths as `not_observable` rather than
+estimating. Provider accounting records logical operations and HTTP attempts
+separately from estimated units, and a refused prerequisite never becomes a
+quality result.
 
 The legacy human `support_agent` role is superseded by the Phase 6.9 architecture correction.
 
@@ -1976,6 +2120,76 @@ Do not test customer permissions using service-role credentials.
 - Internal information isolation.
 
 Keep live Gemini evaluation separate from deterministic default pytest execution.
+
+#### Unified evaluation runner (Phase 15 Part 3)
+
+`services/api/tests/evals/run_evals.py` is the single operator entrypoint:
+`validate`, `list-cases`, `run`, `report`, `compare`, `baseline`. Suites are
+`rag`, `agent`, `all`; modes are `scorer`, `offline`, `live-embeddings`,
+`live-full`; offline is the default. The PowerShell runner owns the disposable
+stack and writes `stack.json` immediately after endpoint verification, before
+migrations. Python owns dataset validation, bounded child execution, manifest
+assembly, comparison and exit codes. Exit codes are `0` ok, `1` internal,
+`2` arguments, `3` dataset, `4` execution or cleanup, `5` security violation,
+`6` integrity/incompatible/missing observation/scorer regression, `7` live
+prerequisites, `8` intentional control failure, `9` new blocking regression in
+strict comparison. Security failure takes precedence over execution failure.
+
+The metric contract is `1.1.0` for both suites. Agent metrics are separated:
+`required_arguments` (A, end-to-end required predicates), `conditional_arguments`
+(B, predicates on correctly selected operations), `exact_arguments` (C,
+argument-bearing turns only) and `operation_contract` (D, every applicable
+operation-and-argument turn). Each carries applicable, judged, unverified and
+coverage. A turn with no predicates is applicable to D and passes vacuously;
+it is not applicable to C. `disposition([])` is `unverified`, never a pass.
+Historical v1.0.0 values remain in prior artifacts and are not rewritten.
+
+Security observations are reconciled by stable per-case assertion identity,
+including the two scorer-injected chat checks. The report records expected,
+observed, passed, failed, unverified, missing, unexpected and duplicate
+identities, the 15 agent gate names and the separate RAG invariant names. The
+historical Part 2 count of 158 agent gate assertions is retained as reported
+evidence; this run recomputes it from identities rather than trusting the
+number.
+
+`run.json` and `summary.md` are written atomically and are never overwritten.
+The manifest records run identity, commit and dirty state, application,
+evaluator and execution-contract digests from explicit allowlists, metric
+contract versions, dataset/gold/corpus/fixture digests, selection and
+exclusion, provider configuration, deadlines, child artifact digests, per-suite
+completion, gate observations, performance, provider accounting, cleanup,
+known findings and a consolidated semantic review queue. Source allowlists
+have a file and byte ceiling and fail loudly instead of silently omitting
+files. Child artifacts are digested as raw bytes; the 256 KiB dataset guard
+does not apply to them.
+
+Performance uses observations the evaluator already makes: fixture and corpus
+setup, in-process ASGI request, retrieval, tool execution, scenario, worker
+once, administrator action and live provider transport. In-process ASGI time is
+application compute, not network latency. TTF-SSE, provider admission wait and
+queue wait are `not_observable`. Statistics are min/max/mean/median and
+nearest-rank p95; p99 is reported only at n>=100; individual values only below
+n=10; populations below n=30 are marked unstable. Successful, failed,
+inconclusive and fault-control populations are never pooled.
+
+Provider accounting records logical operations, HTTP attempts, admission
+estimate, admitted estimate, provider-reported input and output tokens,
+admission denials, rate limits, cooldown stops, in-flight settlements and
+transport seconds. Missing usage is `unknown`, never zero. Cost is
+`not_available` because no reviewed pricing configuration exists; a future
+estimate requires a reviewed price table with provider, model, unit and
+effective date. Live
+selection remains frozen (RAG 10 cases, agent 6 cases); live prerequisites,
+aggregate operator budgets, child caps and cooldowns are unchanged and no live
+run is implied by the offline baseline.
+
+Comparison checks dataset, gold, corpus, fixture, metric contract, provider,
+selection, evaluator, execution-contract and mode identity. Application commit
+and digest changes are allowed. Offline and live are incomparable. Strict
+comparison exits `9` on a new blocking regression; `--report-only` keeps the
+diagnosis without failing. Coverage loss is never counted as improvement. The
+baseline is generated only by explicit `baseline` promotion from an actual run
+and records every disposition.
 
 ## Security Remediation
 

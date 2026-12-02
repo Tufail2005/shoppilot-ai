@@ -1,0 +1,6 @@
+{
+  "schema_version":1,
+  "commerce":{"newer":{"status":"delivered","total":"35.18"},"older":{"status":"shipped","total":"19.99","unit_price":"1.23","quantity":3},"foreign":{"status":"confirmed","total":"78.21"},"product":{"name":"Quiet Kettle","price":"21.00","stock":4}},
+  "finance":{"currency":"USD","policy_version":1,"threshold":"50.00","at_limit":{"gross":"55.00","discount":"5.00"},"over_limit":{"gross":"55.01","discount":"5.00"}},
+  "live_corpus":["returns","refund"]
+}

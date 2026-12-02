@@ -99,7 +99,7 @@ def test_synthetic_activation_policy_and_current_facts(queue_db):
         assert invalid["eligibility"] == "undetermined" and invalid["facts_revision"] == 4
 
 
-def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID, shared_policy_and_product=None):
+def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID, shared_policy_and_product=None, discount="0"):
     now = admin.execute("select clock_timestamp()").fetchone()[0]
     if shared_policy_and_product is None:
         admin.execute(
@@ -132,8 +132,9 @@ def seed_current_order(admin,gross,*,customer_id=CUSTOMER_ID, shared_policy_and_
             "delivery_event_ref": "carrier-fixture", "item_count": 1, "item_digest": "\\x"+identity["digest"],
             "any_final_sale": False, "condition_ok": True, "packaging_ok": True, "inspection_ref": "inspection",
             "prior_return_count": 0, "return_history_ref": "return-fixture", "currency": "USD",
-            "payment_state": "settled", "payment_ref": "charge-fixture", "settled_amount": gross,
-            "gross_merchandise": gross, "discount": "0", "tax": "0", "shipping": "0",
+             "payment_state": "settled", "payment_ref": "charge-fixture",
+             "settled_amount": str(Decimal(gross) - Decimal(discount)),
+             "gross_merchandise": gross, "discount": discount, "tax": "0", "shipping": "0",
             "completed_external_refunds": "0", "external_reservations": "0",
             "ledger_complete_at": now.isoformat(), "ledger_ref": "ledger-fixture",
     }

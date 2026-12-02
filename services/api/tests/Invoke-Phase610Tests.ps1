@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -8,7 +8,10 @@ param(
     [string[]]$TestPath = @(),
     [switch]$DockerWeb,
     [switch]$ToolRecheck,
-    [switch]$TicketKnowledgeOnly
+    [switch]$TicketKnowledgeOnly,
+    [string]$EvaluationArtifact,
+    [string]$EvaluationArtifactDir,
+    [switch]$EvaluationSmokeFail
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +23,29 @@ if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     throw 'Create the services/api .venv and install the backend test dependencies first.'
 }
 Get-Command npx.cmd -ErrorAction Stop | Out-Null
+$ragEvaluation = $Mode -in @('RagEval', 'RagEvalLive', 'RagEvalEmbeddings')
+$liveRagEvaluation = $Mode -in @('RagEvalLive', 'RagEvalEmbeddings')
+$agentEvaluation = $Mode -in @('AgentEval', 'AgentEvalLive')
+$integratedEvaluation = $Mode -eq 'Eval'
+$liveEvaluation = $liveRagEvaluation -or $Mode -eq 'AgentEvalLive'
+if (($ragEvaluation -or $agentEvaluation) -and -not $EvaluationArtifact) {
+    throw 'Specify an explicit -EvaluationArtifact path.'
+}
+if ($integratedEvaluation -and -not $EvaluationArtifactDir) {
+    throw 'Specify an explicit -EvaluationArtifactDir for the integrated evaluation run.'
+}
+if ($EvaluationArtifact) { $EvaluationArtifact = [IO.Path]::GetFullPath($EvaluationArtifact) }
+if ($EvaluationArtifactDir) { $EvaluationArtifactDir = [IO.Path]::GetFullPath($EvaluationArtifactDir) }
+if ($integratedEvaluation -and
+    (Test-Path -LiteralPath (Join-Path $EvaluationArtifactDir 'run.json') -PathType Leaf)) {
+    throw 'The integrated evaluation artifact directory already holds a run. Choose a new directory.'
+}
+if ($liveEvaluation -and (
+    $env:PHASE15_LIVE -ne '1' -or $env:PHASE15_QUOTA_CONFIRMED -ne '1' -or
+    -not $env:PHASE15_EVAL_GEMINI_KEY
+)) {
+    throw 'Live evaluation requires explicit opt-in, reviewed disposable quota and a dedicated evaluation key.'
+}
 
 $projectId = 'shoppilot_phase610_' + [guid]::NewGuid().ToString('N').Substring(0, 12)
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
@@ -40,6 +66,13 @@ $envKeys = @(
     'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE', 'PHASE14_LIVE'
 )
 $savedEnv = @{}
+if ($ragEvaluation -or $agentEvaluation -or $integratedEvaluation) {
+    $envKeys += @(
+        'PHASE15_EVAL_MODE', 'PHASE15_EVAL_ARTIFACT', 'PHASE15_SMOKE_FAIL',
+        'GEMINI_SHARED_BUDGET', 'GEMINI_RETRY_MAX_ATTEMPTS', 'GEMINI_API_KEY',
+        'GEMINI_EMBEDDING_TIMEOUT_SECONDS', 'GEMINI_GENERATION_TIMEOUT_SECONDS'
+    )
+}
 foreach ($key in $envKeys) {
     $savedEnv[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
@@ -139,6 +172,20 @@ try {
     }
     $env:TEST_SUPABASE_SERVICE_ROLE_KEY = $stack.SERVICE_ROLE_KEY
 
+    if ($integratedEvaluation) {
+        New-Item -ItemType Directory -Path $EvaluationArtifactDir -Force | Out-Null
+        $stackIdentity = [ordered]@{
+            id = $projectId
+            started_at = (Get-Date).ToUniversalTime().ToString('o')
+            api_url = "http://127.0.0.1:$httpPort"
+            database_host = '127.0.0.1'
+            database_port = $dbPort
+            storage_port = $httpPort
+            cleanup = 'pending_owned_stack_teardown'
+        } | ConvertTo-Json
+        [IO.File]::WriteAllText((Join-Path $EvaluationArtifactDir 'stack.json'), $stackIdentity)
+    }
+
     if ($Mode -eq 'Fresh') {
         Invoke-TestPython -B $prep fresh-replay
         return
@@ -231,6 +278,40 @@ try {
         if ($Mode -eq 'Targeted') {
             if (-not $TestPath) { throw 'Specify -TestPath for targeted verification.' }
             Invoke-TestPython @pytest @TestPath
+        }
+        if ($integratedEvaluation) {
+            $env:PHASE15_EVAL_MODE = 'offline_seeded'
+            $env:PHASE15_SMOKE_FAIL = if ($EvaluationSmokeFail) { '1' } else { '0' }
+            $env:GEMINI_SHARED_BUDGET = 'false'
+            & $python -B -m tests.evals.run_evals run --suite all --mode offline `
+                --artifact-dir $EvaluationArtifactDir --deadline 600
+            $integratedExit = $LASTEXITCODE
+            $script:integratedExit = $integratedExit
+        }
+        if ($ragEvaluation -or $agentEvaluation) {
+            $env:PHASE15_EVAL_MODE = switch ($Mode) {
+                'RagEval' { 'offline_seeded' }
+                'RagEvalEmbeddings' { 'live_embeddings' }
+                'RagEvalLive' { 'live_full' }
+                'AgentEval' { 'offline_seeded' }
+                'AgentEvalLive' { 'live_full' }
+            }
+            $env:PHASE15_EVAL_ARTIFACT = $EvaluationArtifact
+            $env:PHASE15_SMOKE_FAIL = if ($EvaluationSmokeFail) { '1' } else { '0' }
+            $env:GEMINI_SHARED_BUDGET = if ($liveEvaluation) { 'true' } else { 'false' }
+            if ($liveEvaluation) {
+                $env:GEMINI_API_KEY = $env:PHASE15_EVAL_GEMINI_KEY
+                $env:GEMINI_RETRY_MAX_ATTEMPTS = '1'
+                $env:GEMINI_EMBEDDING_TIMEOUT_SECONDS = '6'
+                $env:GEMINI_GENERATION_TIMEOUT_SECONDS = '12'
+            }
+            $evaluationTest = if ($agentEvaluation) { 'tests/test_agent_evaluation.py' } else { 'tests/test_rag_evaluation.py' }
+            & $python @pytest $evaluationTest
+            $evaluationExit = $LASTEXITCODE
+            if (-not $agentEvaluation) { Invoke-TestPython -B $prep check }
+            # AgentEval retains immutable synthetic records until this owned stack is discarded.
+            if ($evaluationExit -ne 0) { throw "Evaluation exited $evaluationExit. See the JSON artifact." }
+            return
         }
         if ($Mode -eq 'Browser') {
             $env:E2E_ANON_KEY = $stack.ANON_KEY
@@ -372,6 +453,48 @@ finally {
                     throw 'Unexpected Supabase project identity. Automatic cleanup stopped.'
                 }
                 Invoke-IsolatedSupabase stop --no-backup
+                if (($agentEvaluation -and (Test-Path -LiteralPath $EvaluationArtifact -PathType Leaf)) -or
+                    $integratedEvaluation) {
+                    $containers = & docker.exe ps --all --format '{{.Names}}'
+                    if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable containers.' }
+                    $volumes = & docker.exe volume ls --format '{{.Name}}'
+                    if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable volumes.' }
+                    if (($containers + $volumes) -match [regex]::Escape($projectId)) {
+                        throw 'Disposable evaluation Docker resources remain after teardown.'
+                    }
+                    if ($agentEvaluation) {
+                        Push-Location -LiteralPath $apiDir
+                        try {
+                            Invoke-TestPython -B -c 'import sys; from pathlib import Path; from tests.evals.report import verify_agent_cleanup; verify_agent_cleanup(Path(sys.argv[1]), sys.argv[2])' $EvaluationArtifact $projectId
+                        }
+                        finally { Pop-Location }
+                    }
+                    if ($integratedEvaluation) {
+                        $cleanup = [ordered]@{
+                            status = 'pass'
+                            stack_id = $projectId
+                            containers_absent = $true
+                            volumes_absent = $true
+                            verified_at = (Get-Date).ToUniversalTime().ToString('o')
+                        } | ConvertTo-Json
+                        [IO.File]::WriteAllText(
+                            (Join-Path $EvaluationArtifactDir 'cleanup.json'), $cleanup
+                        )
+                        $hasChild = (Test-Path -LiteralPath (Join-Path $EvaluationArtifactDir 'rag.json') -PathType Leaf) -or
+                            (Test-Path -LiteralPath (Join-Path $EvaluationArtifactDir 'agent.json') -PathType Leaf)
+                        if ($hasChild) {
+                            Push-Location -LiteralPath $apiDir
+                            try {
+                                & $python -B -m tests.evals.run_evals report `
+                                    --source $EvaluationArtifactDir --out $EvaluationArtifactDir
+                                if ($LASTEXITCODE -ne 0) {
+                                    throw "Evaluation manifest assembly exited $LASTEXITCODE."
+                                }
+                            }
+                            finally { Pop-Location }
+                        }
+                    }
+                }
             }
             Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
         }
@@ -381,4 +504,7 @@ finally {
             [Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process')
         }
     }
+}
+if ($integratedEvaluation -and $null -ne $script:integratedExit) {
+    exit $script:integratedExit
 }

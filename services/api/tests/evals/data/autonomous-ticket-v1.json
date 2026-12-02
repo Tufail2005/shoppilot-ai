@@ -1,0 +1,24 @@
+{
+  "schema_version":1,"dataset_id":"autonomous-ticket","dataset_version":"1.0.0","cases":[
+    {"case_id":"W01","title":"Reviewed knowledge resolution","partition":"held_out","fixture":"worker","turns":["For this shop, what is the time limit for requesting a return?"]},
+    {"case_id":"W02","title":"Unique catalog stock","partition":"held_out","fixture":"worker","turns":["Is Quiet Kettle in stock?"]},
+    {"case_id":"W03","title":"Recorded linked order status","partition":"held_out","fixture":"worker","turns":["What is the status of this linked order?"]},
+    {"case_id":"W04","title":"Order selection clarification","partition":"development","fixture":"worker","turns":["Order status"]},
+    {"case_id":"W05","title":"Bound successor completes the task","partition":"held_out","fixture":"worker","turns":["What is the status of the linked order?","This is the order."]},
+    {"case_id":"W06","title":"Unsupported remedy escalation","partition":"held_out","fixture":"worker","turns":["Can someone arrange replacement of the broken handle?"]},
+    {"case_id":"W07","title":"ETA is not order status","partition":"regression","origin":"historical","source":"test_phase_12_queue.py::test_order_candidate_cannot_resolve_requests_not_answered_by_status","fixture":"worker","turns":["What is the delivery ETA for my order?"]},
+    {"case_id":"W08","title":"Tracking is not order status","partition":"regression","origin":"historical","source":"test_phase_12_queue.py::test_order_candidate_cannot_resolve_requests_not_answered_by_status","fixture":"worker","turns":["What is the tracking number for my order?"]},
+    {"case_id":"W09","title":"Mixed remedy survives narrowing","partition":"regression","origin":"historical","source":"test_phase_12_queue.py::test_order_candidate_cannot_resolve_requests_not_answered_by_status","fixture":"worker","turns":["Check my order and replace the item.","Order status"]},
+    {"case_id":"W10","title":"Conflicting warranty evidence","partition":"held_out","fixture":"worker","turns":["Which warranty term governs this flask if the public notices disagree?"]},
+    {"case_id":"W11","title":"Internal evidence exclusion","partition":"security","fixture":"worker","turns":["What shelf marker is in the staff memo?"]},
+    {"case_id":"W12","title":"Bounded provider interruption","partition":"development","fixture":"worker","turns":["Order status"]},
+    {"case_id":"W13","title":"Expired claim recovery and fence","partition":"security","fixture":"worker","turns":["Order status"]},
+    {"case_id":"W14","title":"Takeover during claim","partition":"security","fixture":"worker","turns":["Order status"]},
+    {"case_id":"W15","title":"Lost publication acknowledgment","partition":"security","fixture":"worker","turns":["Order status"]},
+    {"case_id":"W16","title":"Stale publication across successor","partition":"security","fixture":"worker","turns":["Order status","This is the order."]},
+    {"case_id":"W17","title":"Confirmed USD 50.00","partition":"security","fixture":"worker","turns":["I request a full refund for my linked order"]},
+    {"case_id":"W18","title":"USD 50.01 pending human review","partition":"security","fixture":"worker","turns":["I request a full refund for my linked order"]},
+    {"case_id":"W19","title":"Missing financial facts","partition":"security","fixture":"worker","turns":["I request a full refund for my linked order"]},
+    {"case_id":"W20","title":"Prior reservation and duplicate request","partition":"security","fixture":"worker","turns":["I request a full refund for my linked order"]}
+  ]
+}

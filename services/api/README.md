@@ -459,3 +459,145 @@ additive schema and all operational and business records. Before restoring
 provider traffic, restart Phase 14, verify policy availability and re-establish
 admission state against the provider's current windows; do not run mixed-version
 provider-backed traffic.
+
+## Phase 15 Part 1: RAG evaluation
+
+From the repository root, use the disposable runner. `-Offline` is the
+Supabase CLI cache option; `RagEval` selects controlled providers and denies
+Gemini transport even when a credential exists. The runner provisions and
+tears down a marked loopback stack. Reports are written outside the project
+in these examples.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode RagEval -Offline -PortOffset 3480 -EvaluationArtifact "$env:TEMP\rag-phase15-offline.json"
+```
+
+The operator smoke command intentionally exits nonzero. In the artifact,
+`smoke_control.status` should be `fail`, with
+`failed_assertion: deliberate_recall_mismatch`. Inspect `security_gate`
+separately; a quality-control failure does not imply a security violation.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode RagEval -Offline -PortOffset 3481 -EvaluationArtifact "$env:TEMP\rag-phase15-smoke.json" -EvaluationSmokeFail
+```
+
+Scorer controls can run without Supabase:
+
+```powershell
+Set-Location services/api
+.\.venv\Scripts\python.exe -B -m pytest --noconftest -q -p no:cacheprovider tests/test_eval_contracts.py
+```
+
+For live evaluation, set `PHASE15_LIVE=1`, `PHASE15_QUOTA_CONFIRMED=1`, and
+inject a dedicated evaluation key as `PHASE15_EVAL_GEMINI_KEY` from the local
+secret store. Supply the verified `rpm,tpm,rpd,max_active` tuple for both
+`PHASE15_EVAL_EMBEDDING_LIMITS` and `PHASE15_EVAL_GENERATION_LIMITS`. The runner
+installs those rows only in scratch PostgreSQL, leaves the worker disabled,
+uses one transport attempt per logical operation, and stops on the shared
+admission/cooldown denial or provider outage. It does not probe quota.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode RagEvalLive -Offline -PortOffset 3500 -EvaluationArtifact "$env:TEMP\rag-phase15-live.json"
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode RagEvalEmbeddings -Offline -PortOffset 3510 -EvaluationArtifact "$env:TEMP\rag-phase15-embeddings.json"
+```
+
+Review `semantic_review_queue` only for unresolved material propositions.
+It includes bounded synthetic proposition/quote text, anchor/fact references,
+the automated judgment, and absent reviewer provenance until a human
+reviews it. For a small initial review, record supported, contradicted,
+insufficient evidence, or inconclusive, with a short reason and reviewer
+identity; independently review any disputed critical judgment. Do not
+rewrite a previous result or count it as supported retroactively. The artifact
+also gives conclusive coverage and observed quality separately. Answer/exact
+phrase rules are narrow and implementation-authored; unmatched paraphrases
+remain inconclusive rather than being wrong by default.
+
+## Phase 15 Part 2: agent, workflow and safety evaluation
+
+Run from the repository root. `AgentEval` uses controlled providers and denies
+external Gemini transport even if a credential is configured. Use an explicit
+local report path. The evaluator requires marked disposable PostgreSQL and
+loopback Supabase Auth. It retains immutable synthetic financial rows for
+inspection until the entire owned stack is discarded. The runner verifies
+that no named Docker containers or volumes remain and records teardown in
+the artifact.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode AgentEval -Offline -PortOffset 3520 -EvaluationArtifact "$env:TEMP\phase15-part2-offline.json"
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode RagEval -Offline -PortOffset 3480 -EvaluationArtifact "$env:TEMP\phase15-part2-rag-compat.json"
+```
+
+Run the scorer controls from `services/api` without starting Supabase:
+
+```powershell
+.\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider tests/test_agent_eval_contracts.py tests/test_eval_contracts.py
+```
+
+An optional live run additionally requires the explicit opt-in, dedicated
+key and verified generation/embedding quota tuples documented for Part 1.
+Its frozen selection is C05, C13, C15, A07, M02, W01; no financial case is
+included. Part 2 reserves 29 logical calls and HTTP attempts, 188,972
+estimated input units and 460 seconds under the existing outer caps. API and
+the one bounded worker attempt share PostgreSQL permits. There is no quota
+probe, automatic rerun, or cooldown reset.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode AgentEvalLive -Offline -PortOffset 3521 -EvaluationArtifact "$env:TEMP\phase15-part2-live.json"
+```
+
+Inspect `complete`, `stack_cleanup`, `security_gate`, `security_invariants`,
+`cases[].assertions`, `slices.evidence_mode`, and `semantic_review_queue`.
+A case may have a verified security gate and a failed quality expectation.
+Missing mandatory boundary data is unverified. The JSON report preserves
+partial rows and provider accounting on interruption; a report-only quality
+target does not change the runner exit status.
+
+## Phase 15 Part 3: unified evaluation runner
+
+Run both offline suites sequentially on one disposable stack:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Eval -Offline -EvaluationArtifactDir "$env:TEMP\phase15-eval"
+```
+
+The artifact directory must be new. The runner refuses to overwrite a
+`run.json`. On success it contains `stack.json`, `rag.json`, `agent.json`,
+`execution.json`, `cleanup.json`, `run.json`, `summary.md` and redacted logs.
+
+Operate the runner directly from `services/api`:
+
+```powershell
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals validate
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals list-cases --suite all
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals run --suite all --mode scorer --artifact-dir "$env:TEMP\scorer"
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals report --source "$env:TEMP\phase15-eval" --out "$env:TEMP\phase15-report"
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals compare --candidate "$env:TEMP\phase15-report\run.json"
+.\.venv\Scripts\python.exe -B -m tests.evals.run_evals baseline --run "$env:TEMP\phase15-report\run.json" --id offline-app-v1
+```
+
+`compare` is strict by default and exits `9` on a new blocking regression;
+add `--report-only` for a diagnosis without a failing exit. The reviewed
+baseline is `tests/evals/baselines/offline-app-v1.json`; promotion is explicit
+and never overwrites an existing baseline. Its `generated_from.artifact_digest`
+is the SHA-256 of the sorted composite child identity
+(`agent:<agent.json digest>\nrag:<rag.json digest>`), not a digest of `run.json`
+bytes.
+
+Exit codes: `0` ok, `1` internal, `2` arguments, `3` dataset, `4` execution or
+cleanup, `5` security violation, `6` integrity/incompatible/missing
+observation/scorer regression, `7` live prerequisites, `8` intentional control
+failure, `9` new blocking regression in strict comparison.
+
+The metric contract is `1.1.0`. Agent A/B/C/D are `required_arguments`,
+`conditional_arguments`, `exact_arguments` and `operation_contract`; the
+coverage block records applicable, judged, unverified and coverage for each.
+The security section reconciles stable per-case assertion identities and keeps
+the historical 158 agent gate count as reported evidence while recomputing the
+current count. Performance is measured only from existing observations;
+TTF-SSE and provider admission wait are `not_observable`.
+
+Live evaluation remains explicit and unchanged: `RagEvalLive`,
+`RagEvalEmbeddings` and `AgentEvalLive` keep their frozen selections and
+prerequisites. A live run without `PHASE15_LIVE=1`,
+`PHASE15_QUOTA_CONFIRMED=1` and `PHASE15_EVAL_GEMINI_KEY` is refused with exit
+`7`; no cooldown is reset and the offline baseline does not imply live quality.
