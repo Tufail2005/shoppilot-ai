@@ -7,7 +7,7 @@ from psycopg import AsyncCursor
 
 from app.repositories import conversations as conversations_repository
 from app.repositories import orders as orders_repository
-from app.repositories import profiles as profiles_repository
+from app.services import auth as auth_service
 
 
 async def commerce_owner(
@@ -16,7 +16,7 @@ async def commerce_owner(
     user_id: uuid.UUID,
     customer_view: bool,
 ) -> uuid.UUID | None:
-    role = await profiles_repository.get_profile_role(
+    role = await auth_service.get_user_role(
         cursor,
         user_id=str(user_id),
     )

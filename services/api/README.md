@@ -1,5 +1,230 @@
 # ShopPilot AI API
 
+## Administrator overview (Phase 16 Part 1)
+
+`GET /admin/overview` accepts the existing administrator bearer. It has no
+actor override and returns `Cache-Control: private, no-store`. The closed
+response contains UTC RFC 3339 `as_of`, and:
+
+| Path | Exact meaning |
+|---|---|
+| `tickets.by_status.{open,in_progress,waiting_customer,escalated,resolved,closed}` | Exact persisted ticket status. The Open tickets card is `open` alone. |
+| `tickets.by_assignment.{ai,admin}` | AI/admin assignment on open, in-progress, waiting-customer or escalated tickets. Assignment is separate from job status. |
+| `escalations.pending` | Pending ticket-linked escalations only. Pending does not imply actionable. |
+| `escalations.recent_pending` | Up to five `{id,created_at}` items in descending timestamp and ascending ID order. |
+| `jobs.{due_queued,delayed_queued}` | Queued rows with `available_at <= as_of` and `> as_of`, respectively. Schedule state does not imply claimability. |
+| `jobs.{running_live,running_expired}` | Running rows with `lease_expires_at > as_of` and `<= as_of`, respectively. A live claim does not prove worker health. |
+| `jobs.paused` | AI-assigned open or in-progress tickets whose highest job generation failed or was cancelled. |
+| `documents.{ready,processing,failed}` | Persisted lifecycle states for public and internal documents. Ready does not imply current Storage or retrieval health. |
+
+All counts are required nonnegative integers. The database checks the actor
+and reads all counts at one statement snapshot, with a single database
+timestamp, in a short read-only transaction. On failure the API returns a
+sanitized error, without partial data. A separate administrator-read admission
+policy does not exist; manual refresh deduplication is UI behavior. The API
+uses the existing pool and correlation telemetry and a two-second statement
+timeout. The overview writes no business data and makes no provider calls.
+
+To intentionally upgrade the local stack for this checkout, run
+`npx.cmd --offline supabase@3.4.0 migration up --local --workdir .` from
+the repository root with that CLI cached. For disposable tests, the runner
+applies migrations automatically:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Fresh -Offline -PortOffset 3891
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase16Upgrade -Offline -PortOffset 3891
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 3691 -TestPath @('tests/test_admin_overview.py','tests/test_phase_12_queue.py','tests/test_phase_13_escalation_review.py','tests/test_phase_13_handoff.py','tests/test_phase14_admission.py')
+```
+
+Migration `20261202110000_phase_16_admin_overview.sql` adds the function only;
+the restricted API role binds the already authenticated JWT subject, and the
+function rechecks current role and account state. Roll the web/API back first
+if needed; the old application can run with the unused function still
+installed. Remove it only with a reviewed forward migration targeting
+`shoppilot_ticket.admin_overview(uuid)`.
+
+Disposable `EXPLAIN (ANALYZE, BUFFERS)` samples selected the existing
+`(ticket_id, generation)` index's latest-generation lookup from eligible
+tickets over an anti-join over failed/cancelled history. At 1,200 synthetic
+tickets and 96,000 terminal jobs, the paused lookup took 2.21 ms vs. 149.70 ms
+for the anti-join; the full inner query took 2.65 ms and the function 8.92 ms.
+Complete function samples for empty, small (10 tickets), and operational
+(1,000 tickets, 3,000 terminal jobs) were 1.52, 1.34 and 2.38 ms. The
+representative and history datasets had two active jobs each. A second run
+measured the history paused lookup at 1.20 ms vs. 36.92 ms for the anti-join
+and the function at 2.00 ms. These are warm-buffer, disposable-stack
+observations, not a production latency guarantee.
+
+## Knowledge base and AI operations (Phase 16 Part 2)
+
+`GET /admin/documents` and `GET /admin/ai-operations` accept the existing
+administrator bearer, reject unknown query fields and return
+`Cache-Control: private, no-store`. Both bind the verified JWT subject and call
+their read function in a short read-only transaction with the existing pool and
+a two-second statement timeout. No actor override or new admission class exists.
+
+`GET /admin/documents` takes `limit` 1-50 (default 20), `offset` 0-100000
+(default 0) and optional exact `status`, `visibility` and `id` filters combined
+with AND. The response is ordered by `created_at DESC, id ASC` and contains an
+exact filtered `total`, UTC `as_of` and a closed `items` projection:
+
+| Field | Meaning |
+|---|---|
+| `id`, `title`, `visibility`, `status`, `version`, `created_at`, `updated_at` | Persisted document metadata only. |
+| `failure_stage` | Fixed text for a known stage; a generic message for unknown or legacy stages. The stored failure message is never returned. |
+| `ingestion_claim` | `live`, `expired`, `unclaimed` or null, observed at `as_of`. A claim is not proof of worker health. |
+
+`GET /admin/ai-operations` returns one database snapshot with queue counts,
+up to ten diagnostics and exactly the `generation` then `embedding` budgets.
+Diagnostics list expired running claims first, then delayed queued jobs, each by
+the oldest state-dependent timestamp (`lease_expires_at` or `available_at`), and
+expose only ticket ID, generation, status, attempts, failure code and the
+approved timestamps. Budgets report `not_configured` separately from a malformed
+policy; recorded usage is preserved above a limit. Reset instants are the next
+minute boundary and the effective Pacific-day anchor used by admission.
+`worker_health` is always `unknown` because FastAPI cannot see the worker health
+file. `metrics` is a separately timestamped, process-local copy of the existing
+registry and is null when it cannot be read. There is no job token, worker
+identity, prompt or provider-policy mutation.
+
+Migration `20261202120000_phase_16_admin_workspaces.sql` adds
+`shoppilot_ticket.admin_document_list(uuid, integer, integer, document_status,
+document_visibility, uuid)`, `shoppilot_ticket.admin_ai_operations(uuid)` and
+`shoppilot_ticket.account_is_active(uuid)`. All three are `postgres`-owned with
+an empty search path and execute only for `shoppilot_api` among runtime roles.
+The API role check uses the active-account probe so a verified JWT for a banned
+or deleted account cannot use role-gated mutations. Roll the web/API back first
+if needed; remove functions only with a reviewed forward migration.
+
+Limits: no document detail route, title search, chunk counts, signed URLs,
+failed-ingestion retry, upload idempotency, worker heartbeat or control, and no
+automatic mutation retries. Deletion `204` confirms the database record; Storage
+cleanup remains best effort.
+
+Disposable samples with 1,000 documents and 500 open tickets / 500 terminal jobs
+took 1.29 ms for the document projection and 3.71 ms for AI operations. Eight
+concurrent readers making 80 calls each measured p50/p95/max of
+3.90/10.84/14.38 ms for documents and 5.58/20.29/27.12 ms for AI operations.
+These are warm-buffer, disposable-stack observations, not a production latency
+guarantee. The measurement runs inside `tests/test_admin_workspaces.py` and
+asserts only the seeded totals.
+
+Focused verification:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 3691 -TestPath @('tests/test_admin_workspaces.py','tests/test_admin_overview.py','tests/test_phase_12_queue.py')
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase16Upgrade -Offline -PortOffset 3891
+```
+
+## Phase 16 Part 3 release verification
+
+From the repository root, use the disposable runner. These offsets must be free.
+Run the two host Browser modes and the rollback build serially with other host
+Next builds. Docker Browser mode builds and starts the production web server
+and starts a separate API container on the
+disposable Supabase network. SSR talks to the API container and Kong by their
+internal names, while Chrome uses published loopback ports. Ingestion and chat
+use controlled providers, with the real API, database and Storage.
+
+```powershell
+$runner = '.\services\api\tests\Invoke-Phase610Tests.ps1'
+& $runner -Mode Verify -Offline -PortOffset 4101
+& $runner -Mode Browser -Offline -PortOffset 4121
+& $runner -Mode Browser -OverviewBrowser -Offline -PortOffset 4131
+& $runner -Mode Browser -DockerWeb -Offline -PortOffset 4141
+& $runner -Mode Fresh -Offline -PortOffset 4161
+& $runner -Mode Phase16Upgrade -Offline -PortOffset 4171
+& $runner -Mode Phase16Rollback -Offline -PortOffset 4201
+```
+
+To repeat only the administrator browser fixtures in Docker, use
+`-Mode Browser -DockerWeb -OverviewBrowser -Offline -PortOffset 4141`.
+
+`Verify` includes the complete default pytest suite and a separate, overlapping
+JWT, RLS, privilege, admission and HITL security selection. The mixed-workload
+test uses the real application ASGI request path with issued local JWTs and
+PostgreSQL. It compares commerce-only (28 requests), projection-only (36), and
+combined (64); concurrency is 4, 4 and 8 respectively, with a 30-second budget
+per profile. The fixture has 1,000 documents and 500 historical tickets/jobs
+plus designated write targets. It flags a customer read p95 increase above both
+2× and +25 ms, tests one bounded pool saturation/recovery, and checks acknowledged
+writes. Timings are synthetic, not a production guarantee.
+
+A disposable sample measured order and ticket read p95s of 232.30 and
+161.46 ms on the commerce baseline versus 135.85 and 142.59 ms combined.
+Combined checkout p50/p95/max was 0.03/27.69/63.28 ms; the extra active-account
+query measured 10.54/42.92/60.39 ms. Combined projection SQL p95 was 45.25 ms
+for overview, 37.44 ms for documents, and 57.92 ms for AI Operations. The
+profile recorded zero below-capacity pool errors, four persisted ticket
+creates and two priority updates. The bounded saturation trial returned one
+sanitized 503 and recovered customer reads when the pool was released. No
+customer read met the material-contention criterion in this sample.
+
+From `services/api`, compare against the frozen Phase 15 evaluator and runner
+without writing into the active checkout or changing the baseline:
+
+```powershell
+$artifact = Join-Path $env:LOCALAPPDATA ("Temp\opencode\phase16-frozen-" + [guid]::NewGuid())
+.\.venv\Scripts\python.exe -B -m tests.phase16_frozen_eval --artifact-dir $artifact --port-offset 4192
+```
+
+The comparison verifies the evaluator and execution digests before running. The
+historical wrapper may report retained agent fixtures at its old pre-teardown
+empty-corpus check; the launcher requires successful child suites, successful
+owned-stack cleanup and strict comparison. The current `-Mode Eval` instead
+checks teardown for the combined fixture; its changed execution digest makes
+its output unsuitable for strict comparison against the older runner.
+
+The exact Phase 15 rollback rehearsal leaves migration versions 29 and 30
+installed. Isolate all public traffic and stop workers for any such rollback;
+the older binary predates the active-account check. Reactivate the current API
+and web before opening traffic, and check current access, administrator
+projections, and receipt replay. Do not remove the additive functions or use the
+rehearsal as evidence of mixed-version security equivalence.
+
+### Phase 16 operator acceptance — passed
+
+Use an interactive PowerShell terminal from the repository root. The command
+creates and migrates a disposable stack, prompts for a temporary password,
+prints the account emails and fixture URLs, and writes a known-valid test PDF.
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Manual -Offline -PortOffset 4191
+```
+
+1. **Administrator workspace:** Sign in as administrator, confirm the printed
+   overview counts, navigate all five workspaces, inspect AI Operations, and
+   refresh the snapshot.
+2. **Knowledge Base:** Upload the printed PDF as internal. Require **Ready**.
+   Confirm making it public, delete it, and verify the exact document is absent
+   after refresh.
+3. **Human-in-the-loop:** Reject the prepared nonfinancial escalation. Take
+   over the prepared handoff ticket, send a public reply and private note,
+   and verify only the public reply in the separate customer browser profile.
+   Return the separate eligible ticket to AI with the printed bound input;
+   expect a queued nonfinancial successor and preserved earlier decisions.
+
+Press Enter in the runner to clean up.
+
+#### Acceptance record
+
+Passed 2026-12-03 by the repository owner (developer). No live provider,
+financial activation or worker is needed. The administrator overview, Knowledge
+Base lifecycle, and HITL rejection, takeover, public/private reply and return to
+AI all passed; return to AI reassigned the ticket to AI and queued a
+nonfinancial successor. The nonfinancial execution restriction was not manually
+inspected and keeps its automated evidence only. The runner verified its owned
+stack teardown, with no run-owned container or volume remaining.
+
+For a deliberately selected existing local stack only, verify the target before
+applying the migrations; these steps are unnecessary for the disposable runner:
+
+```powershell
+npx.cmd --offline --yes supabase@3.4.0 migration list --local --workdir .
+npx.cmd --offline --yes supabase@3.4.0 migration up --local --workdir .
+npx.cmd --offline --yes supabase@3.4.0 migration list --local --workdir .
+```
+
 Phase 8 uses the existing order and ticket routes. Customer-facing GETs add
 `customer_view=true`, which requires a current customer role and applies
 ownership to rows and counts. The omitted flag retains the existing
@@ -364,39 +589,8 @@ preview `uv run --frozen python -m app.ticket_schedule <ticket-uuid>` from
 target. Use `--apply` separately after reviewing the result. Historical
 decisions are never automatically reprocessed.
 
-### Manual release acceptance — pending
-
-In an interactive PowerShell terminal, run:
-
-```powershell
-.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Manual -PortOffset 2861 -Offline
-```
-
-Choose a temporary password at the hidden prompt. The runner prints the
-disposable account names and ticket links. Open administrator and customer
-sessions in separate browser profiles. Prompts pause so the operator can
-record evidence, then print the authoritative database results. Provider
-calls are not needed.
-
-1. **A — Human financial decision.** At the supplied review link, confirm
-   USD 50.01 and approve it. Verify one USD 50.01 internal reservation,
-   `not_settled`, and the customer's administrator message. Record A and B
-   before continuing at the first prompt.
-2. **B — Takeover and conversation.** Take over the supplied handoff ticket.
-   Request clarification and add a separate internal note. As the customer,
-   reply `What is the status of my linked order?` to the bound clarification.
-   Verify no internal note in the customer view, human ownership and one
-   unchanged predecessor job. Continue at the first prompt to print A/B
-   evidence and start the deterministic worker.
-3. **C — Nonfinancial return.** In the administrator workspace, refresh and
-   confirm return with the exact new customer input. Verify one generation 2
-   job with `nonfinancial` scope, a persisted order-status result, and the
-   same historical reservation and `not_settled`. Record C before continuing
-   at the second prompt and letting the disposable stack shut down.
-
-Record operator, date and outcome for A/B/C separately. Automated browser
-verification is not manual acceptance. Phase 12 manual acceptance remains
-unconfirmed.
+Manual operator acceptance is consolidated in
+[Phase 16 operator acceptance](#phase-16-operator-acceptance--passed).
 
 ## Phase 14 guardrails
 

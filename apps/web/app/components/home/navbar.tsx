@@ -13,17 +13,20 @@ function LogoMark() {
   );
 }
 
+export function ShopPilotBrand({ name = "ShopPilot" }: { name?: string }) {
+  return (
+    <Link href="/" className="flex items-center gap-2.5">
+      <LogoMark />
+      <span className="text-[18px] font-semibold tracking-[-0.03em]">{name}</span>
+    </Link>
+  );
+}
+
 export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publicPage?: boolean }) {
   const header = (
     <header className="border-b border-black/10 bg-[#f7f5f0]">
       <div className="mx-auto flex min-h-[76px] max-w-[1440px] flex-wrap items-center justify-between gap-4 px-5 py-3 sm:px-8 lg:px-12">
-        <Link href="/" className="flex items-center gap-2.5">
-          <LogoMark />
-
-          <span className="text-[18px] font-semibold tracking-[-0.03em]">
-            ShopPilot
-          </span>
-        </Link>
+        <ShopPilotBrand />
 
         <nav aria-label="Main" className="flex flex-wrap items-center gap-4 text-sm">
           <Link
@@ -41,6 +44,7 @@ export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publ
             </>
           ) : me?.role === "admin" ? (
             <>
+              <Link href="/dashboard" prefetch={false}>Overview</Link>
               <Link href="/dashboard/escalations" prefetch={false}>Escalations</Link>
               <Link href="/dashboard/tickets" prefetch={false}>Tickets</Link>
             </>

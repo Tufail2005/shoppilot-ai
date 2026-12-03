@@ -5,7 +5,10 @@
 Phases 1–14 are implemented as recorded in [`docs/roadmap.md`](roadmap.md).
 Phase 14 is checkpointed; developer manual acceptance remains pending. Phase 15
 evaluation infrastructure is implemented and verified offline; live quality
-acceptance and independent semantic review remain open.
+acceptance and independent semantic review remain open. Phase 16 administrator
+workspaces are implemented; consolidated operator acceptance was recorded on
+2026-12-03, its nonfinancial execution restriction retains automated evidence
+only, and the reviewed checkpoint is pending.
 
 This document defines the implemented and target architecture. Features
 scheduled for future roadmap phases must not be assumed to exist or be
@@ -991,6 +994,133 @@ before starting another uncertain operation.
 The effective lock order, release evidence and rollback restriction are
 recorded in the Phase 13 support release runbook in
 [`services/api/README.md`](../services/api/README.md).
+
+### Administrator operational overview (Phase 16 Part 1)
+
+`/dashboard` and the existing ticket and escalation routes share the administrator
+shell. The overview page checks the current account independently of the layout,
+which can persist across navigation. Next.js reads the snapshot on the server
+with no-store; presentation components receive no bearer token. Protected links
+disable prefetch. Manual refresh re-renders from the server and labels old counts
+as the previous snapshot while pending. A denied or failed read replaces the
+snapshot. The keyed account boundary hides the old view on account change or
+page exit and reloads restored browser history before showing administrative data.
+
+`GET /admin/overview` binds the verified JWT subject and calls
+`shoppilot_ticket.admin_overview(uuid)` in a short read-only transaction.
+The `postgres`-owned, `STABLE SECURITY DEFINER` function has an empty search
+path and grants execution only to `shoppilot_api` among runtime roles. It trusts
+the API to authenticate the JWT and independently checks its subject's current
+profile role and undeleted, unbanned account in the same statement snapshot.
+Already disclosed snapshots cannot be revoked. No wider table grants or changes
+to worker, financial or RLS boundaries are needed.
+
+The closed response contains exact counts and up to five escalation IDs and
+timestamps. One database statement timestamp separates due from delayed queued
+rows and live from expired running claims. A live claim does not prove worker
+health. Paused counts one eligible AI-owned ticket with a failed or cancelled
+latest generation. The queue's schedule is non-null and running rows require
+a lease. Ready document status does not prove current Storage or retrieval
+availability. See `services/api/README.md` for complete metric definitions.
+The administrator read has no separate request admission policy; existing pool
+limits and the two-second projection statement timeout bound database work.
+
+### Administrator knowledge base and AI operations (Phase 16 Part 2)
+
+`/dashboard/knowledge-base` and `/dashboard/ai-operations` reuse the
+administrator shell, the server-side account check, the shared navigation and
+the manual refresh component. Reads are no-store Server Component calls; the
+browser receives no bearer token and protected links disable prefetch.
+
+`GET /admin/documents` binds the verified JWT subject and calls
+`shoppilot_ticket.admin_document_list(uuid, integer, integer, document_status,
+document_visibility, uuid)`. Limit is 1-50 (default 20), offset 0-100000
+(default 0), and the three filters are optional exact matches combined with AND.
+The closed projection is ordered by `created_at DESC, id ASC` and returns an
+exact filtered total, one statement snapshot and UTC `as_of`. Unknown query
+fields are rejected, and an empty page still reports the actual total. Metadata
+is limited to id, title, visibility, status, version, created/updated
+timestamps, a fixed failure stage/message mapping and the observed ingestion
+claim (`live`, `expired`, `unclaimed` or null). Stored failure messages, chunk
+counts and storage paths are not exposed.
+
+`GET /admin/ai-operations` calls `shoppilot_ticket.admin_ai_operations(uuid)`.
+One snapshot returns queue counts, up to ten diagnostics (expired running
+claims first, then delayed queued jobs, oldest state-dependent timestamp first)
+and exactly the `generation` then `embedding` provider budgets. A missing budget
+is reported as not configured and is distinct from a malformed policy; recorded
+usage is preserved even above a limit. Reset instants mirror admission
+predicates: the next minute boundary and the effective Pacific-day anchor.
+`worker_health` is always `unknown` because this service cannot see the worker
+health file. Serving-process metrics are a separately timestamped, process-local
+copy and are null when they cannot be read. Diagnostics omit job IDs, tokens,
+worker identity and prompts.
+
+Both functions are `postgres`-owned, `STABLE SECURITY DEFINER`, have an empty
+search path, grant execution only to `shoppilot_api` among runtime roles, and
+recheck the current administrator role plus an undeleted, unbanned account in
+the same snapshot. They use the existing pool and a two-second statement
+timeout, and add no admission class.
+
+The same migration adds `shoppilot_ticket.account_is_active(uuid)`, a trusted
+boolean probe used by the API role check. A verified JWT can outlive a ban or
+account deletion. The `postgres`-owned, `STABLE SECURITY DEFINER` probe uses an
+empty search path and matches the JWT subject to `public.profiles` and
+`auth.users`. It returns false for null, missing or deleted accounts and when a
+ban extends past the statement timestamp. The owning role and `shoppilot_api`
+have explicit EXECUTE; PUBLIC, client, service and worker roles do not.
+FastAPI authenticates the bearer and binds its subject; the function does not
+validate a token, expose account data or provide a public lookup route.
+
+Uploads reuse the existing multipart `POST /admin/documents` (one PDF, 20 MiB
+file limit, 21 MiB request, existing admission). Visibility defaults to internal;
+public requires explicit confirmation. The title derives from the filename. The
+UI distinguishes `201 ready`, `201 failed`, a refusal and an unknown outcome,
+shows indeterminate progress, never retries automatically, and offers one
+reconciliation read. Visibility and deletion re-read the exact UUID and report
+the observed state; deletion `204` confirms the database record, while Storage
+cleanup remains best effort. Last-write-wins and existing failure-stage
+semantics are unchanged. No detail page, title search, chunk counts, signed
+URLs, retry, worker control, provider-policy mutation or new dependency is
+introduced.
+
+### Administrator HITL consolidation (Phase 16 Part 3)
+
+Overview, Tickets, Escalations, Knowledge Base and AI Operations share the
+administrator shell. The layout and each page independently require current
+administrator access. The web server reads with no-store; protected links
+disable prefetch. Account exit hides the workspace, closes open native dialogs,
+and prevents pending responses from rendering in a different account. Already
+disclosed data cannot be revoked. A trusted native back-forward cache hit
+requires separate observation from the simulated restore-handler test.
+
+Tickets distinguish lifecycle, owner, AI job observations and review state.
+Escalations separately show lifecycle and current review state, and only
+server-authorized actions are offered. A human takeover invalidates AI
+publication authority; an already dispatched provider call may continue.
+Customer replies, private notes and requests for a bound clarification remain
+separate. Explicit return queues a nonfinancial successor using the selected
+customer input and preserves decisions and reservations. Internal approval is
+not financial settlement.
+
+Native confirmations open after rendering a name, description and controls;
+initial focus is on Cancel. HITL refresh preserves receipt identity and exact
+payload for uncertain outcomes. Document refresh displays the new server
+snapshot; an exact-ID reconciliation from an older snapshot cannot overwrite it
+and schedules a fresh read when the snapshots overlap. It does not attribute
+current visibility to a specific write. No durable upload idempotency, visibility
+compare-and-set, failed-ingestion replay or operational job control was added.
+
+Legacy `/orders` and `/tickets` read or resolve role inside the service layer.
+An already-issued banned bearer could reach the legacy commerce boundary.
+These paths now check active account state on the same checkout as the role
+lookup; ownership and SQL transaction checks still apply. Legacy private
+commerce, identity and conversation reads and their handled errors explicitly
+carry no-store. Invalid or
+expired JWTs are denied before database access; a missing/inactive profile
+or disallowed current role yields a refusal and database dependency failures
+are sanitized. Exact Phase 15 lacks this enforcement; compatibility with the
+upgraded schema does not imply security-equivalent rollback.
 
 Financial activation requires an owner-only synthetic registration in
 PostgreSQL tied to a database marker. Runtime environment variables cannot

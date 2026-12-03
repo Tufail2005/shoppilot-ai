@@ -23,7 +23,8 @@ export default async function ReviewPage({ params }: PageProps<"/dashboard/escal
         <>
           <header className={commerceCard}>
             <h1 className="break-words text-3xl font-semibold">{statusLabel(detail.type)}</h1>
-            <p>{escalationStatusLabel(detail.status)} · {statusLabel(detail.review.state)}</p>
+            <p>Escalation status: {escalationStatusLabel(detail.status)}</p>
+            <p>Review state: {statusLabel(detail.review.state)}</p>
             <p className="break-all">{detail.id} · <Timestamp value={detail.created_at} /></p>
             {detail.resolved_at && <p>
               {detail.status === "superseded" ? "Superseded" : detail.status === "resolved" ? "Legacy resolution" : "Decision recorded"}
@@ -44,13 +45,15 @@ export default async function ReviewPage({ params }: PageProps<"/dashboard/escal
               {detail.job.outcome && ` · ${statusLabel(detail.job.outcome)}`}</p>}
             {detail.proposal.required_decision && <p>Proposed action: {statusLabel(detail.proposal.required_decision)}</p>}
             {detail.proposal.reason && <p className="break-words">Proposal reason: {statusLabel(detail.proposal.reason)}</p>}
-            {detail.refund && <>
-              {detail.refund.calculated_amount !== null && <p>Reviewed amount: {detail.refund.currency} {detail.refund.calculated_amount}</p>}
-              <p>{statusLabel(detail.refund.disposition)} · Internal reservation: {detail.refund.currency} {detail.refund.reserved_amount}
-                {" · "}{statusLabel(detail.refund.settlement)}</p>
-            </>}
             <p className="break-all">Review fingerprint: <code>{detail.proposal.fingerprint}</code></p>
           </section>
+          {detail.refund && <section className={commerceCard}>
+            <h2 className="text-xl font-semibold">Refund review</h2>
+            {detail.refund.calculated_amount !== null && <p>Proposed amount: {detail.refund.currency} {detail.refund.calculated_amount}</p>}
+            <p>Internal disposition: {statusLabel(detail.refund.disposition)}</p>
+            <p>Internal reservation: {detail.refund.currency} {detail.refund.reserved_amount}</p>
+            <p>Settlement: {statusLabel(detail.refund.settlement)}. This workspace does not settle payments.</p>
+          </section>}
           {detail.message && <section className={commerceCard}>
             <h2 className="text-xl font-semibold">Linked AI reply</h2>
             <Timestamp value={detail.message.created_at} />

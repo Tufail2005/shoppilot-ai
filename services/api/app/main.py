@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
+from starlette.datastructures import MutableHeaders
 
 from app.auth import close_auth_executor, start_auth_executor
 from app.core.checkpoint_pool import checkpoint_connections
@@ -25,7 +26,9 @@ from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
 from app.routers import (
     admin,
     admin_escalations,
+    admin_overview,
     admin_tickets,
+    admin_workspaces,
     chat,
     me,
     orders,
@@ -93,6 +96,23 @@ async def _queue_capacity_handler(request, exc):
     if request.url.path.startswith("/admin/"):
         headers["Cache-Control"] = "no-store"
     return JSONResponse(status_code=503, content={"detail": "Ticket processing is at capacity."}, headers=headers)
+
+
+class PrivateAccountReads:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope["method"] not in ("GET", "HEAD")
+                or scope["path"].split("/", 2)[1] not in ("me", "orders", "tickets", "conversations")):
+            return await self.app(scope, receive, send)
+
+        async def private_response(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).setdefault("Cache-Control", "private, no-store")
+            await send(message)
+
+        return await self.app(scope, receive, private_response)
 
 
 @asynccontextmanager
@@ -181,11 +201,14 @@ app.add_middleware(
 
 
 app.add_middleware(CorrelationMiddleware)
+app.add_middleware(PrivateAccountReads)
 
 app.include_router(products.router)
 app.include_router(orders.router)
 app.include_router(tickets.router)
 app.include_router(admin.router)
+app.include_router(admin_overview.router)
+app.include_router(admin_workspaces.router)
 app.include_router(admin_escalations.router)
 app.include_router(admin_tickets.router)
 app.include_router(rag.router)

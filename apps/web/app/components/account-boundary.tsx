@@ -14,17 +14,20 @@ export function AccountBoundary({ accountId, children, redirectOnSignOut = true 
     const node = view.current;
     if (!node) return;
     let reloading = false;
+    const hide = () => {
+      for (const dialog of node.querySelectorAll<HTMLDialogElement>("dialog[open]")) dialog.close();
+      node.hidden = true;
+    };
     const reload = (signedOut = false) => {
       if (reloading) return;
       reloading = true;
-      node.hidden = true;
+      hide();
       if (signedOut && redirectOnSignOut) window.location.replace("/login");
       else window.location.reload();
     };
     const { data } = createClient().auth.onAuthStateChange((_event, session) => {
       if ((session?.user.id ?? null) !== accountId) reload(!session);
     });
-    const hide = () => { node.hidden = true; };
     const restore = (event: PageTransitionEvent) => {
       if (event.persisted) reload();
     };

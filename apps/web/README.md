@@ -126,16 +126,64 @@ internal refund approval does not mean money was paid.
 
 ### Phase 13 administrator support
 
+`/dashboard` is the Phase 16 Part 1 administrator overview. Its workspace nav
+links to the existing Tickets and Escalations pages. Counts are loaded on the
+server for the currently verified administrator. **Refresh** requests a fresh
+database snapshot; the UTC snapshot time and refresh status are shown on the
+page. An unavailable or denied snapshot has no counts. Account changes clear
+the old workspace before it is loaded for the new account.
+
+For focused host browser verification with disposable fixtures:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Browser -OverviewBrowser -Offline -PortOffset 3791
+```
+
+From `apps/web`, run the standalone checks serially with any Next build:
+
+```powershell
+npm.cmd test
+.\node_modules\.bin\next.cmd typegen
+.\node_modules\.bin\tsc.cmd --noEmit
+npm.cmd run lint
+npm.cmd run build
+```
+
+### Knowledge base and AI operations (Phase 16 Part 2)
+
+`/dashboard/knowledge-base` lists documents from the server with exact
+status/visibility filters, stable pagination links and a UTC snapshot time.
+Uploads reuse the multipart endpoint: one PDF up to 20 MiB, internal visibility
+by default, public only after an explicit confirmation. The title comes from the
+filename. The result distinguishes ready, failed, refused and unknown; nothing
+is retried automatically, and an unknown result offers one list reconciliation.
+Visibility and deletion re-read the exact document and report the observed
+state; deletion `204` means the database record is gone and stored-file cleanup
+is best effort. There is no detail page, title search or chunk count.
+
+`/dashboard/ai-operations` shows one queue/budget snapshot with diagnostics and
+the generation then embedding budgets, plus a separately timestamped,
+process-local metrics section. Worker health is always `unknown`; a missing
+budget policy is distinct from a malformed one.
+
+The focused host runner above also covers document refresh, delayed exact-ID
+reconciliation, authorization loss, and successful multipart ingestion.
+
+### Existing ticket and escalation workflows
+
 Use `/dashboard/escalations` for pending/terminal reviews and
 `/dashboard/tickets` for assignment, takeover, replies, notes, and nonfinancial
 return to AI. These routes require a current administrator account on the
 server. A human clarification appears on the customer's ticket even when the
 message is outside the current page. Its reply does not schedule AI work.
+Ticket status, assignment, job observation and escalation review are displayed
+separately. Use **Refresh ticket** or **Refresh review** to recheck. A pending
+review may have become stale or invalid, and the server revalidates each action.
 
 An approval reserves only the reviewed synthetic amount internally. It does
 not settle a payment. If the operation may have committed, use **Retry same
 request** on the current view. A full reload, navigation, or account change
 discards the in-memory request; inspect current review, ticket and message
 state before attempting a new operation. See
-[`services/api/README.md`](../../services/api/README.md) for the disposable
-browser runner and manual acceptance.
+[`services/api/README.md`](../../services/api/README.md#phase-16-operator-acceptance--pending)
+for the disposable browser runner and the three release acceptance workflows.

@@ -123,20 +123,25 @@ Completed:
 - Phase 12 — Multi-step workflows and durable automated ticket processing (complete).
 - Phase 13 — Human-in-the-Loop (complete). Parts 1–6 are implemented and automated release verification passed; manual acceptance remains pending.
 - Phase 14 — Guardrails (Parts 1–6 implemented; automated verification and focused live confirmation passed). Checkpointed on `main`; manual acceptance remains pending.
+- Phase 16 — Administrator workspace (Parts 1–3 implemented). Consolidated operator acceptance passed 2026-12-03; the reviewed Git checkpoint is not yet created.
 
 ## Current target:
 
-Phase 15 — Evaluation, Part 2: intent, tools, workflows, and HITL
+Phase 16 — reviewed Git checkpoint. Operator acceptance is recorded; Phase 17 has not started.
 
 
 ## Next target:
 
-Phase 15 — Evaluation, Part 3: integrated runner, performance, and regression gates
+Phase 17 — Analytics (requires separate scope approval after the Phase 16 checkpoint)
 
 
 ## Outstanding acceptance and deferred work
 
 Manual acceptance (not satisfied by automated or live evidence):
+
+Phase 16 consolidated operator acceptance is recorded (2026-12-03). It covers
+the administrator workspace, Knowledge Base lifecycle and HITL workflows only;
+it is not Phase 13 or Phase 14 manual sign-off.
 
 - Phase 10, 11, 12 and 13 manual workflows remain unconfirmed. Phase 13's three
   operator workflows are in the API README runbook.
@@ -162,7 +167,8 @@ Deferred to later phases:
   fulfilment, reservation-release or remedy writers are not implemented.
 - The provider-backed ticket worker remains disabled until an independent
   provider allocation is verified. Verified production finance stays disabled.
-- Admin UI polish, analytics and evaluation remain Phase 16–18 work.
+- Analytics remains Phase 17 work; live evaluation remains deferred as recorded
+  under Phase 15.
 
 ### Verification summary by phase
 
@@ -179,6 +185,7 @@ evidence.
 | 12 | 1,880 default, 413 security | 19 host + 4 Docker, 73 frontend | Synthetic workflows; manual unconfirmed |
 | 13 | 2,024 default, 557 security | 21 host + 6 Docker, 78 frontend | Live workflows; manual pending |
 | 14 | 2,246 default, 583 security | 22 host + 7 Docker | Focused quoted-policy live confirmed; manual pending |
+| 16 | 2,359 default, 597 security | 22 + 11 Phase 16 host; 22 + 11 Docker | Operator acceptance 3/3 passed 2026-12-03 |
 
 
 ## Phase 1 — Foundation (Micro-steps)
@@ -1375,27 +1382,257 @@ manual acceptance. No live Gemini dispatch occurred. Cost remains
 `not_available` until a reviewed pricing configuration exists.
 
 
-## Phase 16 — Employee/Admin UI
+## Phase 16 — Administrator workspace
 
-16.1 Shared dashboard layout with role-based nav (agent sees agent items, admin sees all)
+Phase 15 checkpoint: `4c1b3c6ba805118c6c207bc8158a0b91782c27bb` (parent
+`e772a1347296ca1a1d84f8f8a3931d5bf47ea253`). Its offline evaluation contracts,
+7 quality failures, 5 inconclusive cases and 9 pending semantic reviews are
+unchanged; live Gemini evaluation remains unexecuted and manual release
+acceptance is unconfirmed.
 
-16.2 Employee Chat: agent asks questions, gets internal+public RAG answers
+1. **Part 1 — Dashboard foundation and overview.** Extend `/dashboard` with
+   current snapshots, shared navigation, and links into the existing ticket
+   and escalation lists and details.
+2. **Part 2 — Knowledge Base and AI Operations.** Review document-list and
+   lifecycle contracts, worker/queue projections and budget disclosure before
+   adding destinations. Reuse the shell; keep provider-backed worker and
+   financial activation behind their existing boundaries.
+3. **Part 3 — HITL consolidation and release checks.** Integrate and polish
+   existing ticket and escalation workspaces, complete responsive/accessibility
+   checks, and run full host/Docker verification. Operator acceptance follows
+   the automated release gates.
 
-16.3 /agent/orders (All Orders) + order detail
+Part 1 migration evidence: all 29 versions replayed on a fresh disposable stack.
+The populated 28-to-29 upgrade preserved the pre-existing ticket and job rows
+byte-for-byte in their serialized form and projected the historical failed
+generation as a paused ticket. No additional indexes were needed for the
+disposable benchmark; query measurements and reproduction are in
+`services/api/README.md`.
 
-16.4 /agent/tickets (All Tickets) + detail with status update + assign to me
+Focused backend verification passed 124 tests, including the overview and
+selected Phase 12–14 regressions. Effective grants deny the worker and other
+runtime roles and allow `shoppilot_api` only. RLS was verified on 14/14 public,
+8/8 ticket-private and 7/7 guardrail-private tables, plus separately on 5/5
+Phase 9 checkpoint tables with no client or worker schema access. Frontend
+Vitest passed 79 tests; TypeScript and the production build passed, and ESLint
+reported the four existing warnings and no errors.
 
-16.5 /admin/knowledge: document list, upload dialog, delete, visibility toggle, status indicators
+All three focused host Playwright cases passed: persisted counts, narrow and
+keyboard navigation through the existing HITL list/detail pages, manual refresh
+deduplication, administrator and customer account switches, revocation and
+expired sessions, sign-out with browser Back, and timeout recovery. The
+back-forward restore handler was also exercised by dispatching a persisted
+page transition event; a native cache hit was not required for that assertion.
 
-16.6 Escalations pages (built in Phase 13 — polish & link into nav)
+Part 2 migration evidence: all 30 versions replayed on a fresh disposable stack.
+The populated 29-to-30 upgrade preserved the pre-existing ticket, job and
+document rows byte-for-byte in their serialized form and projected the
+historical failed generation as a paused ticket. Both read functions are
+`postgres`-owned with an empty search path and API-only EXECUTE, and the legacy
+document appears in the empty and populated projections. No new tables, indexes
+or RLS/grant changes were added. Disposable measurements and reproduction are in
+`services/api/README.md`.
 
-16.7 /admin/users: list profiles, change roles
+Focused `tests/test_admin_workspaces.py` and the Fresh-mode backend suite passed,
+including the ACL/RLS inventories (14/14 public, 8/8 ticket-private, 7/7
+guardrail-private and 5/5 checkpoint tables), exact filters, pagination and
+total, failure and claim projections, closed schemas, budget normalization and
+reset anchors, queue diagnostics and concurrent snapshot reads. Real JWT checks
+confirmed the existing document POST, PATCH and DELETE routes reject a demoted,
+banned, deleted or expired bearer. Frontend Vitest passed 81 tests; TypeScript
+and the production build passed, and ESLint reported the four existing warnings
+and no errors.
 
-16.8 /admin/tool-runs: inspect tool executions (params, results, errors)
+All five focused host Playwright cases passed: the three Part 1 overview cases
+and two Part 2 cases covering list filters, visibility and deletion
+confirmations with observed-state reconciliation, a failed upload with no
+automatic retry, AI operations sections with separate timestamps and unknown
+worker health, and narrow-width overflow. Operator acceptance is consolidated
+after Part 3.
 
-16.9 /admin/conversations: browse conversations with messages + citations
+### Part 3 consolidation and release evidence
+
+Tickets and escalations retain their existing filters, scope, actions,
+fingerprints and receipt handling. Part 3 adds explicit lifecycle/assignment
+and review labels, pending refresh feedback, safe native dialog focus and
+closure on account exit, and authoritative document snapshot ordering.
+Legacy commerce now rechecks account state after the real-JWT ban regression.
+See [architecture](architecture.md#administrator-hitl-consolidation-phase-16-part-3)
+and the [verification and operator runbook](../services/api/README.md#phase-16-part-3-release-verification).
+
+Disposable verification replayed all 30 migrations and compared representative
+Phase 15 data, ACLs and RLS across the populated 28 → 29 → 30 upgrade.
+Consolidated operator acceptance passed; the single Phase 16 Git checkpoint
+remains pending.
+
+- **Offline backend:** 2,359 passed, zero failed, 50 opt-in skips (41 live
+  Gemini, one external live HTTP acceptance, eight explicit evaluation-mode
+  checks). The overlapping dedicated security selection passed all 597
+  tests. This covered the existing privileges, JWT rechecks, ownership,
+  admission and transactional HITL boundaries. RLS inventories remained
+  public 14/14, ticket-private 8/8, guardrail-private 7/7 and checkpoint 5/5.
+- **Frozen Phase 15:** The final application digest passed strict comparison
+  with the original evaluator and execution hashes. All 126 dispositions
+  stayed the same: 114 passed, seven known quality failures and five
+  inconclusive. All 398 mandatory security assertions were present and passed.
+  No labels, fixtures, metrics or baseline were updated. Live Gemini remains
+  0/16 and nine semantic reviews are outstanding.
+- **Mixed workload:** No material customer-read contention in the disposable
+  sample. A deliberately saturated checkout returned a sanitized 503; access
+  recovered after releasing the pool and all acknowledged writes were
+  present. See the API README for fixed workload sizes and timings.
+- **Frontend and host browser:** 82 Vitest tests, route type generation,
+  standalone TypeScript and production build passed. ESLint had zero errors
+  and the four historical warnings. Host Playwright passed 22 ordinary and
+  fixture-backed commerce/HITL cases and 11 Phase 16 cases. Long subjects,
+  messages and document titles exercised the responsive fix. The native cache
+  attempt observed zero trusted persisted restores; the simulated restore
+  handler and sign-out/Back isolation passed.
+- **Docker browser:** 22 ordinary and fixture-backed commerce/HITL cases
+  passed with both apps containerized. The 11 Phase 16 cases passed on the
+  focused rerun after correcting long-text overflow. The production Next
+  server and the API used the disposable Supabase network; Chrome reached
+  the published ports. Protected response headers, real multipart Ready
+  ingestion, failure reporting, session isolation and delayed results were
+  verified. No trusted native persisted restore was observed.
+- **Application rollback and reactivation:** Both exact Phase 15 applications
+  ran on the upgraded database. The browser, authentication, commerce, ticket
+  queue/cancellation, nonfinancial decision and receipt replay, document
+  lifecycle, provider permit, and untouched reservation checks passed.
+  Phase 15 still accepted a pre-ban bearer on `/me` and `/orders`; it is not
+  security-equivalent and requires traffic isolation. Reactivated Phase 16
+  denied the same bearer and verified all five workspaces, retained receipts,
+  and untouched business state. All 30 database versions remained installed.
+- **Cleanup:** Run-owned containers, volumes, images and scratch workspaces
+  were absent after teardown across 19 logged disposable stack identities.
+  Browser fixture checks found zero documents, chunks, Storage objects or
+  orphan records left behind. Bounded logs and evaluation evidence remain
+  outside Git under `%LOCALAPPDATA%\Temp\opencode`.
+
+### Consolidated operator acceptance — passed
+
+Recorded 2026-12-03 by the repository owner (developer) on a disposable stack
+created by `-Mode Phase13Manual -Offline -PortOffset 4191`. No live provider,
+financial activation or worker was used.
+
+| Workflow | Result |
+|---|---|
+| Administrator workspace | Passed. Printed overview counts matched; all five workspaces and AI Operations were inspected and the snapshot refreshed. |
+| Knowledge Base | Passed. Internal upload reached Ready, became public, was deleted, and the exact document was absent after refresh. |
+| Human-in-the-loop | Passed. The prepared nonfinancial escalation was rejected; the handoff ticket was taken over with a public reply and a private note, and the separate customer profile saw only the public reply; return to AI changed assignment to AI and created a queued nonfinancial successor while earlier decisions were preserved. |
+
+The nonfinancial execution restriction was not manually inspected. It retains
+the existing automated verification evidence only. This acceptance does not
+claim provider-backed worker execution, financial activation or settlement, and
+it is not Phase 13 or Phase 14 manual sign-off.
+
+Post-run cleanup reported `status: pass` with owned containers and volumes
+absent. Bounded logs and evaluation evidence remain outside Git under
+`%LOCALAPPDATA%\Temp\opencode`.
+
+Rechecked at acceptance: the working tree holds 28 tracked modifications and 29
+additions (57 paths, no deletions) matching the allowlist below; `git diff
+--check` is clean; 30 tracked migrations are present with the two Phase 16 files
+latest; `services/api/tests/evals/baselines/offline-app-v1.json` and its gold
+data have no working-tree changes against HEAD, and the recorded frozen
+comparison remains compatible at 126/126 cases with all 398 security assertions
+passed.
+
+### Exact Phase 16 Git allowlist
+
+Starting inventory: 15 tracked modifications and 26 additions; the intermediate
+Part 1 path split is unavailable. Part 3 adds three paths and modifies 13
+previously unchanged tracked paths, for **28 modifications and 29 additions**
+in the combined checkpoint.
+
+Part 3 also revises starting paths: the four documents, overview and AI
+Operations pages, dashboard refresh, all three Knowledge Base files, the two
+administrator browser specs, the workspace API client and its test, API
+wiring, the three disposable verification scripts, and the workspace backend
+tests. The two migrations are the unchanged Parts 1–2 additions. No other
+changed paths or deletions were identified.
+
+**Tracked modifications**
+
+```text
+apps/web/README.md
+apps/web/app/components/account-boundary.tsx
+apps/web/app/components/home/navbar.tsx
+apps/web/app/dashboard/escalations/[id]/decision.tsx
+apps/web/app/dashboard/escalations/[id]/page.tsx
+apps/web/app/dashboard/escalations/page.tsx
+apps/web/app/dashboard/layout.tsx
+apps/web/app/dashboard/page.tsx
+apps/web/app/dashboard/tickets/[id]/page.tsx
+apps/web/app/dashboard/tickets/[id]/ticket-actions.tsx
+apps/web/app/dashboard/tickets/page.tsx
+apps/web/app/dashboard/tickets/ticket-view.tsx
+apps/web/e2e/phase13-rollback.spec.ts
+apps/web/e2e/phase13.spec.ts
+apps/web/lib/api.ts
+docs/architecture.md
+docs/roadmap.md
+services/api/README.md
+services/api/app/main.py
+services/api/app/repositories/profiles.py
+services/api/app/services/auth.py
+services/api/app/services/ownership.py
+services/api/app/services/tickets.py
+services/api/tests/Invoke-Phase610Tests.ps1
+services/api/tests/phase13_rollback.py
+services/api/tests/prepare_phase610_stack.py
+services/api/tests/run_phase8_browser.py
+services/api/tests/test_phase_12_queue.py
+```
+
+**Additions**
+
+```text
+apps/web/app/dashboard/ai-operations/page.tsx
+apps/web/app/dashboard/confirmation-dialog.tsx
+apps/web/app/dashboard/error.tsx
+apps/web/app/dashboard/knowledge-base/document-row.tsx
+apps/web/app/dashboard/knowledge-base/page.tsx
+apps/web/app/dashboard/knowledge-base/upload.tsx
+apps/web/app/dashboard/navigation.tsx
+apps/web/app/dashboard/refresh.tsx
+apps/web/e2e/admin-overview.spec.ts
+apps/web/e2e/admin-workspaces.spec.ts
+apps/web/lib/admin-overview.ts
+apps/web/lib/admin-workspaces.test.ts
+apps/web/lib/admin-workspaces.ts
+apps/web/lib/dashboard-navigation.test.ts
+apps/web/lib/dashboard-navigation.ts
+services/api/app/repositories/admin_overview.py
+services/api/app/repositories/admin_workspaces.py
+services/api/app/routers/admin_overview.py
+services/api/app/routers/admin_workspaces.py
+services/api/app/schemas/admin_overview.py
+services/api/app/schemas/admin_workspaces.py
+services/api/app/services/admin_overview.py
+services/api/app/services/admin_workspaces.py
+services/api/tests/browser_providers.py
+services/api/tests/phase16_frozen_eval.py
+services/api/tests/test_admin_overview.py
+services/api/tests/test_admin_workspaces.py
+supabase/migrations/20261202110000_phase_16_admin_overview.sql
+supabase/migrations/20261202120000_phase_16_admin_workspaces.sql
+```
+
+Stage only the reviewed literal paths after developer approval. Expected parent:
+`4c1b3c6ba805118c6c207bc8158a0b91782c27bb`; suggested message:
+`feat: complete Phase 16 administrator dashboard`.
+
+The worker is a backend component, not a human role. The earlier employee chat
+and `/agent/*` concepts and administrator user, tool-run and conversation
+browsers are outside this sequence and require separate scope approval.
 
 ## Phase 17 — Analytics
+
+Prerequisites: complete the Phase 16 release gates, record operator acceptance
+and the reviewed checkpoint, then approve analytics scope separately. Operational
+snapshots do not establish historical analytics semantics. Existing live-quality
+and semantic-review limitations remain recorded under Phase 15.
 
 17.1 Write aggregate SQL views: conversations/day, resolution vs escalation rate, avg turns
 

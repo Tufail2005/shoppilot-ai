@@ -29,6 +29,7 @@ from tests.test_phase_13_live import human_followup
 
 BASELINE = "c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60"
 PHASE13 = "4dc6c33306c0ee3f2d141e69daf5adf4a92005fb"
+PHASE15 = "4c1b3c6ba805118c6c207bc8158a0b91782c27bb"
 
 
 def rollback_ingress(app, phase):
@@ -60,18 +61,21 @@ def old_api(path, port, env, phase):
 import asyncio, os, uvicorn
 from pathlib import Path
 import app.main as historical
+from app.services.embeddings import get_embedding_provider
 from tests.run_phase8_browser import app, rag, Providers, _StubEmbedding
 assert Path(historical.__file__).is_relative_to(Path.cwd())
 app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
 app.dependency_overrides[rag.get_generation_provider] = Providers
+app.dependency_overrides[get_embedding_provider] = _StubEmbedding
 for middleware in app.user_middleware:
     if 'allow_origins' in middleware.kwargs:
         middleware.kwargs['allow_origins'] = [os.environ['E2E_BASE_URL']]
 {source}
-api = uvicorn.Server(uvicorn.Config(rollback_ingress(app, {phase}), host='127.0.0.1', port={port}, log_level='warning', proxy_headers=False))
+target = app if {phase!r} is None else rollback_ingress(app, {phase!r})
+api = uvicorn.Server(uvicorn.Config(target, host='127.0.0.1', port={port}, log_level='warning', proxy_headers=False))
 asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 """
-    # The only socket serves the filtered ASGI app; no listener exposes the raw app.
+    # Prior rollback lanes filter ingress. Phase 16 exercises exact legacy behavior on loopback only.
     with server(["uv", "run", "--frozen", "--offline", "python", "-B", "-c", command],
                 cwd=path, env=env) as process:
         wait_for(f"http://localhost:{port}/health/db", process)
@@ -91,7 +95,7 @@ def web(path, cli, port, env):
         yield
 
 
-def verify_rollback(*, phase14=False):
+def verify_rollback(*, phase14=False, phase16=False):
     _require_isolated_stack()
     root = WEB.parents[1]
     api_port, web_port = free_port(), free_port()
@@ -113,8 +117,8 @@ def verify_rollback(*, phase14=False):
         "NEXT_TELEMETRY_DISABLED": "1",
     }
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
-    baseline = PHASE13 if phase14 else BASELINE
-    with tempfile.TemporaryDirectory(prefix=f"shoppilot_phase{14 if phase14 else 13}_rollback_") as folder:
+    baseline = PHASE15 if phase16 else PHASE13 if phase14 else BASELINE
+    with tempfile.TemporaryDirectory(prefix="shoppilot_application_rollback_") as folder:
         archive = subprocess.check_output(["git", "archive", baseline, "apps/web", "services/api"], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as source:
             source.extractall(folder, filter="data")
@@ -129,8 +133,112 @@ def verify_rollback(*, phase14=False):
             current = apis.enter_context(server(current_api, env=api_env))
             wait_for(f"{api_url}/health/db", current)
             webs.enter_context(web(WEB, new_cli, web_port, web_env))
-            exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
-                     api_port, web_port, api_env, web_env, phase14=phase14)
+            if phase16:
+                exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
+                                 api_port, web_port, api_env, web_env)
+            else:
+                exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
+                         api_port, web_port, api_env, web_env, phase14=phase14)
+
+
+def exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
+                     api_port, web_port, api_env, web_env):
+    from tests.prepare_phase610_stack import phase16_snapshot
+    from tests.test_documents_units import _build_pdf
+    from tests.test_phase_13_escalation_review import Fixtures
+
+    url = f"http://localhost:{api_port}"
+    actor, customer = create_user(role="admin"), create_user()
+    admin, user = user_headers(actor.access_token), user_headers(customer.access_token)
+    with httpx.Client(base_url=url, timeout=20, trust_env=False) as http:
+        def request(method, path, headers=admin, status=200, **kwargs):
+            response = http.request(method, path, headers=headers, **kwargs)
+            assert response.status_code == status, (method, path, response.status_code)
+            return response
+
+        def browser(stage):
+            fixture = {"id": actor.id, "email": actor.email, "password": TEMP_PASSWORD}
+            subprocess.run(["node", "node_modules/@playwright/test/cli.js", "test", "phase13-rollback.spec.ts",
+                            "-g", "Phase 16", "--output", f"test-results/phase16-{stage}"],
+                           cwd=WEB, env=web_env | {"E2E_BASE_URL": api_env["E2E_BASE_URL"],
+                           "E2E_PHASE16_ROLLBACK": json.dumps(fixture), "E2E_ROLLBACK_PHASE": stage}, check=True)
+
+        request("GET", "/admin/overview")
+        assert db.execute("select shoppilot_ticket.synthetic_enabled()").fetchone() == (False,)
+        before = phase16_snapshot(db)
+        assert before["shoppilot_ticket.refund_decisions"]
+        fixture = Fixtures(db)
+        review_ticket = fixture.ticket()
+        escalation = fixture.escalation(review_ticket, fixture.job(review_ticket))
+        order = db.execute("insert into public.orders(customer_id,status,total) values(%s,'delivered',123) returning id",
+                           (customer.id,)).fetchone()[0]
+        webs.close()
+        apis.close()
+        apis.enter_context(old_api(historical_api, api_port, api_env, None))
+        webs.enter_context(web(historical_web, old_cli, web_port, web_env))
+        browser("rollback")
+        request("GET", "/admin/overview", status=404)
+        assert request("GET", "/me", user).json()["id"] == customer.id
+        assert request("GET", f"/orders/{order}", user).json()["id"] == str(order)
+        db.execute("update auth.users set banned_until=now()+interval '1 day' where id=%s", (customer.id,))
+        request("GET", "/me", user)
+        request("GET", "/orders", user)
+        print("Exact Phase 15 accepted an already-issued banned bearer on /me and /orders; traffic isolation is required.")
+        db.execute("update auth.users set banned_until=null where id=%s", (customer.id,))
+
+        created = request("POST", "/tickets", user, 201, json={"subject": "Exact Phase 15 rollback ticket",
+                          "client_request_id": str(uuid4())}).json()["id"]
+        path = f"/admin/tickets/{created}"
+        state = request("GET", f"{path}/handoff-state").json()
+        take = {"expected_state": state["expected_state"], "client_request_id": str(uuid4())}
+        assert request("POST", f"{path}/takeover", json=take).json()["invalidated_job"]["status"] == "cancelled"
+        review = request("GET", f"/admin/escalations/{escalation}").json()
+        reject = {"expected_fingerprint": review["proposal"]["fingerprint"],
+                  "client_request_id": str(uuid4()), "reason": "Synthetic nonfinancial review"}
+        decision_path = f"/admin/escalations/{escalation}/reject"
+        assert request("POST", decision_path, json=reject).json()["outcome"] == "rejected"
+        assert request("POST", decision_path, json=reject).json()["replayed"]
+
+        upload = request("POST", "/admin/documents", status=201, data={"visibility": "internal"}, files={
+            "file": ("rollback-synthetic.pdf", _build_pdf(["Synthetic rollback verification evidence."]), "application/pdf"),
+        }).json()
+        assert upload["status"] == "ready"
+        document_path = f"/admin/documents/{upload['id']}"
+        request("PATCH", document_path, json={"visibility": "public"})
+        request("DELETE", document_path, status=204)
+        assert db.execute("select count(*) from storage.objects where bucket_id='documents'").fetchone() == (0,)
+        db.execute("insert into shoppilot_guardrail.provider_budget(quota_group,model,rpm,tpm,max_active) "
+                   "values ('embedding','rollback-offline',1,1000,1)")
+        with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as api:
+            command = "select shoppilot_guardrail.acquire_provider('embedding','rollback-offline',1)"
+            permit = api.execute(command).fetchone()[0]["permit"]
+            assert api.execute(command).fetchone()[0]["retry_after"] > 0
+            api.execute("select shoppilot_guardrail.settle_provider('embedding',%s,1,0)", (permit,))
+        after = phase16_snapshot(db)
+        for name, original in before.items():
+            if isinstance(original, list):
+                assert all(row in after[name] for row in original), name
+            else:
+                assert after[name] == original, name
+        print(f"Exact Phase 15 {PHASE15}: web/API compatibility, receipt replay and untouched business rows verified.")
+
+        webs.close()
+        apis.close()
+        process = apis.enter_context(server(current_api, env=api_env))
+        wait_for(f"{url}/health/db", process)
+        webs.enter_context(web(WEB, new_cli, web_port, web_env))
+        db.execute("update auth.users set banned_until=now()+interval '1 day' where id=%s", (customer.id,))
+        request("GET", "/me", user, 403)
+        request("GET", "/orders", user, 403)
+        db.execute("update auth.users set banned_until=null where id=%s", (customer.id,))
+        for route in ("/admin/overview", "/admin/documents", "/admin/ai-operations"):
+            assert request("GET", route).headers["cache-control"] == "private, no-store"
+        assert request("POST", f"{path}/takeover", json=take).json()["replayed"]
+        assert request("POST", decision_path, json=reject).json()["replayed"]
+        assert db.execute("select count(*) from supabase_migrations.schema_migrations").fetchone() == (30,)
+        browser("reactivation")
+        assert phase16_snapshot(db) == after
+        print("Phase 16 reactivated with current authorization, all workspace reads and historical receipts; untouched state preserved.")
 
 
 def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
@@ -365,4 +473,4 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
 
 
 if __name__ == "__main__":
-    verify_rollback(phase14="--phase14" in sys.argv[1:])
+    verify_rollback(phase14="--phase14" in sys.argv[1:], phase16="--phase16" in sys.argv[1:])

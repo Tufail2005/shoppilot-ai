@@ -739,7 +739,7 @@ def phase13_upgrade(conn, stage, path):
     print("Populated Phase 12 upgrade preserved the escalation and exposed it through the projection.")
 
 
-def phase13_decisions_upgrade(conn, stage, path):
+def phase13_decisions_upgrade(conn, stage, path, *, retain_reservation=False):
     before = stage == "before-phase13-decisions"
     with conn.transaction():
         if before:
@@ -838,6 +838,9 @@ def phase13_decisions_upgrade(conn, stage, path):
                 conn.execute("delete from shoppilot_ticket.jobs where id=%s", (old_job,))
             if conversation:
                 conn.execute("delete from public.conversations where id=%s", (conversation,))
+        if retain_reservation:
+            print("Verified the 24-to-25 upgrade; retained the synthetic historical reservation for Phase 16.")
+            return
         conn.execute("delete from shoppilot_ticket.refund_decisions where id=%s", (decision,))
         conn.execute("delete from public.ticket_messages where id=%s", (message,))
         conn.execute("delete from shoppilot_ticket.jobs where id=%s", (job,))
@@ -939,6 +942,173 @@ def check_final_phase13(conn, *, fresh_replay=False):
           "preserved; escalation shape NOT VALID, no remaining violations in this disposable inventory.")
 
 
+def phase16_snapshot(conn):
+    inventory = {
+        "public": ("profiles", "orders", "tickets", "ticket_messages", "escalations",
+                   "documents", "document_chunks", "conversations", "audit_logs"),
+        "shoppilot_ticket": ("jobs", "ticket_operations", "escalation_decisions",
+                             "refund_decisions", "order_facts", "return_policies"),
+        "shoppilot_guardrail": ("provider_budget", "provider_permits"),
+        "shoppilot_checkpoint": ("threads", "checkpoints", "checkpoint_blobs", "checkpoint_writes"),
+    }
+    state = {
+        f"{schema}.{table}": [
+            row[0] for row in conn.execute(
+                sql.SQL("select to_jsonb(t)::text from {} t order by 1").format(sql.Identifier(schema, table))
+            )
+        ]
+        for schema, tables in inventory.items() for table in tables
+    }
+    state["relation ACL and RLS"] = conn.execute(
+        "select coalesce(jsonb_agg(to_jsonb(q) order by nspname,relname), '[]') from ("
+        "  select nspname, relname, relacl::text, relrowsecurity, relforcerowsecurity from pg_class c"
+        "  join pg_namespace n on n.oid=c.relnamespace where nspname in"
+        "  ('public','shoppilot_ticket','shoppilot_guardrail','shoppilot_checkpoint') and relkind in ('r','p')) q"
+    ).fetchone()[0]
+    state["column and schema ACLs"] = conn.execute(
+        "select jsonb_agg(to_jsonb(q) order by nspname, object_name, column_name) from ("
+        "  select nspname, relname::text as object_name, attname::text as column_name, attacl::text as acl"
+        "  from pg_attribute a join pg_class c on c.oid=a.attrelid join pg_namespace n on n.oid=c.relnamespace"
+        "  where attacl is not null"
+        "  union all select nspname, '', '', nspacl::text from pg_namespace"
+        ") q where nspname in ('public','shoppilot_ticket','shoppilot_guardrail','shoppilot_checkpoint')"
+    ).fetchone()[0]
+    state["prior routine ACLs"] = conn.execute(
+        "select jsonb_agg(to_jsonb(q) order by signature) from ("
+        "  select p.oid::regprocedure::text as signature, proacl::text from pg_proc p"
+        "  join pg_namespace n on n.oid=p.pronamespace where nspname in"
+        "  ('shoppilot_ticket','shoppilot_guardrail','shoppilot_checkpoint')"
+        "  and proname not in ('admin_overview','admin_document_list','admin_ai_operations','account_is_active')) q"
+    ).fetchone()[0]
+    return state
+
+
+def phase16_upgrade(conn, stage, path):
+    versions = conn.execute("select count(*) from supabase_migrations.schema_migrations").fetchone()[0]
+    actor = "4447a78a-8b83-4982-8e1e-18f894115645"
+    customer = "a8add1a9-697d-405d-9870-1b7dd5ea4e3b"
+    if stage == "before-phase16":
+        assert versions == 28
+        ticket = conn.execute(
+            "insert into public.tickets(customer_id,subject) values (%s,'Overview legacy fixture') returning id",
+            (customer,),
+        ).fetchone()[0]
+        conn.execute(
+            "insert into shoppilot_ticket.jobs(ticket_id,generation,source,status,completed_at,failure_code) "
+            "values (%s,1,'historical','failed',now(),'internal_error')", (ticket,),
+        )
+        document = conn.execute(
+            "insert into public.documents(title,storage_path,status,visibility) "
+            "values ('Workspace legacy fixture',%s,'ready','internal') returning id",
+            (f"workspace-legacy-{ticket}.pdf",),
+        ).fetchone()[0]
+        conn.execute("insert into public.document_chunks(document_id,content,chunk_index) values (%s,'Upgrade evidence',0)", (document,))
+        active = conn.execute(
+            "insert into public.tickets(customer_id,subject) values (%s,'Upgrade active job') returning id", (customer,)
+        ).fetchone()[0]
+        conn.execute("insert into shoppilot_ticket.jobs(ticket_id,generation,source,status) values (%s,1,'created','queued')", (active,))
+        handoff = conn.execute(
+            "insert into public.tickets(customer_id,subject) values (%s,'Upgrade human receipt') returning id", (customer,)
+        ).fetchone()[0]
+        marker = conn.execute("select shoppilot_ticket.admin_ticket_handoff_state(%s,%s)", (actor, handoff)).fetchone()[0]
+        result = conn.execute(
+            "select shoppilot_ticket.admin_takeover(%s,%s,gen_random_uuid(),%s,null)",
+            (actor, handoff, marker["expected_state"]),
+        ).fetchone()[0]
+        assert result["assignment"]["type"] == "admin"
+        review = conn.execute(
+            "insert into public.tickets(customer_id,subject,status) values (%s,'Upgrade review','escalated') returning id",
+            (customer,),
+        ).fetchone()[0]
+        job = conn.execute(
+            "insert into shoppilot_ticket.jobs(ticket_id,generation,source,status,outcome,outcome_digest,completed_at) "
+            "values (%s,1,'created','succeeded','escalated',%s,now()) returning id", (review, b"\x02" * 32),
+        ).fetchone()[0]
+        conn.execute(
+            "insert into public.escalations(ticket_id,ticket_job_id,type,proposed_action) "
+            "values (%s,%s,'verify_facts','{\"required_decision\":\"verify_facts\",\"reason\":\"unsupported_or_incomplete\"}')",
+            (review, job),
+        )
+        conn.execute(
+            "insert into shoppilot_guardrail.provider_budget(quota_group,model,rpm,tpm,max_active) "
+            "values ('generation','upgrade-synthetic',5,500,2)"
+        )
+        conn.execute(
+            "insert into shoppilot_guardrail.provider_permits(quota_group,minute_start,reserved_tokens,expires_at) "
+            "values ('generation',date_trunc('minute',now()),100,now()+interval '1 day')"
+        )
+        conversation = conn.execute(
+            "insert into public.conversations(user_id,title) values (%s,'Upgrade checkpoint') returning id", (customer,),
+        ).fetchone()[0]
+        thread = conn.execute(
+            "insert into shoppilot_checkpoint.threads(conversation_id) values (%s) returning thread_id", (conversation,),
+        ).fetchone()[0]
+        conn.execute(
+            "insert into shoppilot_checkpoint.checkpoints(thread_id,checkpoint_id,checkpoint) "
+            "values (%s,'phase15-representative','{\"v\":4,\"channel_values\":{}}')", (thread,),
+        )
+    else:
+        assert versions == 29
+    state = phase16_snapshot(conn)
+    if stage == "before-phase16":
+        for relation in ("public.escalations", "public.document_chunks", "shoppilot_ticket.ticket_operations",
+                         "shoppilot_ticket.refund_decisions", "shoppilot_guardrail.provider_permits",
+                         "shoppilot_checkpoint.checkpoints"):
+            assert state[relation], relation
+        path.write_text(json.dumps(state), encoding="utf-8")
+    else:
+        assert state == json.loads(path.read_text(encoding="utf-8"))
+        overview = conn.execute("select shoppilot_ticket.admin_overview(%s)", (actor,)).fetchone()[0]
+        assert overview["jobs"]["paused"] == 1
+        print("Phase 16 populated 28-to-29 upgrade preserved ticket, job and document rows "
+              "and projected the legacy pause.")
+
+
+def phase16_workspaces_upgrade(conn, path):
+    versions = conn.execute("select count(*) from supabase_migrations.schema_migrations").fetchone()[0]
+    assert versions == 30
+    assert phase16_snapshot(conn) == json.loads(path.read_text(encoding="utf-8"))
+    actor = "4447a78a-8b83-4982-8e1e-18f894115645"
+    overview = conn.execute("select shoppilot_ticket.admin_overview(%s)", (actor,)).fetchone()[0]
+    assert overview["jobs"]["paused"] == 1
+    document = conn.execute(
+        "select id from public.documents where title='Workspace legacy fixture'"
+    ).fetchone()[0]
+    page = conn.execute(
+        "select shoppilot_ticket.admin_document_list(%s,20,0,null,null,%s)", (actor, document)
+    ).fetchone()[0]
+    assert page["total"] == 1
+    assert page["items"][0]["id"] == str(document)
+    assert page["items"][0]["title"] == "Workspace legacy fixture"
+    assert page["items"][0]["ingestion_claim"] is None
+    operations = conn.execute(
+        "select shoppilot_ticket.admin_ai_operations(%s)", (actor,)
+    ).fetchone()[0]
+    assert set(operations) == {"as_of", "queue", "budgets"}
+    assert set(operations["queue"]) == {
+        "active", "due_queued", "delayed_queued", "running_live", "running_expired",
+        "paused", "global_limit", "available_slots", "diagnostics",
+    }
+    assert operations["queue"]["paused"] == 1
+    for function in (
+        "shoppilot_ticket.admin_document_list(uuid,integer,integer,"
+        "public.document_status,public.document_visibility,uuid)",
+        "shoppilot_ticket.admin_ai_operations(uuid)",
+        "shoppilot_ticket.account_is_active(uuid)",
+    ):
+        assert conn.execute(
+            "select prosecdef, provolatile, proconfig, pg_get_userbyid(proowner) "
+            "from pg_proc where oid=%s::regprocedure", (function,),
+        ).fetchone() == (True, "s", ['search_path=""'], "postgres")
+        assert conn.execute(
+            "select array_agg(rolname order by rolname) from pg_roles "
+            "where not rolsuper and rolname <> 'postgres' "
+            "and has_function_privilege(oid,%s,'EXECUTE')", (function,),
+        ).fetchone() == (["shoppilot_api"],)
+    print("Phase 16 populated 28-to-30 upgrade preserved representative records, ACLs and RLS; "
+          "workspace projections and account-state probe have API-only runtime EXECUTE.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
@@ -948,8 +1118,10 @@ def main():
         "before-phase11", "after-phase11",
         "before-phase13", "after-phase13", "before-phase13-decisions", "after-phase13-decisions",
         "before-phase13-handoff", "after-phase13-handoff", "check-final-phase13",
+        "before-phase16", "after-phase16", "after-phase16-workspaces",
     ))
     parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--retain-reservation", action="store_true")
     args = parser.parse_args()
     port = int(os.environ["TEST_SUPABASE_DB_PORT"])
     stack_id = os.environ["TEST_STACK_ID"]
@@ -1005,11 +1177,15 @@ def main():
         elif args.stage in ("before-phase13", "after-phase13"):
             phase13_upgrade(conn, args.stage, args.snapshot)
         elif args.stage in ("before-phase13-decisions", "after-phase13-decisions"):
-            phase13_decisions_upgrade(conn, args.stage, args.snapshot)
+            phase13_decisions_upgrade(conn, args.stage, args.snapshot, retain_reservation=args.retain_reservation)
         elif args.stage in ("before-phase13-handoff", "after-phase13-handoff"):
             phase13_handoff_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "check-final-phase13":
             check_final_phase13(conn)
+        elif args.stage in ("before-phase16", "after-phase16"):
+            phase16_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage == "after-phase16-workspaces":
+            phase16_workspaces_upgrade(conn, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "

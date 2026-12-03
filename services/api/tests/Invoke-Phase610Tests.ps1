@@ -1,12 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
     [switch]$Offline,
     [string[]]$TestPath = @(),
     [switch]$DockerWeb,
+    [switch]$OverviewBrowser,
     [switch]$ToolRecheck,
     [switch]$TicketKnowledgeOnly,
     [string]$EvaluationArtifact,
@@ -15,6 +16,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($OverviewBrowser -and $Mode -ne 'Browser') {
+    throw '-OverviewBrowser requires Browser mode.'
+}
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 $apiDir = Join-Path $repo 'services\api'
 $python = Join-Path $apiDir '.venv\Scripts\python.exe'
@@ -63,13 +67,14 @@ $envKeys = @(
     'TEST_DATABASE_URL', 'TEST_ADMIN_DATABASE_URL', 'TEST_SUPABASE_SERVICE_ROLE_KEY',
     'PYTHONDONTWRITEBYTECODE', 'RAG_ACCEPTANCE', 'KB_LIVE_GEMINI',
     'INGESTION_RECOVERY_INTERVAL_SECONDS', 'E2E_ANON_KEY', 'MEMORY_LIVE', 'AGENT_LIVE', 'TOOLS_LIVE',
-    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE', 'PHASE14_LIVE'
+    'TOOLS_LIVE_RECHECK', 'PYTHONIOENCODING', 'TICKET_LIVE', 'TICKET_LIVE_KNOWLEDGE_ONLY', 'PHASE13_LIVE', 'PHASE14_LIVE',
+    'GEMINI_API_KEY', 'GEMINI_SHARED_BUDGET'
 )
 $savedEnv = @{}
 if ($ragEvaluation -or $agentEvaluation -or $integratedEvaluation) {
     $envKeys += @(
         'PHASE15_EVAL_MODE', 'PHASE15_EVAL_ARTIFACT', 'PHASE15_SMOKE_FAIL',
-        'GEMINI_SHARED_BUDGET', 'GEMINI_RETRY_MAX_ATTEMPTS', 'GEMINI_API_KEY',
+        'GEMINI_RETRY_MAX_ATTEMPTS',
         'GEMINI_EMBEDDING_TIMEOUT_SECONDS', 'GEMINI_GENERATION_TIMEOUT_SECONDS'
     )
 }
@@ -151,6 +156,10 @@ try {
     $env:TICKET_LIVE = '0'
     $env:PHASE13_LIVE = '0'
     $env:PHASE14_LIVE = '0'
+    if ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback')) {
+        $env:GEMINI_API_KEY = ''
+        $env:GEMINI_SHARED_BUDGET = 'false'
+    }
     # Recovery race tests control their own sweeps; avoid a lifespan timer
     # racing fixtures during the ordinary full-suite run.
     $env:INGESTION_RECOVERY_INTERVAL_SECONDS = '3600'
@@ -240,7 +249,8 @@ try {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
         Invoke-IsolatedSupabase migration up --local
     }
-    Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot
+    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback')) { '--retain-reservation' }
+    Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot @retention
     $handoffSnapshot = Join-Path $scratch 'before-phase13-handoff.json'
     Invoke-TestPython -B $prep before-phase13-handoff --snapshot $handoffSnapshot
     foreach ($migration in ($migrations | Where-Object { $_.Name -gt $phase13Decisions -and $_.Name -le $phase13Handoff })) {
@@ -258,6 +268,9 @@ try {
         } finally { Pop-Location }
     }
     $phase14Migrations = $migrations | Where-Object { $_.Name -gt $phase13Clarification }
+    if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback')) {
+        $phase14Migrations = $phase14Migrations | Where-Object { $_.Name -le '20261202100000_phase_14_guardrails.sql' }
+    }
     if ($phase14Migrations) {
         foreach ($migration in $phase14Migrations) {
             Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
@@ -269,6 +282,25 @@ try {
         try {
             Invoke-TestPython -B -m tests.phase14_upgrade after (Join-Path $scratch 'before-phase14.json')
         } finally { Pop-Location }
+        return
+    }
+    if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback')) {
+        $overviewSnapshot = Join-Path $scratch 'before-phase16.json'
+        Invoke-TestPython -B $prep before-phase16 --snapshot $overviewSnapshot
+        $overviewMigration = '20261202110000_phase_16_admin_overview.sql'
+        Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$overviewMigration") -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+        Invoke-TestPython -B $prep after-phase16 --snapshot $overviewSnapshot
+        $workspaceMigration = '20261202120000_phase_16_admin_workspaces.sql'
+        Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$workspaceMigration") -Destination $scratchMigrations
+        Invoke-IsolatedSupabase migration up --local
+        Invoke-TestPython -B $prep after-phase16-workspaces --snapshot $overviewSnapshot
+        if ($Mode -eq 'Phase16Rollback') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Push-Location -LiteralPath $apiDir
+            try { Invoke-TestPython -B -m tests.phase13_rollback --phase16 }
+            finally { Pop-Location }
+        }
         return
     }
 
@@ -317,6 +349,7 @@ try {
             $env:E2E_ANON_KEY = $stack.ANON_KEY
             $browserArgs = @('-B', '-m', 'tests.run_phase8_browser')
             if ($DockerWeb) { $browserArgs += '--docker-web' }
+            if ($OverviewBrowser) { $browserArgs += '--overview-browser' }
             Invoke-TestPython @browserArgs
         }
         if ($Mode -eq 'DockerApi') {
@@ -400,6 +433,12 @@ try {
             Invoke-TestPython -B -m tests.phase14_results $phase14Report
             $security = @(
                 'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
+                'tests/test_admin_overview.py',
+                'tests/test_admin_workspaces.py::test_function_acl_and_rls',
+                'tests/test_admin_workspaces.py::test_legacy_commerce_rechecks_issued_bearers',
+                'tests/test_admin_workspaces.py::test_active_account_boolean',
+                'tests/test_admin_workspaces.py::test_role_gated_endpoints_recheck_issued_bearers',
+                'tests/test_admin_workspaces.py::test_existing_document_mutations_recheck_banned_and_deleted_bearer',
                 'tests/test_ai_context_units.py', 'tests/test_ai_context_integration.py',
                 'tests/test_security_postgrest.py', 'tests/test_security_privileges.py',
                 'tests/test_kb_lifecycle_acceptance.py', 'tests/test_storage_deletion_policy.py',
@@ -430,7 +469,9 @@ try {
                 throw "Live Gemini acceptance exit codes: RAG $ragExit; KB lifecycle $kbExit."
             }
         }
-        Invoke-TestPython -B $prep check
+        # The combined agent suite intentionally keeps immutable synthetic records
+        # until owned stack teardown, verified in the outer finally block.
+        if (-not $integratedEvaluation) { Invoke-TestPython -B $prep check }
     }
     finally {
         Pop-Location
@@ -453,15 +494,16 @@ finally {
                     throw 'Unexpected Supabase project identity. Automatic cleanup stopped.'
                 }
                 Invoke-IsolatedSupabase stop --no-backup
+                $containers = & docker.exe ps --all --format '{{.Names}}'
+                if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable containers.' }
+                $volumes = & docker.exe volume ls --format '{{.Name}}'
+                if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable volumes.' }
+                if (($containers + $volumes) -match [regex]::Escape($projectId)) {
+                    throw 'Disposable Docker resources remain after teardown.'
+                }
+                Write-Host "Verified $projectId has no remaining containers or volumes."
                 if (($agentEvaluation -and (Test-Path -LiteralPath $EvaluationArtifact -PathType Leaf)) -or
                     $integratedEvaluation) {
-                    $containers = & docker.exe ps --all --format '{{.Names}}'
-                    if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable containers.' }
-                    $volumes = & docker.exe volume ls --format '{{.Name}}'
-                    if ($LASTEXITCODE -ne 0) { throw 'Unable to verify disposable volumes.' }
-                    if (($containers + $volumes) -match [regex]::Escape($projectId)) {
-                        throw 'Disposable evaluation Docker resources remain after teardown.'
-                    }
                     if ($agentEvaluation) {
                         Push-Location -LiteralPath $apiDir
                         try {
@@ -497,6 +539,7 @@ finally {
                 }
             }
             Remove-Item -LiteralPath $resolvedScratch -Recurse -Force
+            Write-Host "Removed disposable workspace for $projectId."
         }
     }
     finally {

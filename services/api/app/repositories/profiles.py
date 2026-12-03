@@ -19,3 +19,15 @@ async def get_profile_role(
         return None
 
     return row[0]
+
+
+async def is_active_account(
+    cursor: AsyncCursor,
+    *,
+    user_id: str,
+) -> bool:
+    await cursor.execute(
+        "SELECT shoppilot_ticket.account_is_active(%s)", [user_id]
+    )
+    row = await cursor.fetchone()
+    return bool(row and row[0])

@@ -21,7 +21,12 @@ test("Phase 13 rollback and reactivation keep the exact customer visibility boun
     try {
       await operator.goto(`/dashboard/escalations/${escalation}`);
       await signIn(operator, admin);
-      await expect(operator.getByText("Approved · Terminal")).toBeVisible();
+      if (process.env.E2E_ROLLBACK_PHASE === "reactivation") {
+        await expect(operator.getByText("Escalation status: Approved")).toBeVisible();
+        await expect(operator.getByText("Review state: Terminal")).toBeVisible();
+      } else {
+        await expect(operator.getByText("Approved · Terminal")).toBeVisible();
+      }
       await operator.getByRole("link", { name: "Back to escalations" }).click();
       await expect(operator.getByRole("heading", { name: "Escalations" })).toBeVisible();
       await operator.goto(`/dashboard/tickets/${owned}`);
@@ -33,5 +38,23 @@ test("Phase 13 rollback and reactivation keep the exact customer visibility boun
   } else {
     await expect(page.getByRole("button", { name: "Send reply" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Escalations" })).toHaveCount(0);
+  }
+});
+
+test("Phase 16 serves the exact Phase 15 dashboard before reactivation", async ({ page }) => {
+  const account = process.env.E2E_PHASE16_ROLLBACK;
+  test.skip(!account, "Run through the disposable Phase 16 rollback runner.");
+  await page.goto("/dashboard");
+  await signIn(page, JSON.parse(account!) as TestUser);
+  if (process.env.E2E_ROLLBACK_PHASE === "rollback") {
+    await expect(page).toHaveURL(/\/dashboard\/escalations/);
+    await expect(page.getByRole("heading", { name: "Escalations" })).toBeVisible();
+    return;
+  }
+  await expect(page.getByRole("heading", { name: "Operational overview" })).toBeVisible();
+  const nav = page.getByRole("navigation", { name: "Administrator workspace" });
+  for (const name of ["Knowledge base", "AI operations", "Tickets", "Escalations"]) {
+    await nav.getByRole("link", { name, exact: true }).click();
+    await expect(page.getByRole("heading", { name: name === "Tickets" ? "Administrator tickets" : name })).toBeVisible();
   }
 });

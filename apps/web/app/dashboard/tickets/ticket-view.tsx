@@ -5,7 +5,7 @@ import { statusLabel, type Ticket } from "@/lib/commerce";
 export function TicketFacts({ ticket, accountId }: { ticket: Ticket; accountId: string }) {
   return (
     <dl className="grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
-      <div><dt className="font-semibold">Status</dt><dd>{statusLabel(ticket.status)}</dd></div>
+      <div><dt className="font-semibold">Ticket status</dt><dd>{statusLabel(ticket.status)}</dd></div>
       <div><dt className="font-semibold">Priority</dt><dd>{statusLabel(ticket.priority)}</dd></div>
       <div><dt className="font-semibold">Assignment</dt>
         <dd>{assignmentLabel(ticket.assigned_to_type, ticket.assigned_admin_id, accountId)}</dd>

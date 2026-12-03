@@ -87,6 +87,21 @@ export async function getMe(token: string): Promise<Me> {
   return authenticatedJson("/me", token, {}, typeof window !== "undefined");
 }
 
+export async function authenticatedRequest(
+  path: string,
+  token: string,
+  init: RequestInit = {},
+  browser = false,
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${token}`);
+  return fetch(`${browser ? BROWSER_API_URL : API_URL}${path}`, {
+    ...init,
+    headers,
+    cache: "no-store",
+  });
+}
+
 export async function authenticatedJson<T>(
   path: string,
   token: string,
@@ -94,13 +109,7 @@ export async function authenticatedJson<T>(
   browser = false,
   readErrorDetail = false,
 ): Promise<T> {
-  const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${browser ? BROWSER_API_URL : API_URL}${path}`, {
-    ...init,
-    headers,
-    cache: "no-store",
-  });
+  const response = await authenticatedRequest(path, token, init, browser);
 
   if (!response.ok) {
     const body = readErrorDetail && response.status < 500

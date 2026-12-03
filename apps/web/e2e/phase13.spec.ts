@@ -45,7 +45,8 @@ test.describe("Phase 13 administrator workflows", () => {
     await expect(dialog).toContainText("does not approve a new refund");
     await expect(dialog).toContainText("create another reservation, settle payment, or complete fulfillment");
     await dialog.getByRole("button", { name: "Confirm acknowledgement" }).click();
-    await expect(page.getByText("Acknowledged · Terminal")).toBeVisible();
+    await expect(page.getByText("Escalation status: Acknowledged", { exact: true })).toBeVisible();
+    await expect(page.getByText("Review state: Terminal", { exact: true })).toBeVisible();
   });
 
   test("uses real decision and handoff receipts after response loss", async ({ browser, page }) => {
@@ -69,7 +70,8 @@ test.describe("Phase 13 administrator workflows", () => {
     await expect(decision).toContainText("No payment will be sent or settled.");
     const replayApproval = await dropCommittedResponse(page, `/admin/escalations/${escalation}/approve`, 200);
     await decision.getByRole("button", { name: "Confirm approval" }).click();
-    await expect(page.getByText("Approved · Terminal")).toBeVisible();
+    await expect(page.getByText("Escalation status: Approved", { exact: true })).toBeVisible();
+    await expect(page.getByText("Review state: Terminal", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve", exact: true })).toHaveCount(0);
     await replayApproval();
 
@@ -81,11 +83,13 @@ test.describe("Phase 13 administrator workflows", () => {
     await page.getByRole("button", { name: "Apply filters" }).click();
     await expect(page.getByText("1 matching escalation", { exact: true })).toBeVisible();
     await page.goto(`/dashboard/escalations/${invalid}`);
-    await expect(page.getByText("Pending · Invalid")).toBeVisible();
+    await expect(page.getByText("Escalation status: Pending", { exact: true })).toBeVisible();
+    await expect(page.getByText("Review state: Invalid", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Reject" })).toHaveCount(0);
-    for (const [id, state] of [[stale, "Pending · Stale"], [legacy, "Legacy resolved · Legacy"]]) {
+    for (const [id, lifecycle, state] of [[stale, "Pending", "Stale"], [legacy, "Legacy resolved", "Legacy"]]) {
       await page.goto(`/dashboard/escalations/${id}`);
-      await expect(page.getByText(state, { exact: true })).toBeVisible();
+      await expect(page.getByText(`Escalation status: ${lifecycle}`, { exact: true })).toBeVisible();
+      await expect(page.getByText(`Review state: ${state}`, { exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Reject" })).toHaveCount(0);
     }
     await page.goto(`/dashboard/escalations/${pending}`);
@@ -115,9 +119,10 @@ test.describe("Phase 13 administrator workflows", () => {
     await expect(page.getByRole("button", { name: "Take over" })).toHaveCount(0);
 
     await page.goto(`/dashboard/tickets/${ticket}`);
-    await expect(page.getByText("Processing: Queued")).toBeVisible();
+    await expect(page.getByText("AI processing observation: Queued")).toBeVisible();
     await page.getByRole("button", { name: "Take over" }).click();
-    await expect(page.getByRole("dialog")).toContainText("invalidates active AI work");
+    await expect(page.getByRole("dialog")).toContainText("invalidates existing AI work");
+    await expect(page.getByRole("dialog")).toContainText("An already dispatched provider call may continue");
     const replayTakeover = await dropCommittedResponse(page, `/admin/tickets/${ticket}/takeover`, 200);
     await page.getByRole("button", { name: "Confirm takeover" }).click();
     await expect(page.getByText("Assigned to you", { exact: true })).toBeVisible();
@@ -174,7 +179,7 @@ test.describe("Phase 13 administrator workflows", () => {
 
     await page.getByRole("button", { name: "Refresh ticket" }).click();
     await page.getByRole("button", { name: "Return to AI", exact: true }).click();
-    await expect(page.getByRole("dialog")).toContainText("new nonfinancial investigation");
+    await expect(page.getByRole("dialog")).toContainText("new generation for approved nonfinancial investigation");
     const replayReturn = await dropCommittedResponse(page, `/admin/tickets/${ticket}/return-to-ai`, 200);
     await page.getByRole("button", { name: "Confirm return to AI" }).click();
     await expect(page.getByText(/Generation 2 · Queued/)).toBeVisible();

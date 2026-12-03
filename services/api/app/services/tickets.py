@@ -9,13 +9,12 @@ from psycopg import AsyncCursor, errors
 from psycopg_pool import PoolTimeout
 
 from app.repositories import audit as audit_repository
-from app.repositories import profiles as profiles_repository
 from app.repositories import ticket_jobs
 from app.repositories import ticket_handoff as ticket_handoff_repository
 from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
 
-from app.services import ownership
+from app.services import auth as auth_service, ownership
 
 
 def _checked_processing(result: dict) -> dict:
@@ -32,10 +31,14 @@ def _checked_processing(result: dict) -> dict:
 
 
 async def processing_status(cursor, *, user_id, ticket_id):
+    if await _get_role(cursor, user_id=user_id) != "customer":
+        raise HTTPException(403, "Only customers can access ticket processing")
     return _checked_processing(await ticket_jobs.processing_status(cursor, user_id, ticket_id))
 
 
 async def reply(cursor, *, user_id, ticket_id, payload):
+    if await _get_role(cursor, user_id=user_id) != "customer":
+        raise HTTPException(403, "Only customers can access ticket processing")
     return _checked_processing(await ticket_jobs.submit_reply(cursor, user_id, ticket_id, payload))
 
 
@@ -44,7 +47,7 @@ async def _get_role(
     *,
     user_id: uuid.UUID,
 ) -> str:
-    role = await profiles_repository.get_profile_role(
+    role = await auth_service.get_user_role(
         cursor,
         user_id=str(user_id),
     )

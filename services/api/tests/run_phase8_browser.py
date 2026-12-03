@@ -63,8 +63,8 @@ def server(command, *, cwd=None, env=None):
             process.wait(timeout=20)
 
 
-def wait_for(url, process):
-    deadline = time.monotonic() + 90
+def wait_for(url, process, *, timeout=90):
+    deadline = time.monotonic() + timeout
     while process.poll() is None and time.monotonic() < deadline:
         try:
             response = httpx.get(url, timeout=5, trust_env=False)
@@ -78,20 +78,10 @@ def wait_for(url, process):
 
 def serve_api(port):
     _require_isolated_stack()
-    app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
-    class BrowserProvider(Providers):
-        def classify_intent(self, instruction, question, history, *args, **kwargs):
-            if question in {"Show me my orders.", "Show me the first one."}:
-                return '{"intent":"order"}'
-            return super().classify_intent(instruction, question, history, *args, **kwargs)
+    from tests.browser_providers import configure
 
-    app.dependency_overrides[rag.get_generation_provider] = BrowserProvider
-    for middleware in app.user_middleware:
-        if "allow_origins" in middleware.kwargs:
-            middleware.kwargs["allow_origins"] = [os.environ["E2E_BASE_URL"]]
-    # Docker Desktop reaches this disposable API through the host gateway.
-    host = "0.0.0.0" if os.environ.get("E2E_DOCKER_WEB") else "127.0.0.1"
-    api = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning", proxy_headers=False))
+    configure(app)
+    api = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", proxy_headers=False))
     asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 
 
@@ -145,27 +135,22 @@ def verify_ticket_browser(playwright, env, output):
             delete_user(customer)
 
 
-def verify_handoff_browser(playwright, env, output, *, manual=False):
+def verify_handoff_browser(playwright, env, output):
     from tests.test_phase_13_handoff import HandoffFixtures
     from tests.test_phase_13_human_decisions import Finance
 
-    password = getpass("Choose a temporary disposable fixture password: ") if manual else TEMP_PASSWORD
-    admin = create_user(role="admin", password=password)
-    reviewer = None if manual else create_user(role="admin")
-    customer = create_user(password=password)
+    admin = create_user(role="admin")
+    reviewer = create_user(role="admin")
+    customer = create_user()
     with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
         worker_password = uuid.uuid4().hex
         conn.execute(sql.SQL("alter role shoppilot_ticket_worker password {}").format(sql.Literal(worker_password)))
         dsn = make_conninfo(ADMIN_DATABASE_URL, user="shoppilot_ticket_worker", password=worker_password)
-        if not manual:
-            verify_acknowledgement_browser(playwright, env, f"{output}-ack", conn, dsn, admin, customer)
+        verify_acknowledgement_browser(playwright, env, f"{output}-ack", conn, dsn, admin, customer)
         finance = Finance(conn, dsn, "50.01", customer_id=customer.id)
         fixtures = HandoffFixtures(conn)
         try:
             escalation, refund = finance.proposal()
-            if manual:
-                manual_handoff(env, conn, dsn, admin, customer, fixtures, finance, escalation, refund)
-                return
             ticket = conn.execute(
                 "insert into public.tickets(customer_id,subject) values(%s,'Browser handoff') returning id",
                 (customer.id,),
@@ -221,8 +206,7 @@ def verify_handoff_browser(playwright, env, output, *, manual=False):
             fixtures.cleanup()
             finance.cleanup()
             delete_user(admin)
-            if reviewer:
-                delete_user(reviewer)
+            delete_user(reviewer)
             delete_user(customer)
 
 
@@ -249,41 +233,129 @@ def verify_acknowledgement_browser(playwright, env, output, conn, dsn, admin, cu
         finance.cleanup()
 
 
-def manual_handoff(env, conn, dsn, admin, customer, fixtures, finance, escalation, refund):
-    ticket = conn.execute(
-        "insert into public.tickets(customer_id,order_id,subject) values(%s,%s,'Manual handoff') returning id",
-        (customer.id, finance.order),
-    ).fetchone()[0]
-    fixtures.created["tickets"].append(ticket)
-    fixtures.job(ticket, status="failed")
-    base = env["E2E_BASE_URL"]
-    print(f"Administrator: {admin.email}; Customer: {customer.email}\n"
-          f"A: {base}/dashboard/escalations/{escalation} and {base}/tickets/{finance.tickets[0]}\n"
-          f"B/C: {base}/dashboard/tickets/{ticket} and {base}/tickets/{ticket}", flush=True)
-    input("Record workflows A and B, then press Enter to check the disposable database: ")
-    model = conn.execute(
-        "select reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s",
-        (refund,),
-    ).fetchone()
-    state = conn.execute(
-        "select assigned_to_type,human_clarification_id,(select count(*) from shoppilot_ticket.jobs where ticket_id=t.id) "
-        "from public.tickets t where id=%s", (ticket,),
-    ).fetchone()
-    print(f"A: reservation and settlement={model}; B: assignment, clarification and job count={state}")
-    worker = [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--ticket-browser-worker"]
-    with server(worker, env=env | {"TICKET_BROWSER_WORKER_DSN": dsn}):
-        input("Record workflow C after the ticket displays the persisted outcome, then press Enter: ")
-    print("C: generation, scope, input link, status and outcome:",
-          conn.execute("select generation,work_scope,return_input_id,status,outcome from shoppilot_ticket.jobs "
-                       "where ticket_id=%s order by generation", (ticket,)).fetchall())
-    print("A historical reservation and settlement:",
-          conn.execute("select reserved_amount,settlement from shoppilot_ticket.refund_decisions where id=%s",
-                       (refund,)).fetchone())
+def manual_phase16(env, folder):
+    from tests.test_documents_units import _build_pdf
+    from tests.test_phase_13_handoff import HandoffFixtures
+    from tests.test_phase_13_live import human_followup
+
+    password = getpass("Choose a temporary disposable fixture password: ")
+    admin = create_user(role="admin", password=password)
+    customer = create_user(password=password)
+    pdf = Path(folder) / f"manual-workspaces-{uuid.uuid4().hex[:8]}.pdf"
+    pdf.write_bytes(_build_pdf(["Synthetic administrator guide. Returns are allowed within 30 days."]))
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        fixtures = HandoffFixtures(conn)
+        try:
+            review = fixtures.ticket()
+            escalation = fixtures.escalation(review, fixtures.job(review))
+            handoff, returning = [conn.execute(
+                "insert into public.tickets(customer_id, subject) values (%s,%s) returning id",
+                (customer.id, name),
+            ).fetchone()[0] for name in ("Manual takeover and messages", "Manual return to AI")]
+            fixtures.created["tickets"].extend((handoff, returning))
+            fixtures.job(handoff, status="queued")
+            fixtures.job(returning, status="failed")
+            marker = conn.execute(
+                "select shoppilot_ticket.admin_ticket_handoff_state(%s,%s)", (admin.id, returning),
+            ).fetchone()[0]["expected_state"]
+            result = conn.execute(
+                "select shoppilot_ticket.admin_takeover(%s,%s,gen_random_uuid(),%s,null)", (admin.id, returning, marker),
+            ).fetchone()[0]
+            assert result["assignment"]["type"] == "admin"
+            input_id = human_followup(conn, returning, admin.id, customer.id, "Please check the delivery status.")
+            state = conn.execute(
+                "select shoppilot_ticket.admin_ticket_handoff_state(%s,%s)", (admin.id, returning),
+            ).fetchone()[0]
+            assert state["return_to_ai"]["eligible"]
+            overview = conn.execute("select shoppilot_ticket.admin_overview(%s)", (admin.id,)).fetchone()[0]
+            base = env["E2E_BASE_URL"]
+            print(f"Disposable stack: {env['TEST_STACK_ID']}\nLogin: {base}/login\n"
+                  f"Administrator: {admin.email}; customer: {customer.email}; use the password you chose.\n"
+                  f"1. {base}/dashboard — open tickets {overview['tickets']['by_status']['open']}; "
+                  f"pending escalations {overview['escalations']['pending']}; "
+                  f"live claims {overview['jobs']['running_live']}; ready documents {overview['documents']['ready']}.\n"
+                  f"2. {pdf} — upload as internal; expected Ready. Confirm public visibility, then delete.\n"
+                  f"3. {base}/dashboard/escalations/{escalation} — reject the nonfinancial verify-facts proposal.\n"
+                  f"   {base}/dashboard/tickets/{handoff} — take over, send a reply and private note.\n"
+                  f"   {base}/tickets/{handoff} — verify as customer in a separate browser profile.\n"
+                  f"   {base}/dashboard/tickets/{returning} — return to AI; input {input_id}; "
+                  "expect a queued nonfinancial successor, with no worker started.\n"
+                  "Cleanup: return here and press Enter; the runner tears down this disposable stack.", flush=True)
+            input()
+        finally:
+            cleanup_browser_documents(conn, env, pdf.stem)
+            fixtures.cleanup()
+            delete_user(admin)
+            delete_user(customer)
 
 
-def run_browser(docker_web, *, manual=False):
+def cleanup_browser_documents(conn, env, title_pattern):
+    paths = [row[0] for row in conn.execute(
+        "select storage_path from public.documents where title like %s", (title_pattern,),
+    )]
+    if paths:
+        key = env["E2E_SERVICE_ROLE_KEY"]
+        httpx.request("DELETE", f"{env['E2E_PUBLIC_SUPABASE_URL']}/storage/v1/object/documents",
+                      headers={"apikey": key, "Authorization": f"Bearer {key}"},
+                      json={"prefixes": paths}, timeout=10).raise_for_status()
+    conn.execute("delete from public.documents where title like %s", (title_pattern,))
+
+
+def verify_overview_browser(playwright, env, output):
+    from tests.test_documents_units import _build_pdf
+    from tests.test_phase_13_handoff import HandoffFixtures
+
+    with tempfile.TemporaryDirectory() as folder, psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        pdf = Path(folder) / f"e2e-workspaces-valid-{uuid.uuid4().hex[:8]}.pdf"
+        pdf.write_bytes(_build_pdf(["Synthetic administrator guide. The return window is within 30 days."]))
+        fixtures = HandoffFixtures(conn)
+        document = None
+        try:
+            ticket = fixtures.ticket(status="open")
+            subject = "Long administrator ticket subject " + "T" * 150
+            conn.execute("update public.tickets set subject=%s where id=%s", (subject, ticket))
+            fixtures.customer_message(ticket, "Customer details " + "M" * 250)
+            review = fixtures.ticket()
+            escalation = fixtures.escalation(review, fixtures.job(review))
+            counts = conn.execute(
+                "select count(*) from public.tickets where status='open'"
+            ).fetchone()[0]
+            subprocess.run(
+                [*playwright, "--output", f"{output}-overview", "admin-overview.spec.ts"],
+                cwd=WEB, env=env | {"E2E_OVERVIEW_FIXTURE": json.dumps({
+                    "ticket": str(ticket), "escalation": str(escalation), "open": counts, "subject": subject,
+                })}, check=True,
+            )
+            # Inserted after the overview spec, which asserts an empty corpus.
+            title = f"Workspace browser fixture {uuid.uuid4().hex[:8]} " + "D" * 120
+            document = conn.execute(
+                "insert into public.documents(title,storage_path,status,visibility) "
+                "values (%s,%s,'ready','internal') returning id",
+                (title, f"workspace-browser-{uuid.uuid4()}.pdf"),
+            ).fetchone()[0]
+            subprocess.run(
+                [*playwright, "--output", f"{output}-workspaces", "admin-workspaces.spec.ts"],
+                cwd=WEB, env=env | {"E2E_WORKSPACES_PDF": str(pdf), "E2E_WORKSPACES_FIXTURE": json.dumps({
+                    "document": str(document), "title": title,
+                })}, check=True,
+            )
+        finally:
+            # A failed ingestion leaves its stored file; the product treats that
+            # cleanup as best effort, so the disposable harness removes it.
+            cleanup_browser_documents(conn, env, "e2e-workspaces-%")
+            if document is not None:
+                conn.execute("delete from public.documents where id=%s", (document,))
+            fixtures.cleanup()
+
+
+def run_browser(docker_web, *, manual=False, overview=False):
     _require_isolated_stack()
     assert_empty_rag_corpus()
+    with tempfile.TemporaryDirectory(prefix="phase16-browser-") as folder:
+        _run_browser(docker_web, manual, overview, folder)
+
+
+def _run_browser(docker_web, manual, overview, folder):
     env = os.environ.copy()
     web_port, api_port = free_port(), free_port()
     while api_port == web_port:
@@ -301,13 +373,22 @@ def run_browser(docker_web, *, manual=False):
         "NEXT_PUBLIC_API_URL": api_url,
         "SUPABASE_SERVER_URL": public_supabase,
         "API_URL": api_url,
+        "GEMINI_API_KEY": "",
+        "GEMINI_SHARED_BUDGET": "false",
     })
     if not env["NEXT_PUBLIC_SUPABASE_ANON_KEY"]:
         raise RuntimeError("Disposable Supabase did not return an anon key.")
 
-    with server([sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(api_port)],
-                env={**env, **({"E2E_DOCKER_WEB": "1"} if docker_web else {})}) as api:
-        wait_for(f"{api_url}/health", api)
+    if overview or docker_web:
+        env["E2E_OVERVIEW_FAILURE_FLAG"] = str(Path(folder) / "overview-timeout")
+
+    api_dir = Path(__file__).resolve().parents[1]
+    api_process = docker_api(api_dir, port=api_port, browser_env=env) if docker_web else server(
+        [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(api_port)], env=env,
+    )
+    with api_process as api:
+        if not docker_web:
+            wait_for(f"{api_url}/health", api)
         playwright = ["node", "node_modules/@playwright/test/cli.js", "test"]
         if not docker_web:
             web_env = {key: value for key, value in env.items()
@@ -319,7 +400,10 @@ def run_browser(docker_web, *, manual=False):
                          "--port", str(web_port)], cwd=WEB, env=web_env) as web:
                 wait_for(f"{web_url}/login", web)
                 if manual:
-                    verify_handoff_browser(playwright, env, "test-results/manual", manual=True)
+                    manual_phase16(env, folder)
+                    return
+                if overview:
+                    verify_overview_browser(playwright, env, "test-results/host")
                     return
                 subprocess.run([*playwright, "--output", "test-results/host", "--grep-invert", f"{TICKET_BROWSER_CASE}|Phase 13"],
                                cwd=WEB, env=env, check=True)
@@ -333,23 +417,25 @@ def run_browser(docker_web, *, manual=False):
             "NEXT_PUBLIC_API_URL": api_url,
             "NEXT_PUBLIC_SUPABASE_URL": public_supabase,
             "NEXT_PUBLIC_SUPABASE_ANON_KEY": env["E2E_ANON_KEY"],
-            "API_URL": f"http://host.docker.internal:{api_port}",
-            "SUPABASE_SERVER_URL": f"http://host.docker.internal:{http_port}",
+            "API_URL": f"http://{env['TEST_STACK_ID']}_api:8000",
+            "SUPABASE_SERVER_URL": f"http://supabase_kong_{env['TEST_STACK_ID']}:8000",
+            "NEXT_TELEMETRY_DISABLED": "1",
         }
         subprocess.run(["docker", "build", "-t", image, str(WEB)], check=True)
         try:
             params = [arg for key in docker_env for arg in ("-e", key)]
             with server(["docker", "run", "--rm", "--name", name,
-                         "-p", f"127.0.0.1:{web_port}:3000", "--add-host", "host.docker.internal:host-gateway",
-                         *params, image], env={**env, **docker_env}) as web:
+                         "-p", f"127.0.0.1:{web_port}:3000", "--network", f"supabase_network_{env['TEST_STACK_ID']}",
+                         *params, image, "sh", "-c", "npm run build && exec npm run start -- --hostname 0.0.0.0"],
+                        env={**env, **docker_env}) as web:
                 try:
-                    wait_for(f"{web_url}/login", web)
-                    subprocess.run([*playwright, "--output", "test-results/docker", "auth.spec.ts", "-g",
-                                    "survives reload|logout clears|share one auth cookie"], cwd=WEB, env=env, check=True)
-                    subprocess.run([*playwright, "--output", "test-results/docker-admission", "commerce.spec.ts", "-g",
-                                    "chat keeps hostile text"], cwd=WEB, env=env, check=True)
-                    verify_ticket_browser(playwright, env, "test-results/docker-ticket")
-                    verify_handoff_browser(playwright, env, "test-results/docker-handoff")
+                    wait_for(f"{web_url}/login", web, timeout=180)
+                    if not overview:
+                        subprocess.run([*playwright, "--output", "test-results/docker", "--grep-invert",
+                                        f"{TICKET_BROWSER_CASE}|Phase 13"], cwd=WEB, env=env, check=True)
+                        verify_ticket_browser(playwright, env, "test-results/docker-ticket")
+                        verify_handoff_browser(playwright, env, "test-results/docker-handoff")
+                    verify_overview_browser(playwright, env, "test-results/docker")
                 finally:
                     subprocess.run(["docker", "stop", name], check=False)
                     web.wait(timeout=20)
@@ -358,24 +444,39 @@ def run_browser(docker_web, *, manual=False):
 
 
 @contextmanager
-def docker_api(api_dir):
+def docker_api(api_dir, *, port=None, browser_env=None):
     stack = os.environ["TEST_STACK_ID"]
     name = f"{stack}_api"
     image = f"{name}:verify"
     dsn = urlsplit(os.environ["TEST_DATABASE_URL"])
-    port = free_port()
+    port = port or free_port()
     container_env = {
         "DATABASE_URL": dsn._replace(netloc=f"{dsn.username}:{dsn.password}@supabase_db_{stack}:5432").geturl(),
         "SUPABASE_URL": f"http://supabase_kong_{stack}:8000",
         "SUPABASE_SERVICE_ROLE_KEY": os.environ["TEST_SUPABASE_SERVICE_ROLE_KEY"],
         "INGESTION_RECOVERY_INTERVAL_SECONDS": "3600",
+        "GEMINI_API_KEY": "",
+        "GEMINI_SHARED_BUDGET": "false",
     }
+    mounts, command = [], []
+    if browser_env:
+        container_env.update({
+            "TEST_STACK_ID": stack,
+            "E2E_BASE_URL": browser_env["E2E_BASE_URL"],
+            "E2E_OVERVIEW_FAILURE_FLAG": "/fixture-flags/overview-timeout",
+            "PYTHONPATH": "/app",
+        })
+        providers = Path(__file__).with_name("browser_providers.py")
+        flags = Path(browser_env["E2E_OVERVIEW_FAILURE_FLAG"]).parent
+        mounts = ["--mount", f"type=bind,source={providers},target=/browser_providers.py,readonly",
+                  "--mount", f"type=bind,source={flags},target=/fixture-flags,readonly"]
+        command = ["python", "-B", "/browser_providers.py"]
     subprocess.run(["docker", "build", "-t", image, str(api_dir)], check=True)
     try:
         params = [arg for key in container_env for arg in ("-e", key)]
         with server(["docker", "run", "--rm", "--name", name,
                      "--network", f"supabase_network_{stack}",
-                     "-p", f"127.0.0.1:{port}:8000", *params, image],
+                     "-p", f"127.0.0.1:{port}:8000", *params, *mounts, image, *command],
                     env=os.environ | container_env) as api:
             try:
                 wait_for(f"http://127.0.0.1:{port}/health/db", api)
@@ -769,6 +870,7 @@ if __name__ == "__main__":
     parser.add_argument("--phase11-financial-retention", action="store_true")
     parser.add_argument("--ticket-browser-worker", action="store_true")
     parser.add_argument("--phase13-manual", action="store_true")
+    parser.add_argument("--overview-browser", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
@@ -784,4 +886,4 @@ if __name__ == "__main__":
     elif args.ticket_browser_worker:
         asyncio.run(serve_browser_worker(), loop_factory=asyncio.SelectorEventLoop)
     else:
-        run_browser(args.docker_web, manual=args.phase13_manual)
+        run_browser(args.docker_web, manual=args.phase13_manual, overview=args.overview_browser)

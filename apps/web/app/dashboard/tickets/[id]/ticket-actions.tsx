@@ -10,6 +10,8 @@ import { normalizeAdminMessage, validAdminMessage } from "@/lib/admin-support";
 import { ApiError } from "@/lib/api";
 import { createClient } from "@/lib/supabase/browser";
 import type { Ticket } from "@/lib/commerce";
+import { ConfirmationDialog } from "../../confirmation-dialog";
+import { WorkspaceRefresh } from "../../refresh";
 
 const button = "rounded border px-3 py-1 disabled:opacity-50";
 const reasons = [
@@ -18,6 +20,11 @@ const reasons = [
   ["handoff_complete", "Human handoff complete"],
 ] as const;
 const messages = { reply: "Reply to customer", note: "Add internal note", clarify: "Request customer clarification" };
+const confirmationTitles = {
+  takeover: "Confirm takeover",
+  "return-to-ai": "Confirm return to AI",
+  resolved: "Confirm resolution",
+};
 type Mode = keyof typeof messages;
 type ReturnReason = typeof reasons[number][0];
 type Confirmation = { action: "takeover" | "return-to-ai" | "resolved"; marker: string; inputId: string | null };
@@ -28,7 +35,6 @@ export function TicketActions({ accountId, ticketId, state }: {
   const router = useRouter();
   const mutation = useAdminMutation(accountId);
   const base = `/admin/tickets/${ticketId}` as const;
-  const dialog = useRef<HTMLDialogElement>(null);
   const patchRequest = useRef<AbortController | null>(null);
   const [updating, setUpdating] = useState(false);
   const [patchNotice, setPatchNotice] = useState("");
@@ -59,7 +65,6 @@ export function TicketActions({ accountId, ticketId, state }: {
   function confirm(action: Confirmation["action"]) {
     if (!marker) return;
     setConfirmation({ action, marker, inputId: state?.return_to_ai.input_message_id ?? null });
-    dialog.current?.showModal();
   }
 
   async function patch(update: { status?: "resolved"; priority?: Ticket["priority"] }) {
@@ -77,8 +82,10 @@ export function TicketActions({ accountId, ticketId, state }: {
         setPriority(null);
         setPatchNotice("Ticket updated.");
       }
-    } catch {
-      if (!controller.signal.aborted) setPatchNotice("The update was not confirmed. Check the current ticket state.");
+    } catch (error) {
+      if (!controller.signal.aborted) setPatchNotice(error instanceof ApiError && (error.status === 401 || error.status === 403)
+        ? "The update was refused. Check your access and the current ticket state."
+        : "The update was not confirmed. Check the current ticket state.");
     } finally {
       if (patchRequest.current === controller) patchRequest.current = null;
       if (!controller.signal.aborted) {
@@ -91,7 +98,7 @@ export function TicketActions({ accountId, ticketId, state }: {
   return (
     <section className="space-y-3 rounded-xl border border-black/10 bg-white p-5">
       <h2 className="text-xl font-semibold">Ticket actions</h2>
-      <button className="underline" type="button" onClick={() => router.refresh()}>Refresh ticket</button>
+      <WorkspaceRefresh resource="the ticket" label="Refresh ticket" hasSnapshot={!!state} />
       {!state && <p role="alert">Handoff state is unavailable. Refresh to check current actions.</p>}
       {state && <>
         <div className="flex flex-wrap gap-2">
@@ -122,6 +129,7 @@ export function TicketActions({ accountId, ticketId, state }: {
           <button className={button} disabled={locked || !priority || priority === state.priority}>Save priority</button>
         </form>}
         {state.reply.can_message && marker && <>
+          <h3 className="font-semibold">Customer communication and private notes</h3>
           <div className="flex flex-wrap gap-2">
             {(["reply", "note", "clarify"] as const).map((mode) => (
               (mode !== "clarify" || state.reply.can_request_reply) && <button className={button} type="button" disabled={locked}
@@ -143,9 +151,10 @@ export function TicketActions({ accountId, ticketId, state }: {
             <label className="block">{draft.mode === "note" ? "Internal note (administrators only)" :
               draft.mode === "clarify" ? "Customer-visible clarification" : "Customer-visible reply"}
               <textarea required className="block w-full rounded border p-2" maxLength={3200} value={draft.content}
+                aria-describedby={draft.marker !== marker ? "ticket-draft-stale" : undefined}
                 onChange={(event) => setDraft({ ...draft, content: event.target.value })} />
             </label>
-            {draft.marker !== marker && <p role="alert">The ticket changed. Start this action again with the current state.</p>}
+            {draft.marker !== marker && <p id="ticket-draft-stale" role="alert">The ticket changed. Start this action again with the current state.</p>}
             <button className={button} type="submit" disabled={draft.marker !== marker || !validAdminMessage(draft.content) ||
               (draft.mode === "clarify" && !state.reply.can_request_reply)}>
               {draft.mode === "note" ? "Save internal note" : draft.mode === "clarify" ? "Send clarification request" : "Send customer reply"}
@@ -153,12 +162,17 @@ export function TicketActions({ accountId, ticketId, state }: {
           </form>}
         </>}
       </>}
-      {patchNotice && <p role="status">{patchNotice}</p>}
-      {mutation.notice && <p role="status">{mutation.notice}</p>}
+      <p role="status" className={!updating && !patchNotice ? "sr-only" : undefined}>
+        {updating ? "Updating the ticket…" : patchNotice}
+      </p>
+      <p role="status" className={!mutation.busy && !mutation.notice ? "sr-only" : undefined}>
+        {mutation.notice || (mutation.busy && "Submitting the ticket action…")}
+      </p>
       {mutation.pending && <button className={button} type="button" disabled={mutation.busy}
         onClick={mutation.retry}>Retry same request</button>}
-      <dialog ref={dialog} aria-labelledby="ticket-confirmation" className="m-auto w-[min(90vw,32rem)] rounded-xl bg-white p-5 backdrop:bg-black/50">
-        {confirmation && <form className="space-y-3" onSubmit={(event) => {
+      {confirmation && <ConfirmationDialog title={confirmationTitles[confirmation.action]}
+        confirmLabel={confirmationTitles[confirmation.action]} disabled={!canConfirm || locked}
+        onCancel={() => setConfirmation(null)} onSubmit={(event) => {
           event.preventDefault();
           if (!canConfirm || locked) return;
           if (confirmation.action === "resolved") {
@@ -170,16 +184,15 @@ export function TicketActions({ accountId, ticketId, state }: {
               expected_state: confirmation.marker, reason_code: reason, input_message_id: confirmation.inputId,
             });
           }
-          dialog.current?.close();
           setConfirmation(null);
         }}>
-          <h3 id="ticket-confirmation" className="text-xl font-semibold">{confirmation.action === "takeover" ?
-            "Confirm takeover" : confirmation.action === "return-to-ai" ? "Confirm return to AI" : "Confirm resolution"}</h3>
           {!canConfirm ? <p role="alert">The ticket changed. Close this dialog and review the current state.</p> :
-            confirmation.action === "takeover" ? <p>You will take ownership of this ticket. Taking over invalidates active AI work.</p> :
+            confirmation.action === "takeover" ? <p>You will take ownership. This invalidates existing AI work and prevents
+              automatic AI publication while the ticket is human-owned. An already dispatched provider call may continue.</p> :
               confirmation.action === "resolved" ? <p>Record that this ticket has been resolved?</p> : <>
-                <p>This starts a new nonfinancial investigation and processing generation. It does not resume an old financial workflow.
-                  Previous decisions and reservations stay unchanged.</p>
+                <p>Human ownership ends. A successful return queues one new generation for approved nonfinancial investigation,
+                  bound to the customer input below. Previous decisions and reservations stay intact; this does not authorize
+                  another financial decision.</p>
                 <p className="break-all">Authorized customer input: {confirmation.inputId}</p>
                 <label className="grid gap-1">Return reason
                   <select className="rounded border p-1" value={reason} onChange={(event) => setReason(event.target.value as ReturnReason)}>
@@ -187,15 +200,7 @@ export function TicketActions({ accountId, ticketId, state }: {
                   </select>
                 </label>
               </>}
-          <div className="flex flex-wrap gap-2">
-            <button className={button} type="button" onClick={() => dialog.current?.close()}>Cancel</button>
-            <button className={button} type="submit" disabled={!canConfirm || locked}>
-              {confirmation.action === "takeover" ? "Confirm takeover" :
-                confirmation.action === "return-to-ai" ? "Confirm return to AI" : "Confirm resolution"}
-            </button>
-          </div>
-        </form>}
-      </dialog>
+      </ConfirmationDialog>}
     </section>
   );
 }
