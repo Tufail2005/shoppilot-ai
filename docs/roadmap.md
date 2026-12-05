@@ -123,17 +123,11 @@ Completed:
 - Phase 12 — Multi-step workflows and durable automated ticket processing (complete).
 - Phase 13 — Human-in-the-Loop (complete). Parts 1–6 are implemented and automated release verification passed; manual acceptance remains pending.
 - Phase 14 — Guardrails (Parts 1–6 implemented; automated verification and focused live confirmation passed). Checkpointed on `main`; manual acceptance remains pending.
-- Phase 16 — Administrator workspace (Parts 1–3 implemented). Consolidated operator acceptance passed 2026-12-03; the reviewed Git checkpoint is not yet created.
+- Phase 16 — Administrator workspace (complete). Consolidated operator acceptance passed 2026-12-03; checkpoint `68c86b51e87529bf64b159511cbd4de7083a5a64`.
 
 ## Current target:
 
-Phase 16 — reviewed Git checkpoint. Operator acceptance is recorded; Phase 17 has not started.
-
-
-## Next target:
-
-Phase 17 — Analytics (requires separate scope approval after the Phase 16 checkpoint)
-
+Phase 18 — Deployment (requires separate scope approval).
 
 ## Outstanding acceptance and deferred work
 
@@ -167,8 +161,8 @@ Deferred to later phases:
   fulfilment, reservation-release or remedy writers are not implemented.
 - The provider-backed ticket worker remains disabled until an independent
   provider allocation is verified. Verified production finance stays disabled.
-- Analytics remains Phase 17 work; live evaluation remains deferred as recorded
-  under Phase 15.
+- Phase 17 historical analytics is deferred. Live evaluation remains deferred
+  as recorded under Phase 15.
 
 ### Verification summary by phase
 
@@ -1627,26 +1621,13 @@ The worker is a backend component, not a human role. The earlier employee chat
 and `/agent/*` concepts and administrator user, tool-run and conversation
 browsers are outside this sequence and require separate scope approval.
 
-## Phase 17 — Analytics
+## Phase 17 — Deferred
 
-Prerequisites: complete the Phase 16 release gates, record operator acceptance
-and the reviewed checkpoint, then approve analytics scope separately. Operational
-snapshots do not establish historical analytics semantics. Existing live-quality
-and semantic-review limitations remain recorded under Phase 15.
+Historical analytics passed functional and security verification but did not
+meet mixed-workload performance gates. The implementation, tests and recorded
+benchmark evidence are archived on `feature/phase-17-analytics`.
 
-17.1 Write aggregate SQL views: conversations/day, resolution vs escalation rate, avg turns
-
-17.2 Track tool usage: calls, failure rate, avg latency (from tool_runs)
-
-17.3 Track RAG quality: citation rate, thumbs-up ratio (from feedback)
-
-17.4 Security events count from audit_logs
-
-17.5 Build /admin/analytics dashboard with charts (Recharts): usage, escalations, tool health, feedback
-
-17.6 Optional: LangSmith tracing toggle via env var
-
-## Phase 18 — Production
+## Phase 18 — Deployment
 
 18.1 Backend tests: pytest for endpoints, tools, guardrails (aim for critical-path coverage)
 
