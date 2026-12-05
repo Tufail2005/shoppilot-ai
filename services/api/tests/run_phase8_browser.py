@@ -348,14 +348,77 @@ def verify_overview_browser(playwright, env, output):
             fixtures.cleanup()
 
 
-def run_browser(docker_web, *, manual=False, overview=False):
+def verify_analytics_browser(playwright, env, output):
+    from datetime import timedelta
+    from tests.test_admin_analytics import status, ticket
+
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        at = conn.execute(
+            "select date_trunc('day', now() at time zone 'UTC') at time zone 'UTC' - interval '1 day'"
+        ).fetchone()[0]
+        target = ticket(conn, at)
+        try:
+            status(conn, target, at + timedelta(hours=1), "in_progress", "resolved")
+            fixture = {"date": at.date().isoformat()}
+            run_env = env | {"E2E_ANALYTICS_FIXTURE": json.dumps(fixture)}
+            # The cooldown is database-wide, so each browser case starts clean.
+            for index, case in enumerate((
+                "renders persisted analytics",
+                "supersedes obsolete date requests",
+                "does not disclose a delayed response",
+                "reduced-motion loading state",
+                "reports cooldown and request failures",
+            )):
+                conn.execute(
+                    "delete from shoppilot_guardrail.request_windows where operation='admin_analytics'"
+                )
+                subprocess.run([*playwright, "--output", f"{output}-analytics-{index}", "--grep", case,
+                                "admin-analytics.spec.ts"], cwd=WEB, env=run_env, check=True)
+        finally:
+            conn.execute("delete from shoppilot_guardrail.request_windows where operation='admin_analytics'")
+            conn.execute("delete from public.audit_logs where metadata->>'ticket_id'=%s", (str(target),))
+            conn.execute("delete from public.tickets where id=%s", (target,))
+
+
+def manual_analytics(env):
+    from datetime import timedelta
+    from tests.test_admin_analytics import seed_feedback_tool_example, seed_resolution_example
+
+    password = getpass("Choose a temporary disposable fixture password: ")
+    admin = create_user(role="admin", password=password)
+    second = create_user(role="admin", password=password)
+    customer = create_user(password=password)
+    with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
+        at = conn.execute("select date_trunc('day', now(), 'UTC') - interval '7 days'").fetchone()[0]
+        with conn.transaction():
+            seed_resolution_example(conn, at)
+            rated = seed_feedback_tool_example(conn, at, customer.id)
+        start, through = at.date(), (at + timedelta(days=1)).date()
+        url = f"{env['E2E_BASE_URL']}/dashboard/analytics"
+        print(f"Analytics: {url}\nAdministrators: {admin.email}, {second.email}; use your chosen password.\n"
+              f"1. Last 7 days, including fixture dates {start} and {through}: four first recorded, five resolution "
+              "events, median 10800 seconds, p90 16920 seconds. Select Last 1 day, then restore Last 7 days.\n"
+              "2. Last 7 days: AI-only 1, human-involved 2, unknown 1; coverage 75%, one proposal and one rejection.\n"
+              "3. Last 7 days: 3/5 rated, 2/3 positive; tool success 3/5 and p95 48 ms. "
+              "Verify provider unavailable. Press Enter here to replace one positive rating, then refresh.",
+              flush=True)
+        input()
+        feedback = httpx.post(f"{env['API_URL']}/messages/{rated}/feedback", json={"rating": -1},
+                              headers=user_headers(customer.access_token), timeout=10)
+        assert feedback.status_code == 200, feedback.status_code
+        print("Refresh: 3/5 rated and 1/3 positive. Sign out and sign in as the second administrator during a refresh; "
+              "verify the old view clears. Press Enter to tear down this disposable stack.", flush=True)
+        input()
+
+
+def run_browser(docker_web, *, manual=False, overview=False, analytics_manual=False, analytics=False):
     _require_isolated_stack()
     assert_empty_rag_corpus()
     with tempfile.TemporaryDirectory(prefix="phase16-browser-") as folder:
-        _run_browser(docker_web, manual, overview, folder)
+        _run_browser(docker_web, manual, overview, folder, analytics_manual, analytics)
 
 
-def _run_browser(docker_web, manual, overview, folder):
+def _run_browser(docker_web, manual, overview, folder, analytics_manual=False, analytics=False):
     env = os.environ.copy()
     web_port, api_port = free_port(), free_port()
     while api_port == web_port:
@@ -399,11 +462,16 @@ def _run_browser(docker_web, manual, overview, folder):
             with server([*next_cli, "start", "--hostname", "127.0.0.1",
                          "--port", str(web_port)], cwd=WEB, env=web_env) as web:
                 wait_for(f"{web_url}/login", web)
+                if analytics_manual:
+                    manual_analytics(env)
+                    return
                 if manual:
                     manual_phase16(env, folder)
                     return
-                if overview:
-                    verify_overview_browser(playwright, env, "test-results/host")
+                if overview or analytics:
+                    if overview:
+                        verify_overview_browser(playwright, env, "test-results/host")
+                    verify_analytics_browser(playwright, env, "test-results/host")
                     return
                 subprocess.run([*playwright, "--output", "test-results/host", "--grep-invert", f"{TICKET_BROWSER_CASE}|Phase 13"],
                                cwd=WEB, env=env, check=True)
@@ -436,6 +504,7 @@ def _run_browser(docker_web, manual, overview, folder):
                         verify_ticket_browser(playwright, env, "test-results/docker-ticket")
                         verify_handoff_browser(playwright, env, "test-results/docker-handoff")
                     verify_overview_browser(playwright, env, "test-results/docker")
+                    verify_analytics_browser(playwright, env, "test-results/docker")
                 finally:
                     subprocess.run(["docker", "stop", name], check=False)
                     web.wait(timeout=20)
@@ -870,7 +939,9 @@ if __name__ == "__main__":
     parser.add_argument("--phase11-financial-retention", action="store_true")
     parser.add_argument("--ticket-browser-worker", action="store_true")
     parser.add_argument("--phase13-manual", action="store_true")
+    parser.add_argument("--phase17-manual", action="store_true")
     parser.add_argument("--overview-browser", action="store_true")
+    parser.add_argument("--analytics-browser", action="store_true")
     args = parser.parse_args()
     if args.api:
         serve_api(args.api)
@@ -886,4 +957,5 @@ if __name__ == "__main__":
     elif args.ticket_browser_worker:
         asyncio.run(serve_browser_worker(), loop_factory=asyncio.SelectorEventLoop)
     else:
-        run_browser(args.docker_web, manual=args.phase13_manual, overview=args.overview_browser)
+        run_browser(args.docker_web, manual=args.phase13_manual, overview=args.overview_browser,
+                    analytics_manual=args.phase17_manual, analytics=args.analytics_browser)

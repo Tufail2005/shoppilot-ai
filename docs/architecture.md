@@ -8,7 +8,9 @@ evaluation infrastructure is implemented and verified offline; live quality
 acceptance and independent semantic review remain open. Phase 16 administrator
 workspaces are implemented; consolidated operator acceptance was recorded on
 2026-12-03, its nonfinancial execution restriction retains automated evidence
-only, and the reviewed checkpoint is pending.
+only, and the reviewed checkpoint is `68c86b51e87529bf64b159511cbd4de7083a5a64`.
+Phase 17 historical analytics is deferred and is outside the Phase 16 release
+baseline.
 
 This document defines the implemented and target architecture. Features
 scheduled for future roadmap phases must not be assumed to exist or be
@@ -1165,6 +1167,196 @@ Do not rely on request-scoped background tasks for durable ticket execution.
 Customer replies arriving during active execution must not be lost.
 
 A completed job does not necessarily mean the ticket is resolved.
+
+### Historical administrator analytics (Phase 17)
+
+**Deferred; release criteria were not met.** Functional and security verification
+passed, including the focused checks after workload isolation. Isolated reads
+passed, but repeated mixed-workload trials failed to protect concurrent writes.
+The implementation is designated for `feature/phase-17-analytics`; the
+successful and unsuccessful benchmark evidence is recorded in the
+[roadmap](roadmap.md#phase-17--analytics). The design below describes the
+archived implementation. A future design could reduce foreground query cost
+with asynchronous pre-aggregation or isolate report execution on dedicated
+analytics resources.
+
+`GET /admin/analytics` returns aggregate historical measurements for
+`/dashboard/analytics`. Overview and AI Operations retain current backlog,
+review, queue and budget observations. Offline evaluation remains in the
+versioned Phase 15 evaluator. Citation presence, recorded execution success
+and ticket outcomes do not establish production model accuracy.
+
+Analytics uses one bounded SQL snapshot with a database statement clock and
+UTC calendar dates. The 1-, 7-, and 30-day presets end at the start of the
+current UTC day; 30 days is the default. There is no historical backfill or
+new recording pipeline. Legacy or privileged direct writes can lack
+authoritative status history; audit `created_at` is recorded time and can
+reflect transaction start. An unresolved or unaudited current status is not
+historical evidence. A known incomplete source has explicit coverage
+metadata and an empty observed population is distinct from an unavailable
+source.
+
+Reads are computed on demand by a private `postgres`-owned function over the
+authoritative Phase 16 source tables. The transactional
+`shoppilot_analytics` projection was rejected after its synchronous
+maintenance missed the write-throughput gate. The additive migration installs
+read and admission routines and indexes on existing tables. No persistent
+database had applied a Phase 17 migration, so no cleanup statement was needed.
+No report rows are stored, so source
+correction, deletion and truncation are reflected on the next read without
+reconciliation. The function's 10-second statement timeout bounds execution.
+Representative measurements and failed trials are recorded in the roadmap.
+The function returns aggregates only and never message bodies, notes, customer
+identities, emails, money or claim tokens.
+
+Admission is database-wide and load-aware. The 30-second cooldown is shared
+through the Phase 14 window ledger, and the same routine refuses to start an
+aggregate while three or more other client backends in the database are active.
+The signal is PostgreSQL's own activity view, so every API process and
+administrator shares it without a new table, counter or background worker. A
+deferred start consumes no cooldown and returns `503` with a short
+`Retry-After`; the caller retries explicitly. Load that rises after the
+aggregate has started cannot be pre-empted, so the existing 10-second statement
+timeout and 15-second API deadline bound it, customer requests keep their own
+Phase 14 admission and pool limits, and the aggregate holds no customer lease.
+The measured trade-off and the rejected alternatives are recorded in the
+roadmap.
+
+#### Database inventory in the archived implementation
+
+The Phase 16 checkpoint has 30 migrations and 34 RLS-enabled application
+tables: 14 in `public`, eight in `shoppilot_ticket`, seven in
+`shoppilot_guardrail`, and five in `shoppilot_checkpoint`. Part 1 adds
+`20261203150000_phase_17_admin_analytics.sql`; Part 2.1 replaces the function body in
+`20261204150000_phase_17_analytics_presets.sql`; Part 3.1 adds
+`20261205100000_phase_17_workload_isolation.sql`, for **33 migrations and the
+same 34 application tables**. None creates an analytics table, background
+worker, maintenance trigger or scheduled job.
+The two earlier unreleased Phase 17 migrations were replaced before release;
+the rejected implementation is retained only in the local recovery archive and
+the roadmap evidence. No persistent database had applied a Phase 17 migration:
+the linked production history had no Phase 17 version and no analytics schema,
+and the local development history was stale and was not modified. The
+replacement migration therefore contains no schema cleanup and remains purely
+additive.
+
+The migration installs these ordinary indexes on existing Phase 16 relations:
+
+- Authoritative history: `escalation_decisions_ticket`,
+  `ticket_operations_ticket`, `audit_ticket_action`.
+- Direct range reads: `messages_analytics`, `conversations_analytics`,
+  `escalations_analytics`, `tool_runs_analytics`, `tool_runs_ticket_analytics`,
+  `audit_superseded`, `jobs_created`, `jobs_started`.
+
+It adds no source immutability constraint and no trigger. The read function
+can use the `audit_ticket_action` expression index for ticket-scoped audit
+evidence. It restricts earlier receipts to relevant ticket identities and
+canonicalizes range and earlier receipts together, grouping once per job.
+Attribution joins creation, lifecycle, operations and decision evidence only
+for tickets with an in-range first resolution. These lookups keep lifetime
+history through the first resolution.
+
+#### Consistency and disclosure
+
+Every metric is derived from committed source rows in one bounded snapshot.
+The first recorded resolution is the earliest eligible administrator or AI
+publication event across all retained history; the selected range only filters
+which first resolutions are reported. Ticket-scoped audit, operation and
+decision probes are bounded by their indexes. Source correction, deletion and
+`TRUNCATE` are visible on the next read because nothing is cached.
+
+Publication evidence is canonical: a `ticket.ai_outcome` audit is eligible
+only when its ticket, succeeded job and public AI message all exist and the
+terminal outcome matches. Repeated audits for one job are one publication at
+the earliest recorded instant, and a duplicate receipt inside a later range
+does not move an earlier publication. Administrator transitions require the
+recorded `ticket.updated` status shape and matching ticket identity.
+
+The `postgres`-owned `STABLE SECURITY DEFINER` function
+`shoppilot_ticket.admin_analytics(uuid, integer, date, date)` fixes an empty
+search path and UTC timezone, uses static qualified SQL, requires a supported
+preset with both date arguments null, rechecks current
+active administrator status, and admits one aggregate per database using
+nonblocking advisory try-lock `(1717, 1)`. A concurrent aggregate fails fast
+with `55P03`, which the router maps to `503` with `Retry-After`. Only
+`shoppilot_api` receives runtime EXECUTE. No table, schema, public-client or
+worker grants are added. FastAPI binds the verified JWT subject, validates and
+serializes the closed response, then rechecks role/account in a fresh statement
+before disclosing it. This catches revocations committed during aggregation
+without locking account rows across the read. Revocations after the final check
+cannot retract already disclosed data.
+
+The read function uses a fresh custom plan, discourages nested loops after
+profiling showed large cardinality underestimates, and retains 32 MiB
+`work_mem` per eligible execution node. The advisory lock limits
+concurrent analytics calls, not memory use across nodes within a call. No
+cluster-wide planner or memory settings change. The 32 MiB setting replaced the
+earlier 16 MiB one after the 30-day aggregate's sorts spilled about 11 MiB per
+run; the measured setting removes that spill and lowers SQL p95 on the reference
+corpus.
+
+#### Admission and cooldown
+
+The database-wide analytics cooldown reuses the Phase 14 admission ledger
+(`shoppilot_guardrail.request_windows`) with a fixed sentinel actor and the new
+`admin_analytics` request class; it adds no dedicated analytics table. The
+`postgres`-owned `admit_analytics(uuid)` routine validates the current active
+administrator, refuses to start while three or more other client backends in the
+database are active, serializes a short check-and-set with advisory lock
+`(1717, 3)`, and returns `-2` for a busy database, `-1` for a non-administrator,
+`0` when admitted, or the remaining whole seconds when a window is active. The
+busy check reads `pg_stat_activity`, so every API process and administrator sees
+the same signal without a new table or counter, and a busy rejection starts no
+window and runs no aggregate. An admitted call inserts one 30-second
+window for the sentinel actor, so every administrator and API process shares
+one database-wide cooldown.
+
+FastAPI commits the admission in its own short transaction before running the
+read-only aggregate on the same pooled connection. A report is admitted only
+after an explicit Generate report or Refresh; page entry and date selection do
+not query. Refresh and Generate are subject to the same window and return `429`
+with `Retry-After`; the rejected request does not execute the aggregate. A busy
+database returns `503` with a short `Retry-After` before the window is checked;
+the caller retries explicitly and no polling occurs. A
+failed or cancelled aggregate still consumes the window because admission
+committed first. After the 30-second window expires the next request is
+admitted.
+Admission uses a 2-second statement timeout; the aggregate uses a 10-second
+statement timeout, a 400 ms pool checkout and a 15-second application deadline,
+while the browser waits at most 20 seconds. A 30-date range and a 128 KiB
+serialized response are the hard maxima.
+
+High-volume worker lifecycle events use ordinary counts; only terminal
+failure and cancellation records enter the exact distinct-identity aggregate.
+Chat links use the existing composite message foreign key and the reply-target
+role trigger, which enforces a same-conversation user target and prevents that
+target's role from changing. Unlinked legacy replies still count for feedback
+eligibility and do not count as completed turns. Tool outcomes and latency
+are computed from one classified population; the exact median and p95 share
+one ordered-set aggregate.
+
+Administrator transitions require the recorded `ticket.updated` status shape
+and matching ticket identity. AI outcomes require `ticket.ai_outcome` with
+the committed ticket, job and public AI-message identities and matching
+terminal outcome. Review and handoff histories use committed receipts;
+supersession is a system action, and receipt replay is not a second human
+action. For first recorded resolution attribution, any supported prior human
+intervention proves involvement. AI-only requires affirmative audited creation
+and linked initial-job provenance and no unresolved evidence of earlier
+intervention or ambiguous ordering. Missing history stays unknown. Provider
+admission counters and permits are current quota state; they do not retain
+historical calls, transport attempts, errors, token totals or latency. There
+is no unified historical security-event ledger.
+
+#### Release limitation
+
+On-demand reporting shares database resources with customer and worker
+operations. The single-aggregate lock and global cooldown bound admission.
+They do not guarantee the paired write-throughput and latency budgets.
+The isolated reads met their budgets; paired write throughput missed its gate
+in both arm orders. Lock sampling also could not verify the 50 ms gate in
+some runs. This remains a release blocker. See the
+[Part 3 verification record](roadmap.md#part-3--final-regression-and-release-acceptance).
 
 ## AI Agent Architecture
 

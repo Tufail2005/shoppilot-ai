@@ -1,5 +1,186 @@
 # ShopPilot AI API
 
+## Historical administrator analytics (Phase 17)
+
+Phase 16 base: `68c86b51e87529bf64b159511cbd4de7083a5a64`. Phase 17 adds:
+
+- `20261203150000_phase_17_admin_analytics.sql` adds ordinary indexes on
+  existing Phase 16 relations, the `admin_analytics` admission class,
+  `shoppilot_guardrail.admit_analytics(uuid)` and the restricted
+  `shoppilot_ticket.admin_analytics(uuid, integer, date, date)` function.
+- `20261204150000_phase_17_analytics_presets.sql` replaces the aggregate
+  in place, keeps its signature and ACL, and requires both date arguments to
+  be null. It adds no indexes.
+- `20261205100000_phase_17_workload_isolation.sql` extends
+  `shoppilot_guardrail.admit_analytics(uuid)` with a database-wide busy check
+  over the server's own activity view. It adds no table, index or routine.
+
+It creates no analytics schema or table, no maintenance trigger, no background
+worker and no scheduled refresher. Expected inventory is 33 migrations and the
+same 34 RLS-enabled application tables as Phase 16. The two earlier unreleased
+projection migrations were replaced before release; that rejected
+implementation exists only in the local recovery archive and the roadmap
+evidence. See the
+[architecture](../../docs/architecture.md#historical-administrator-analytics-phase-17).
+
+`GET /admin/analytics` accepts `range=1d|7d|30d` (default `30d`). PostgreSQL
+derives the completed UTC dates with an inclusive start and an exclusive end
+at the start of the current UTC day. The retained partial-day response flags
+are always false.
+
+The typed response includes ticket counts, attribution and elapsed time,
+escalation and human actions, worker history, chat activity and current
+feedback, daily buckets, recorded tools, and source coverage. Unknown keys,
+duplicate keys and invalid ranges return `422`. Invalid bearer returns `401`;
+current access denial returns `403`. An active 30-second cooldown returns `429`
+with `Retry-After` and does not execute the aggregate. A database already
+executing three or more other client backends returns `503` with `Retry-After`
+without starting the cooldown or the aggregate; so does another aggregate
+already running on the database, or an unavailable database. An exhausted
+SQL or API deadline returns `504`. Unexpected SQL or response errors return a
+sanitized `500`. Success and error responses use `Cache-Control: private,
+no-store`. The analytics database checkout is bounded to 400 ms, admission SQL
+to 2 s, aggregate SQL to 10 s, the API request to 15 s and the browser request
+to 20 s. The function fails fast when its per-database aggregate lock is taken.
+The response is limited to 30 dates, 14 tool groups and 128 KiB of compact JSON.
+
+| Metric | Population and denominator |
+| --- | --- |
+| Tickets | Creations by ticket `created_at`. Recorded resolution `in_progress → resolved`, reopen `resolved → open`, and close `resolved → closed` by audit time. First recorded resolution counts a ticket once across retained evidence before applying the range. There is no same-period creation/resolution rate. |
+| Elapsed resolution time | First recorded resolution audit time minus ticket creation, in seconds; calendar elapsed time includes customer waiting. PostgreSQL `percentile_cont` median and p90 over qualifying tickets, with exclusions for invalid/missing creation or evidence of earlier unrecorded resolution. |
+| Attribution | Lifetime up to first recorded resolution. AI-only, human-involved and unknown each use all first recorded resolutions as the denominator. Coverage is `(AI-only + human-involved) / total`. Unknown ordering or inadequate autonomous provenance stays unknown. |
+| Escalation and human history | Ticket-linked proposal count and distinct ticket count in range. Decision receipt outcomes are approved, rejected or acknowledged. Supersession is separate. Latency is decision receipt time minus proposal creation for valid samples. Human activity counts takeover, public reply, return, decision and administrator resolution identities; internal notes and replay are excluded. |
+| Worker | Retained jobs created and first claimed by their own timestamps; terminal results, claim events, retries scheduled and lease-expiry recovery by recorded audit time. A job success can end in resolution, clarification or escalation. A claim is not measured processing time. |
+| Chat and citations | Retained conversation creations; completed turn is a stored same-conversation assistant reply to a user message, bucketed by reply time. Average is turns divided by distinct conversations with a completed turn; citation presence is linked replies with a nonempty citation array divided by linked replies. Range averages and distinct counts are computed directly. |
+| Chat feedback | Current ratings on assistant messages created in the interval. Rated = positive + negative, positive share = positive/rated, rating coverage = rated/eligible assistant messages. A replacement changes the existing cohort; it is not a new historical vote. |
+| Tool records | Named chat, confirmation and ticket-investigation groups with terminal writer-compatible outcomes only. Recorded execution-success share uses `ok`, `empty`, `incomplete`, `created`, `replayed` over eligible recordings; operational issue share uses `unavailable` and `timeout`. Denial is a separate outcome. Valid recorded latency gives sample size, mean, median and p95 in milliseconds. Investigation uses the intersection with the preceding 720 hours, and is unavailable outside it. Scope totals are not pooled across different windows. |
+
+Percentiles and ratios are null with no qualifying sample or denominator.
+Provider history and unified security-event counts are unavailable. Finance
+analytics and production AI quality scores are outside this response.
+
+### Verification, deployment and rollback
+
+From the repository root, with cached dependencies and free offsets:
+
+```powershell
+$env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp\opencode'
+$env:TMP = $env:TEMP
+$runner = '.\services\api\tests\Invoke-Phase610Tests.ps1'
+& $runner -Mode Fresh -Offline -PortOffset 4981
+& $runner -Mode Phase17Upgrade -Offline -PortOffset 4982
+& $runner -Mode Phase17Rollback -Offline -PortOffset 4983
+& $runner -Mode Targeted -Offline -PortOffset 4984 -TestPath @('tests/test_admin_analytics.py')
+& $runner -Mode Targeted -Offline -PortOffset 4985 -TestPath @(
+    '-x',
+    'tests/phase17_analytics_performance.py::test_profile',
+    'tests/phase17_analytics_performance.py::test_paired_mixed_workload'
+)
+& $runner -Mode Browser -AnalyticsBrowser -Offline -PortOffset 4989
+& $runner -Mode Verify -Offline -PortOffset 4986
+& $runner -Mode Browser -DockerWeb -Offline -PortOffset 5190
+& $runner -Mode DockerApi -Offline -PortOffset 5091
+```
+
+Run the mixed benchmark in both arm orders on an otherwise idle host. To
+reverse the order, set `$env:PHASE17_MIXED_ORDER = 'mixed-first'` before
+repeating the performance command, then remove that environment variable.
+
+Run the frozen Phase 15 evaluation separately:
+
+```powershell
+$artifact = Join-Path $env:TEMP ("phase17-frozen-" + [guid]::NewGuid())
+Push-Location .\services\api
+try {
+    .\.venv\Scripts\python.exe -B -m tests.phase16_frozen_eval --artifact-dir $artifact --port-offset 4192
+} finally {
+    Pop-Location
+}
+```
+
+The migration commands target run-owned stacks. For a reviewed deployment,
+apply both Phase 17 migrations in order before starting the Phase 17 API and
+web. No readiness gate or backfill is required. To roll back, re-run the exact
+Phase 16 binaries with the routines and indexes retained; run the reactivation check on that populated
+schema. No historical record is deleted. Any rollback farther to Phase 15
+still requires public traffic isolation and worker shutdown.
+
+### Cooldown operations
+
+The cooldown is one sentinel row in `shoppilot_guardrail.request_windows`; there
+is no projection to rebuild or disable. An active row expires 30 seconds after
+admission. Wait for expiry, or have an operator remove only the analytics rows:
+
+```sql
+delete from shoppilot_guardrail.request_windows
+where operation = 'admin_analytics';
+```
+
+The aggregate advisory lock `(1717, 1)` is transaction-scoped, so an ordinary
+failure, cancellation or connection loss releases it. Check for a long-running
+aggregate with `pg_stat_activity` before deleting admission state. Admission
+commits before the aggregate, so a failed or cancelled accepted execution still
+consumes its window; a rejected request never modifies the ledger. The read is
+`postgres`-owned with runtime EXECUTE only for `shoppilot_api`; no table or
+schema is granted to clients or workers.
+
+**Release gate.** The on-demand aggregate must pass the representative
+disposable benchmark at 1, 7 and 30 days over at least 20 measured
+executions per range, with SQL p95 at or below 5,000 ms and authenticated HTTP
+p95 at or below 15,000 ms. The checkout
+400 ms, browser 20 s and 128 KiB response limits still apply. The benchmark
+records every attempt after one warm-up per transport and range, using normal
+autovacuum. Run it without another verification stack on the same host. The
+mixed workload runs after the read gate and pairs customer reads with
+committed ticket creation and worker publication under the 30-day report.
+It uses seeded retrieval and a controlled worker classifier without calling Gemini.
+The paired workload must retain at least 90% write
+throughput, added write p95 at most 10 ms and p99 at most 25 ms, the existing
+customer/worker latency rule, lock-wait p95 at most 50 ms, no lost or duplicate
+acknowledged writes, no deadlocks and no unexpected timeouts. Phase 17 is not
+complete until Part 3 records the remaining release and manual acceptance. See
+the [Phase 17 verification record](../../docs/roadmap.md#phase-17--analytics).
+
+**Part 3 result.** The fresh 32-migration replay, populated upgrade, Phase 16
+rollback with reactivation, full backend and security suites, frontend checks,
+host and Docker Playwright, Docker API smoke, frozen Phase 15 evaluation, and
+isolated read gate passed.
+The paired mixed workload did not reproduce: write throughput was 69.4%, 73.0%
+and 84.8% of the paired control in three of four runs (105.2% in the run that
+still had the overlap bug), and the lock-sampling gap exceeded 50 ms in three
+runs although no lock wait was observed.
+Phase 17 release acceptance is blocked on this gate, and manual acceptance
+remains pending. See the
+[Part 3 record](../../docs/roadmap.md#part-3--final-regression-and-release-acceptance).
+
+**Manual acceptance is pending developer confirmation.** After the automated
+release gates pass, run from the repository root:
+
+```powershell
+$env:TEMP = Join-Path $env:LOCALAPPDATA 'Temp\opencode'
+$env:TMP = $env:TEMP
+& .\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase17Manual -Offline -PortOffset 4987
+```
+
+`Phase17Manual` prints the local Analytics URL, two administrator logins,
+fixture dates and expected results. Choose a temporary password when
+prompted. Page entry and date selection never query; each report needs an
+explicit Generate report or Refresh. Wait for the 30-second global cooldown
+between reports, including across accounts. The workflows are:
+
+1. Generate **Last 7 days** with the fixture (four first recorded resolutions,
+   five recorded resolution events, median 10,800 s, p90 16,920 s). Select **Last 1 day** and
+   confirm the old report disappears; generate again and check that the
+   metrics, dates and charts update together.
+2. Restore **Last 7 days** and check AI-only 1, human-involved 2, unknown 1,
+   75% coverage, one escalation proposal and one rejection.
+3. On the historical dates verify rating coverage 3/5, positive 2/3, tool
+   execution success 3/5 and p95 48 ms, and historical provider unavailable.
+   Press Enter in the runner to replace one rating through the real feedback
+   API; refresh to see positive 1/3 with coverage unchanged. Switch to the
+   second administrator during a refresh and verify the prior view clears.
+   Press Enter in the runner when finished to tear down the stack.
+
 ## Administrator overview (Phase 16 Part 1)
 
 `GET /admin/overview` accepts the existing administrator bearer. It has no

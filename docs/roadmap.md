@@ -123,17 +123,12 @@ Completed:
 - Phase 12 — Multi-step workflows and durable automated ticket processing (complete).
 - Phase 13 — Human-in-the-Loop (complete). Parts 1–6 are implemented and automated release verification passed; manual acceptance remains pending.
 - Phase 14 — Guardrails (Parts 1–6 implemented; automated verification and focused live confirmation passed). Checkpointed on `main`; manual acceptance remains pending.
-- Phase 16 — Administrator workspace (Parts 1–3 implemented). Consolidated operator acceptance passed 2026-12-03; the reviewed Git checkpoint is not yet created.
+- Phase 16 — Administrator workspace, Knowledge Base lifecycle, and HITL workflows (complete). Automated verification passed; operator acceptance is recorded.
+- Phase 17 — Historical analytics (deferred; mixed-workload performance failed).
 
 ## Current target:
 
-Phase 16 — reviewed Git checkpoint. Operator acceptance is recorded; Phase 17 has not started.
-
-
-## Next target:
-
-Phase 17 — Analytics (requires separate scope approval after the Phase 16 checkpoint)
-
+Phase 18 — Deployment (requires separate scope approval).
 
 ## Outstanding acceptance and deferred work
 
@@ -167,8 +162,8 @@ Deferred to later phases:
   fulfilment, reservation-release or remedy writers are not implemented.
 - The provider-backed ticket worker remains disabled until an independent
   provider allocation is verified. Verified production finance stays disabled.
-- Analytics remains Phase 17 work; live evaluation remains deferred as recorded
-  under Phase 15.
+- Historical analytics is deferred. Live evaluation remains deferred as
+  recorded under Phase 15.
 
 ### Verification summary by phase
 
@@ -1629,24 +1624,1012 @@ browsers are outside this sequence and require separate scope approval.
 
 ## Phase 17 — Analytics
 
+**Deferred.** Functionality and security verification passed in Part 3, and
+Part 3.1 passed focused analytics and workload-isolation checks. Isolated reads
+passed, but repeated mixed-workload trials failed the write-throughput gate;
+the final two trials achieved 70.4% and 74.8% of control against a 90% minimum.
+Manual operator acceptance was not performed. Phase 17 is incomplete and will
+not ship on `main`.
+
+The implementation, migrations, tests, runbooks and complete recorded history
+of successful and unsuccessful benchmarks are designated for
+`feature/phase-17-analytics`. The raw local evidence is preserved separately from
+Git under `.phase17-archive/benchmark-evidence/`; the earlier recovery snapshot
+remains intact. Optimization is stopped. A future, separately scoped design may
+use asynchronous pre-aggregation or dedicated analytics resources and must
+meet the mixed-workload gates before release.
+
 Prerequisites: complete the Phase 16 release gates, record operator acceptance
 and the reviewed checkpoint, then approve analytics scope separately. Operational
 snapshots do not establish historical analytics semantics. Existing live-quality
 and semantic-review limitations remain recorded under Phase 15.
 
-17.1 Write aggregate SQL views: conversations/day, resolution vs escalation rate, avg turns
+Verified Phase 16 checkpoint: `68c86b51e87529bf64b159511cbd4de7083a5a64`
+(parent `4c1b3c6ba805118c6c207bc8158a0b91782c27bb`, 57 changed paths,
+30 migrations). Prior Phase 16 evidence and limitations remain as recorded.
 
-17.2 Track tool usage: calls, failure rate, avg latency (from tool_runs)
+17.1 Bounded on-demand aggregate for historical support and chat, including
+conversation creations and average completed turns. Resolution and escalation
+have independent populations; no misleading same-period rate.
 
-17.3 Track RAG quality: citation rate, thumbs-up ratio (from feedback)
+17.2 Recorded tool execution and separate outcomes, with mean, median and p95
+latency. Provider transport history is unavailable.
 
-17.4 Security events count from audit_logs
+17.3 Citation presence and current thumbs feedback on assistant-message
+cohorts. Phase 15 controlled-provider quality remains in the evaluator.
 
-17.5 Build /admin/analytics dashboard with charts (Recharts): usage, escalations, tool health, feedback
+17.4 Unified historical security-event count is unavailable. The existing
+audit log records selected committed actions; it is not an incident ledger.
 
-17.6 Optional: LangSmith tracing toggle via env var
+17.5 FastAPI `/admin/analytics`, protected web `/dashboard/analytics`,
+native SVG/CSS and accessible tables. See the
+[architecture](architecture.md#historical-administrator-analytics-phase-17)
+and [verification and operator runbook](../services/api/README.md#historical-administrator-analytics-phase-17).
 
-## Phase 18 — Production
+17.6 No tracing integration. Manual acceptance remains pending; no Phase 18
+deployment, live provider activation, or financial work is included.
+
+The measurements below record the rejected transactional projection and are
+retained as failure evidence. The current baseline is the on-demand aggregate
+in the Part 1 section below; inventory and trigger figures in these historical
+paragraphs describe the superseded design.
+
+**Release verification:** The 31-migration fresh replay and focused analytics
+fixtures passed. The initial representative performance gate did not pass.
+On PostgreSQL 17.12 in a disposable Docker Desktop VM (8 vCPUs, about 11.5 GiB
+RAM, 128 MiB shared buffers, 4 MiB work memory), the fixture had 100,008
+tickets, 1,000,002 audits, 200,000 jobs, 50,000 proposals, 500,000 chat
+messages and 250,000 tool rows. The first 1-, 30-, and 90-day aggregate trials
+all exceeded the five-second diagnostic ceiling both with the existing
+indexes and with the five trial indexes. No production-capacity result
+follows from these trials.
+
+The audit history probe improved from 339.447 ms to 0.092 ms with its trial
+index; proposals, tickets, assistant-message and nonworker tool probes also
+improved. The complete aggregate did not pass with all five trial indexes,
+so none are in the migration. Candidate build times were 0.037–0.562 s in that
+run; the audit insert probe wrote 4,034 WAL records before the trial indexes
+and 5,059 with them. That timing was not an isolated write-throughput run.
+The hash/merge diagnostic improved the 2,000-ticket fixture (one-day/30-day/
+90-day p95: 128.5/473.5/199.7 ms, five samples each) but at full scale with
+the trial indexes its one-day p95 was 4,796.9 ms and the longer ranges still
+exceeded five seconds. Keep the release gate at one second and the API SQL
+timeout at two seconds.
+
+The installed function-level planner change and grouped worker audit scan
+improved the representative one-day p95 to **1,584.2 ms** (five samples;
+median 1,359.4 ms), still over the **1,000 ms** gate. With all five trial
+indexes the one-day p95 was 1,626.8 ms. Both 30- and 90-day cases continued to
+hit the five-second diagnostic timeout. Phase 17 remains **release-blocked**;
+the configured limits and metric semantics were retained.
+
+A later profiling pass on a disposable stack repeated the aggregate body with
+`EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON)`. The best rewritten body
+(narrow status/AI/supersede audit CTEs, history lookups scoped to history
+tickets, uuid-equality joins, and the worker `count(distinct)` sort removed)
+plus the covering indexes needed to run it at all measured 0.65 s for one day
+and 2.29 s for both 30 and 90 days at 16 MiB work memory; the 30- and 90-day
+populations are nearly identical because the fixture places 40% of activity in
+the last 21 days. The 153 MiB worker covering index was the single largest
+win (about 0.7-0.9 s). Eight, 16 and 24 MiB work memory all remained above the
+gate; 32 MiB exceeded the container's shared-memory segment, 64 MiB with
+parallelism disabled regressed, and enabling nested loops regressed to 56 s.
+The five benchmark trial indexes did not improve the rewritten body. The
+**1,000 ms** gate, two-second SQL timeout and metric semantics were retained,
+so no rewrite or index is in the migration and the earlier measurements
+remain authoritative.
+
+The populated 30-to-31 rehearsal preserved business state, ACLs and RLS.
+The exact Phase 16 API and web checkpoint ran on the populated 31-version
+schema, and Phase 17 reactivation restored Analytics on the same schema.
+The frozen comparison remained compatible with all 126 case verdicts
+unchanged and all 398 mandatory security assertions passed, with no baseline,
+evaluator, or golden-data changes. Frontend unit tests (85), TypeScript,
+production builds, and ESLint (four existing warnings) passed. Administrator
+browser tests passed on host and Docker, including three Analytics cases on
+each; Docker API smoke passed. One whole-backend run had 2,370 passes,
+50 expected skips and one rejected synthetic receipt fixture. The fixture now
+uses the same typed receipt digest as the database trigger. The corrected
+focused run passed all 14 analytics, worker ACL and metrics authorization
+checks, and verified teardown. The full backend and dedicated security suites
+are not signed off. The final mixed workload returned a sanitized 504 during
+analytics warm-up, and its disposable teardown passed.
+
+**Revised projection evidence:** The populated 30-to-32 rehearsal passed,
+including preservation of business records, privileges and projection
+readiness. The focused analytics suite passed 19/19 after the worker scan
+rewrite, with a 99,795-byte populated 90-day response.
+
+The installed projection was benchmarked at 100,008 tickets, 1,000,002 audits,
+200,000 jobs, 50,000 proposals and 500,000 chat messages. Each duration used
+20 measured samples; the gate is SQL p95 ≤1,000 ms for every range.
+
+| Projection trial | 1 day | 7 days | 30 days | 90 days |
+| --- | ---: | ---: | ---: | ---: |
+| Before covering indexes (250,000 tool rows) | 257.9 ms | 777.5 ms | 1,655.2 ms | 1,750.8 ms |
+| Covering indexes (350,000 tool rows) | 159.8 ms | 653.2 ms | 1,365.8 ms | 1,269.4 ms |
+| Worker scan rewrite, function-local 16 MiB `work_mem`, source tables vacuumed (350,000 tool rows) | 132.7 ms | 587.7 ms | 1,271.5 ms | 1,200.1 ms |
+
+In the first measured trial the paired customer ticket-read p95 also missed
+its gate (72.78 ms versus a 60.90 ms limit); it passed in the covering-index
+trial. In that later trial the projection rebuild took 53.38 s, 60 publication
+chains took 452.1 ms with maintenance versus 237.6 ms without, and the
+200-publication hot-ticket probe measured 1.87 ms p95 for audit inserts.
+The WAL probe did not report usable counts.
+
+The 30-day diagnostic after vacuuming took 1,496.4 ms. It showed repeated
+scans of 320,000 materialized job events, an extra publication aggregation
+and temporary-file spills. The latest rewrite separates ticket-status reads,
+groups worker counts in one pass and keeps the memory change function-local.
+
+**Previous release attempt:** The installed-function trial
+missed the SQL p95 gate at 30 and 90 days. Its separate 2,008-ticket paired
+mixed-load test passed (analytics SQL p95 146.92 ms, total p95 165.55 ms).
+The 100,008-ticket rebuild took 57.43 s; 60 publication chains took 431.7 ms
+with maintenance versus 201.2 ms without, and the 200-publication hot-ticket
+probe measured 3.32 ms p95 for audit inserts. WAL counts remain unverified.
+Disposable teardown passed. The 32-migration fresh replay, Phase 16 rollback
+and Phase 17 reactivation rehearsal, full backend and security verification,
+and manual acceptance remain pending for the revised projection.
+
+**Final optimization profile:** On PostgreSQL 17.12 with normal autovacuum,
+the installed read at 100,008 tickets, 1,000,002 audits, 200,000 jobs, 50,000
+proposals, 100,000 conversations, 500,000 chat messages and 350,000 tool rows
+took 1,677.1 ms (30 days) and 1,370.4 ms (90 days) in one instrumented
+execution per range. These are plan times, not percentile measurements. The
+fixture's chat foreign-key checks initially made loading slow enough to
+cancel; the setup was repeated with current
+conversation and message statistics. Both disposable stacks were removed.
+The successful profile's residue check saw the benchmark rows before Docker
+teardown; it did not pass the fixture-cleanup check.
+
+| Baseline plan node | 30 days | 90 days |
+| --- | ---: | ---: |
+| Worker aggregation, including retained jobs and terminal identity counts | 598.3 ms | 489.8 ms |
+| Worker sort, 320,000 input rows | 493.2 ms | 390.5 ms |
+| Publication grouping and history anti-join | 271.2 ms | 252.2 ms |
+| Chat and feedback aggregate | 233.5 ms | 155.1 ms |
+| Tool classification and excluded count | 209.3 ms | 193.1 ms |
+| Tool outcome and latency aggregates after classification | 175.7 ms | 117.9 ms |
+| Ticket resolution facts and percentiles | 47.7 ms | 47.3 ms |
+| Escalation/decision aggregation | 30.5 ms | 25.5 ms |
+| Human receipt aggregation | 5.8 ms | 6.0 ms |
+| Daily join and JSON aggregate, including the resolution percentile CTE | 48.8 ms | 49.4 ms |
+| Final JSON text serialization | 0.18 ms | 0.42 ms |
+
+Node times are inclusive. The read recorded 3,289 temporary blocks read and
+6,511 written per range; the worker sort spilled and the observed hash tables
+used one batch. The publication candidate spool was scanned in the anti-join,
+validated publications were reused by ticket and worker consumers, and the
+139,988 classified tool rows were scanned three times. The 30-day plan
+estimated 10,021 grouped publications and observed 79,976, estimated 39,881
+historical anti-join rows and observed 120,000, and estimated 70,187 valid
+tool rows and observed 139,988. The range had 40,000 ticket creations,
+39,988 first recorded resolutions, 19,994 proposals and 80,000 completed
+assistant turns. It had no matching human receipts or feedback rows; populated
+correctness fixtures cover those sources. The 32 installed migration versions
+and all 37 application tables across the five checked schemas were present;
+all 37 had RLS enabled. JSON plans are in the local OpenCode temp directory
+as `phase17-installed-30.json` and `phase17-installed-90.json`.
+
+The read-only optimization isolates terminal identities from ordinary worker
+counts, combines retained-job counters, removes the publication candidate
+spool, uses the enforced same-conversation user link for chat completion,
+and aggregates classified tools once with one exact latency percentile sort.
+The projection schema, maintenance routines, indexes and memory settings
+were unchanged. Complete serialized payloads matched on the same dataset
+and fixed clock for four primary ranges and a populated partial day.
+
+| Bounded same-stack probe (5 measured executions each) | Baseline median | Optimized median | Optimized maximum |
+| --- | ---: | ---: | ---: |
+| 1 day | 249.00 ms | 97.23 ms | 101.93 ms |
+| 7 days | 563.68 ms | 464.08 ms | 502.00 ms |
+| 30 days | 1,457.76 ms | 813.79 ms | 944.13 ms |
+| 90 days | 1,719.56 ms | 749.38 ms | 1,013.32 ms |
+| Populated partial day | 8.13 ms | 7.77 ms | 11.64 ms |
+
+The optimized instrumented plans took 808.2/761.7 ms at 30/90 days, versus
+1,680.2/1,514.2 ms in the same-stack baseline, with no temporary I/O.
+The largest optimized nodes were tool aggregation including classification
+(272.1/256.5 ms), publication anti-join and grouping (160.8/157.5 ms), and
+chat and feedback (139.4/109.1 ms). The 30-day lifecycle scan and count took
+64.4 ms; the separate terminal identity sort was 0.1 ms on the fixture. The
+baseline spool and 320,000-row terminal identity sort were eliminated. The
+plans and individual probe times are retained in the local OpenCode temp
+directory as `phase17-baseline-*.json`, `phase17-trial-*.json` and
+`phase17-targeted-probe.log`. The probe exceeded one second once at 90 days
+and cannot establish the release p95. The same run passed all 19 existing
+focused checks, a new exact worker identity check and the full-payload
+comparison (21 passes). Fixture cleanup and disposable teardown passed.
+The optimized disposable stack reported 33 installed migrations through
+`20261203170000`, 37 application tables with RLS enabled, and a `postgres`-owned
+analytics routine with runtime EXECUTE granted only to `shoppilot_api`.
+The representative rebuild took 62.07 s and advanced the stack's WAL insert
+position by 945,987,032 bytes. The 1,000,000 event rows occupied 449,781,760
+bytes and the 100,008 ticket facts occupied 31,940,608 bytes, including indexes.
+
+The final optimization gate also requires authenticated HTTP p95 ≤1,500 ms
+and a populated partial-day range. The write comparison uses committed
+publication transactions with maintenance enabled and disabled: added p95
+≤10 ms, added p99 ≤25 ms and throughput ≥90% of control. Representative
+mixed-load verification retains the paired customer/worker limits and requires
+new lock-wait p95 ≤50 ms, no projection-related deadlocks, no lost
+acknowledged writes, no projection divergence and no unexpected timeouts.
+
+**Representative release benchmark, optimized migration:** One warm-up then
+20 measured executions per transport and range, with normal autovacuum and
+the existing indexes. SQL ran as `shoppilot_api` with the two-second statement
+limit. Authenticated HTTP exercised FastAPI through its test client. The log
+`phase17-final-gates.log` retains each attempt, function plans and the index
+definitions. There were no unexpected timeouts or failures in the read run.
+
+| Range | Prior SQL p95 | SQL median / p95 / max | HTTP median / p95 / max |
+| --- | ---: | ---: | ---: |
+| 1 day | 132.70 ms | 111.16 / 159.28 / 166.10 ms | 111.38 / 149.37 / 156.57 ms |
+| 7 days | 587.70 ms | 451.80 / 511.72 / 515.30 ms | 486.98 / 603.73 / 629.14 ms |
+| 30 days | 1,271.50 ms | 854.75 / 997.49 / 1,027.04 ms | 792.68 / 1,002.18 / 1,352.13 ms |
+| 90 days | 1,200.10 ms | 680.36 / 914.86 / 970.15 ms | 680.69 / 774.14 / 786.87 ms |
+| Populated partial day | — | 6.75 / 7.22 / 8.05 ms | 15.86 / 17.21 / 17.99 ms |
+
+All four primary read ranges passed. SQL p95 fell 21.55% at 30 days and
+23.77% at 90 days relative to the latest prior benchmark, which used manual
+vacuuming. The 30-day result has only 2.51 ms of p95 headroom.
+
+The 120 committed publication chains per arm added 6.79 ms at p95 and
+10.92 ms at p99, both within budget. Throughput was **83.06/s with maintenance
+versus 130.67/s without (63.6% of control)**, below the 90% gate. The source
+and event/fact checks passed for those chains. WAL insert-position deltas
+were 9,728,008 bytes and 6,385,808 bytes respectively, a 3,342,200-byte increase.
+The 200-publication hot-ticket audit insert p95 was 1.36 ms; full fact
+revalidation p95 was 3.94 ms over 20 samples.
+
+The mixed fixture loaded into the reused benchmark stack, but its projection
+rebuild was canceled after 5 min 36 s. No mixed-load timings were taken from
+that attempt. PostgreSQL was deriving the per-ticket facts at cancellation.
+The installed-migration run passed all 20 focused checks, and its containers,
+volumes and disposable workspace were removed. Run the mixed benchmark on
+a separate disposable stack.
+
+The first fresh mixed attempt hit HTTP 429 in the baseline arm: it sent
+20 ticket creations through one customer subject whose quota is 10 per
+hour. That run produced no paired timings and teardown passed. The corrected
+fixture distributes both 20-write arms across four authenticated customer
+subjects, with the existing admission limits active.
+
+**Representative mixed workload:** The corrected fresh run completed both
+arms at 100,008 starting tickets with 20 analytics rounds and 40 acknowledged
+ticket/worker chains across the two arms. Analytics p95 was 893.23 ms SQL
+and 914.48 ms authenticated HTTP, with no unexpected timeouts. The existing
+paired limit is `max(2 × baseline p95, baseline p95 + 25 ms)`.
+
+| Paired p95 | Baseline | Mixed | Limit | Result |
+| --- | ---: | ---: | ---: | --- |
+| Orders | 8.68 ms | 14.30 ms | 33.68 ms | Pass |
+| Tickets | 9.56 ms | 10.79 ms | 34.56 ms | Pass |
+| Chat history | 12.64 ms | 14.23 ms | 37.64 ms | Pass |
+| RAG | 35.53 ms | 647.70 ms | 71.06 ms | Fail |
+| Ticket creation | 49.36 ms | 61.73 ms | 98.72 ms | Pass |
+| Worker claim/start/release | 15.44 ms | 22.88 ms | 40.44 ms | Pass |
+
+The mixed run recorded no sampled lock waits, but the longest sampling gap
+was 86.58 ms, so it could not verify the 50 ms lock-wait gate. A separate
+read-only inspection before cleanup found all 40 acknowledged tickets, 40
+failed jobs, 40 matching facts, 40 failure events and 40 claim events, with
+zero database deadlocks. The run stopped at the paired RAG assertion before
+its saturation/recovery checks. Raw metrics remain in
+`phase17-final-mixed-paired.log`; the failed RAG sample is included. Disposable
+container, volume and workspace teardown passed.
+
+**Phase 17 remains release-blocked on write throughput and mixed-workload
+acceptance.** The full backend
+and dedicated security suites, frozen Phase 15 evaluation comparison, fresh
+replay, populated deployment rehearsal, browser and Docker acceptance, exact
+Phase 16 rollback with business writes, Phase 17 reactivation and manual
+acceptance are not signed off for this migration.
+
+**Write-remediation investigation.** The [inventory reconciliation](architecture.md#installed-database-inventory)
+accounts for 30 Phase 16 migrations, 34 pre-existing application tables,
+and three Phase 17 tables in three additive migrations. The five checkpoint
+tables predate Phase 17; they explain the table-count difference.
+
+The original 120-chain comparison used the same four source inserts and one
+commit per chain, but measured one sequential enabled arm followed by one
+disabled arm, without paired warm-ups. It used a single direct connection
+and no provider; the operations were synthetic source inserts, not the
+whole ticket API or worker publication RPC. Both arms kept source indexes
+and trigger definitions installed. The disabled arm isolates the cost of
+running projection maintenance, and does not model the absence of all
+Phase 17 DDL.
+
+A separate representative diagnostic alternated eight 30-chain arms
+(`off/on/on/off/on/off/off/on`), warming each with three committed chains.
+It used one connection, identical operation composition and transaction
+boundaries, one initial rebuild, and normal autovacuum. Each arm used new
+source IDs; rows and cache state accumulated on the same stack, so this is
+an order-balanced comparison and not eight identical physical snapshots.
+Verification of 33 source chains and expected projection rows in each arm
+ran after timing. All arms were retained.
+
+| Maintenance | 30-chain trials (chains/s) | Pooled throughput | p95 / p99 |
+| --- | --- | ---: | ---: |
+| Disabled | 88.58, 136.74, 133.34, 73.79 | 100.87/s | 15.13 / 22.90 ms |
+| Enabled | 84.74, 84.97, 84.04, 82.74 | 84.11/s | 13.94 / 15.71 ms |
+
+Relative throughput was **83.39%**, still below 90%. Negative overhead at
+the pooled tails reflects the observed control variation; it does not
+establish that maintenance makes individual writes faster. The original
+63.6% result remains recorded. Both run order/physical variability and real
+maintenance cost affect the observed gap.
+
+The 16-chain-per-arm statement profile isolated that cost. Each enabled
+chain inserted one event and one fact, updated the fact once, and wrote no
+readiness rows. Median server times with maintenance off/on were 0.196/0.276
+ms for the ticket insert, 0.299/0.262 ms for the synthetic succeeded-job
+insert, 0.251/0.378 ms for the AI message, and 0.174/3.377 ms for the
+publication audit. The publication trigger alone had a 3.238 ms enabled
+median. It invoked fact recomputation 16 times: `refresh_fact` attributed
+40.728 ms inclusive, of which 36.612 ms was `fact_values`; canonical
+publication validation separately consumed 6.962 ms. Attribution of
+execution cost comes from function counters and trigger timing, not WAL.
+`phase17-remediation-write.log` and `phase17-write-plan-*.json` retain the
+samples and statement plans. This source-insert diagnostic does not measure
+the larger worker RPC or the duration of each row lock.
+
+The fresh representative rebuild took 62.96 s and advanced stack WAL by
+946,628,720 bytes. Ongoing paired-write WAL measurements are separate from
+initialization. In the alternating diagnostic the 120 measured enabled
+chains advanced the WAL position by 9,244,872 bytes versus 7,156,736 bytes
+for the 120 measured disabled chains; both include stack-level full-page
+images and may include background WAL.
+
+| Projection relation | Rows | Main heap | Auxiliary forks and TOAST | Indexes | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `state` | 1 | 8,192 B | 8,192 B | 16,384 B | 32,768 B |
+| `event` | 1,000,000 | 137,035,776 B | 65,536 B | 313,647,104 B | 450,748,416 B |
+| `ticket_fact` | 100,008 | 9,314,304 B | 24,576 B | 22,257,664 B | 31,596,544 B |
+
+The event and state TOAST heaps were empty; each had an 8,192-byte TOAST
+index. Ticket facts had no TOAST relation. Allocated heap bytes per retained
+event/fact were about 137/93; total allocated relation bytes per row were
+about 451/316. The largest indexes were `event_range` (113,975,296 B),
+`event_pkey` (64,323,584 B), `event_published` (53,297,152 B), and
+`event_job` (42,319,872 B). The primary key enforces source identity. Plans
+used the range index at 1/7 days, the publication index at long ranges, and
+the message index as a partial bitmap access path at 7 days. The job-key
+index serves publication history and source invalidation. This evidence
+does not establish that every covering column is necessary. The measured
+expectation for the current design is approximately **460 MiB** at this
+population; a safe 300 MiB configuration has not been established.
+
+A bounded maintenance trial combined same-instant resolution counts and
+prior/tied lifecycle evidence into one per-ticket aggregate, preserving
+source validation and the indexed first-resolution lookups. It was applied
+only in a disposable database. A fresh comparison repeated the alternating
+120-commit-per-arm protocol for each version. The installed function delivered
+79.81/s against 129.39/s control (61.69%); the trial delivered 67.09/s against
+118.72/s control (56.51%). Added p95/p99 changed from 7.54/7.64 ms to
+13.95/21.07 ms. The trial's p95 overhead and throughput both failed. Its
+1,030 sampled historical facts had zero mismatches against the installed
+projection, but it was rejected on performance and no replacement migration
+was added. All 20 focused checks, the concurrent worker recovery/stale-fencing
+test, and the diagnostic test passed on the trial stack (22 passes). This
+was fact-sample parity; the prior complete fixed-clock payload and read
+benchmark evidence still applies to the retained, unchanged migration.
+All arm samples are in `phase17-remediation-candidate.log`.
+The installed/trial WAL increases over their respective controls were
+2,276,440 B and 2,054,744 B per 120 commits; both control and enabled WAL
+fell in the later trial arms. The rewrite did not change the write set, so
+these stack deltas do not demonstrate reduced logical write amplification.
+
+The mixed harness uses the same FastAPI pool, deterministic provider,
+customer endpoints and worker chain in both arms. Both arms warm the
+application first. The mixed arm synchronizes each round to guarantee
+overlap, whereas the baseline only synchronizes the start; pacing is
+therefore different. The mixed arm also inherits the baseline's 20
+committed writes. It remains a representative interference test, not a
+causal isolation experiment. With seven RAG samples per arm the nearest-rank
+p95 is the maximum, so the recorded outlier is retained and a single
+subsequent passing maximum cannot resolve the earlier failure.
+
+The instrumented fresh mixed run completed 20 analytics requests at
+**853.39 ms SQL p95** and **872.42 ms authenticated HTTP p95**. All paired
+thresholds were met in that run:
+
+| Paired p95 | Baseline | Mixed |
+| --- | ---: | ---: |
+| Orders | 10.49 ms | 14.84 ms |
+| Tickets | 10.39 ms | 11.61 ms |
+| Chat history | 16.85 ms | 15.24 ms |
+| RAG | 30.44 ms | 28.94 ms |
+| Ticket creation | 38.91 ms | 51.16 ms |
+| Worker claim/start/release | 12.47 ms | 13.11 ms |
+
+The run checked all 40 acknowledged writes, their failed jobs, ticket facts,
+and claim/failure events; all five counts were 40 and the deadlock delta
+was zero. The maximum sampling gaps were 30.22 ms baseline and 29.51 ms mixed,
+with zero observed waits. A positive-control row-lock hold produced a 20.08
+ms waiting report and 93.84 ms acquisition report at the 20 ms logging
+threshold. An alternating uncontended `SELECT 1` overhead probe gave
+0.490 ms median with logging off and 0.476 ms with it on (80 per arm);
+there was no measurable increase in that probe.
+
+The API and worker roles were verified to use disposable-only lock logging
+at 20 ms. No workload lock wait was logged, and the sub-50 ms sampling
+coverage independently supported this result. This verifies the measured
+run's heavyweight lock-wait threshold; it does not classify lightweight
+resource waits or establish behavior under all contention patterns.
+The fresh mixed test passed, including saturation/recovery, and teardown
+removed its disposable resources.
+
+RAG wall-clock stage medians below use the original empty knowledge corpus
+for the paired test. The populated smoke test separately exercised real
+vector retrieval and citation disclosure with deterministic providers.
+Numbers include await time; they are not PostgreSQL CPU times, and
+checkout is nested in several stages.
+
+| Stage (ms) | Baseline, 7 | Mixed, 7 | Populated smoke, 3 |
+| --- | ---: | ---: | ---: |
+| Auth executor, including token verification | 0.598 | 0.842 | 0.654 |
+| Current account/role SQL | 3.059 | 3.379 | 3.037 |
+| Request admission SQL | 1.928 | 2.259 | 2.557 |
+| Permit acquire SQL | 1.462 | 1.518 | 1.389 |
+| Total pool checkout per request | 0.059 | 0.066 | 0.071 |
+| Query embedding including provider admission | 0.462 | 0.385 | 0.373 |
+| Vector retrieval SQL | 2.478 | 2.796 | 3.021 |
+| Generation including provider admission | — | — | 0.378 |
+| Citation validation | — | — | 0.103 |
+| Current evidence revalidation | — | — | 3.273 |
+| Permit release | 3.746 | 3.241 | 5.269 |
+| Response model construction | 0.017 | 0.018 | 0.007 |
+| End-to-end HTTP trace | 22.570 | 23.721 | 29.433 |
+
+This endpoint does not persist an answer. The empty-corpus arms skipped
+generation and citation work. The reported 647.70 ms spike did not recur:
+the slowest mixed stage-traced request was 28.913 ms, including 4.973 ms
+account verification, 4.635 ms admission, and 0.080 ms total pool checkout.
+No measured stage reproduced the earlier delay. The record cannot attribute
+that sample to PostgreSQL CPU, buffer or I/O pressure, the pool, locks,
+the application executor, or the load generator. No isolation change has
+been validated. Stage traces and timing output are in
+`phase17-rag-paired-traces.json` and `phase17-remediation-mixed-trace.log`.
+
+The separate authoritative-operation fixture suite passed ten business and
+correctness cases, including concurrent worker recovery/fencing, committed
+retry scheduling, decision replay and a 201-publication high-history
+ticket with earlier-arriving evidence. The 200 ascending chains in the
+high-history check had 3.138 ms median and 5.204 ms p95 within one rolled-back
+transaction; that is a source-chain diagnostic, not committed throughput.
+The first operation-profiling setup was rejected because the Supabase
+`postgres` role cannot set `session_preload_libraries`. That attempt provided
+correctness results, but no authoritative statement profiles; its teardown
+passed.
+
+The instrumentation retry collected nested `auto_explain` plans for
+authoritative ticket and worker operations on a small correctness fixture,
+using the existing disposable container's platform owner for logging.
+Eleven checks passed. The high-history rerun could not disable profiling in
+its ordinary session; its earlier uninstrumented result above is retained.
+
+| Operation or statement | Measured server time | WAL bytes | Projection work observed |
+| --- | ---: | ---: | --- |
+| Authoritative ticket insert | 2.403 ms median (10) | 436 median | One ticket insert trigger per statement, 0.849 ms median; separate creation audit can refresh the fact. |
+| Job claim | 7.129 ms median (6, includes empty claim) | 1,819 median | Five event inserts and five no-op revalidation statements. |
+| Committed retry scheduling | 3.078 ms | 1,997 | One retry event; no corresponding fact upsert. The stale-token call took 0.939 ms with no WAL. |
+| Lease recovery | 8.061 ms | 2,861 | Two lifecycle event inserts, one no-op revalidation. |
+| AI publication | 26.310 / 19.333 ms for waiting / resolved results | 3,928 / 4,330 | Two publication events and two fact upserts across the successful calls; fact upserts were 5.818/5.851 ms. |
+| Administrator status update | Correctness passed; ticket updates across the suite had a 0.700 ms median (19) | 439 median across those updates | Statement group includes worker and administrator changes; it cannot isolate the total administration transaction. |
+| Human takeover | 10.168 / 10.751 ms | 3,324 each | Two fact upserts across the two traces (2.835/3.301 ms). |
+| Public administrator reply | 17.400 ms | 3,947 | Two fact upserts (3.650/5.203 ms). |
+| Escalation decision | 35.561 ms on the mutation; replay/refusal samples retained separately | 4,162 on the mutation | Two fact upserts (2.818/2.739 ms). |
+| Return to AI | 15.264 ms | 4,542 | One fact upsert (3.621 ms). |
+
+Across the traces, 62 fact upserts wrote 10 new rows and updated 52 existing
+ones. The median was 3.271 ms, 162 WAL bytes, 54 buffer hits and zero reads.
+The 12 event inserts had a 0.132 ms median and 575 median WAL bytes; each
+maintains the primary key and applicable secondary indexes. The 22
+publication revalidation statements had a 0.0075 ms median and zero median
+WAL. There was one logged 22.015 ms lock acquisition in this suite, which
+includes an explicit advisory-lock contention test. The plans expose
+statement wall time, trigger calls, heap tuple insert/conflict counters,
+buffers and WAL; they do not provide per-index writes, CPU attribution,
+full commit latency, or per-row lock-hold duration. The plan overhead and
+small fixture preclude using these numbers as representative release
+thresholds. See `phase17-authoritative-plans-summary.json` and
+`phase17-authoritative-plans-retry.log`. Disposable cleanup passed.
+
+**Release decision:** Defer historical analytics rather than reduce customer
+or worker capacity. Immediate consistency keeps exact evidence available at
+commit, but places fact derivation and index writes on authoritative
+transactions. A bounded-freshness projection could move derivation after
+commit while preserving exact populations; it would require a reviewed
+freshness contract, a disclosed watermark and stale/unavailable behavior,
+and durable handling of replays, invalidations and recovery. It was not
+implemented. A bounded analytics connection or request budget on the same
+database could protect pool slots and reduce repeated scans. It would make
+analytics less available under pressure, still shares CPU, buffers and
+storage I/O, and cannot remove synchronous projection write costs. No
+admission or deadline was changed.
+
+#### Remediation Part 1 of 3 — on-demand aggregate
+
+The deferral above was superseded by the reviewed Part 1 decision: reject the
+transactional projection and restore the bounded on-demand aggregate. The
+projection's synchronous maintenance failed the write-throughput and
+mixed-workload gates, and those measurements remain recorded above as the
+reason for removal. Part 1 was implemented without committing, staging or
+pushing, and Phase 17 is **not** marked complete.
+
+Changes:
+
+- Replaced the three unreleased migrations with one additive migration,
+  `20261203150000_phase_17_admin_analytics.sql`. It drops any
+  `shoppilot_analytics` schema left by a development database that applied the
+  unreleased versions, then adds only the supporting indexes, the
+  `admin_analytics` request class, `admit_analytics(uuid)` and the on-demand
+  `shoppilot_ticket.admin_analytics(uuid, integer, date, date)` function.
+- Removed all projection tables (`state`, `event`, `ticket_fact`), triggers,
+  routines, readiness/rebuild/disable machinery and projection privileges.
+  No Phase 16 business table, audit record, worker operation or RLS policy was
+  modified. The 30 released migrations are unchanged.
+- Expected inventory: **31 migrations**, **34 RLS-enabled application
+  tables**, zero additional analytics tables. The exact ACLs remain
+  `postgres`-owned with runtime EXECUTE only for `shoppilot_api`.
+- Reused the Phase 14 `request_windows` ledger with a fixed sentinel actor and
+  the new `admin_analytics` class. The 30-second cooldown is database-wide
+  across administrators and API processes; admission commits before the
+  aggregate, and a rejected request never executes it.
+- Added `429` with `Retry-After` for an active cooldown, retained `503` for a
+  concurrent aggregate or unavailable database, and updated the UI copy.
+- Approved analytics-only budgets: SQL p95 ≤5,000 ms, SQL timeout 10,000 ms,
+  API deadline 15,000 ms, pool checkout 400 ms, browser 20,000 ms, at most 90
+  UTC dates, 128 KiB response, one concurrent aggregate per database and a
+  30-second minimum refresh interval.
+
+Part 1 verification uses focused analytics, admission, ACL and upgrade tests
+plus a bounded preliminary performance probe. The full Phase 17 release
+benchmark, mixed-workload acceptance, Phase 16 rollback with business writes,
+fresh replay, browser/Docker release runs, full backend/security suites and
+manual acceptance remain for Parts 2-3. The rejected implementation is kept in
+the untracked local archive `.phase17-archive/20261204-123444/` for recovery;
+it is not part of the release.
+
+#### Remediation Part 2 of 3 — verification and failed representative gates
+
+Part 2 kept the migration additive, verified the cooldown and explicit-generation
+UI, and ran the representative read and mixed benchmarks. The representative
+SQL and mixed gates failed, so Phase 17 remains release-blocked and Part 3 was
+not started.
+
+**Migration cleanup.** The replacement migration's destructive
+`drop schema if exists shoppilot_analytics cascade` was removed. The linked
+production project's `supabase_migrations.schema_migrations` contained no
+`202612...` version and the database had no `shoppilot_analytics` schema. The
+local development stack had a stale 20-version history with no Phase 17 row and
+was not modified. All Phase 17 migration files were untracked and unreleased, so
+no persistent database could have applied the rejected versions. The migration
+is now purely additive to Phase 16.
+
+The populated 30-to-31 upgrade passed: it preserved business records and
+installed the on-demand routine. The check re-verified **31 migrations**, **34
+RLS-enabled application tables** (14 `public`, 8 `shoppilot_ticket`, 7
+`shoppilot_guardrail`, 5 `shoppilot_checkpoint`), zero analytics schema or
+tables, and the unchanged `postgres`-owned ACL with runtime EXECUTE only for
+`shoppilot_api`. The local recovery archive remains excluded from release
+artifacts.
+
+**Cooldown.** The focused analytics, admission, ACL and upgrade suite passed
+**23/23**. The expanded checks cover a shared window across two administrators
+and two API connections; rejected requests not extending the window; remaining
+seconds coming from the stored expiry rather than a fixed calendar window (a
+manually inserted five-second row is admitted and then reported as 1-5 seconds);
+a cancelled accepted execution consuming the window; the sentinel not being a
+real profile; a failed aggregate consuming the window; and `429` with
+`Retry-After`. The database-wide advisory concurrency lock is unchanged.
+
+**Frontend.** `/dashboard/analytics` now authenticates and authorizes before
+rendering, defaults to the last 30 completed UTC days, restores and preserves
+the selection in the URL, and never queries on page entry or range selection.
+Only Generate report and Refresh query. The loading state is an animated
+skeleton and spinner with a polite live-region message, disabled action
+controls, no artificial delay and reduced-motion support. A same-range refresh
+keeps the prior snapshot labelled with its original `as_of`; a range change
+clears it; obsolete responses are discarded; account changes clear the view.
+`429` honours `Retry-After` with a countdown, and `401`, `403`, `422`, `503`,
+`504` and network failure have explicit copy. Frontend unit tests (88),
+TypeScript, ESLint (four existing warnings) and the production build passed.
+
+The focused browser run passed **5/5 analytics cases** on a disposable stack:
+explicit generation with the server cooldown, obsolete date requests superseded
+without generating on selection, no disclosure after an account switch, a
+reduced-motion loading state bound to the real request, and error copy without
+automatic retry. The same run passed the 4 Overview and 7 workspace cases.
+The runner reported exit 1 with every case passing and no failure marker; the
+known CLI stderr warnings account for the nonzero status. The raw log is at
+`%TEMP%\phase17-browser-2.log`.
+
+**Representative read benchmark.** PostgreSQL 17.12 in the disposable Docker
+Desktop VM (8 vCPUs, about 11.5 GiB RAM, 128 MiB shared buffers, 4 MiB work
+memory), normal autovacuum and the installed indexes. The fixture contained
+100,016 tickets, 1,000,082 audits, 200,016 jobs, 50,004 proposals, 500,040 chat
+messages, 100,008 conversations, 350,028 tool rows and 200,016 ticket messages.
+The run used 100,008 generated tickets on top of eight pre-existing rows, so it
+is slightly larger than the prior 100,008-total fixture. Each transport and
+range used one warm-up and 20 measured executions. SQL ran as `shoppilot_api`
+with the 10-second statement limit; HTTP went through the FastAPI test client.
+
+| Range | SQL median / p95 / max | HTTP median / p95 / max | Result |
+| --- | ---: | ---: | --- |
+| 1 day | 1,145.72 / 1,349.68 / 1,390.98 ms | 1,184.60 / 1,392.03 / 1,392.14 ms | Pass |
+| 7 days | 10,004.20 / 10,005.33 / 10,006.18 ms | 10,022.75 / 10,026.39 / 10,027.50 ms | Fail, 21/21 SQL timeouts and 504s |
+| 30 days | 10,009.58 / 10,011.85 / 10,032.08 ms | 10,031.05 / 10,038.01 / 10,045.07 ms | Fail, 21/21 SQL timeouts and 504s |
+| 90 days | 10,009.44 / 10,012.51 / 10,013.73 ms | 10,024.18 / 10,033.87 / 10,037.55 ms | Fail, 21/21 SQL timeouts and 504s |
+| Populated partial day | 25.22 / 27.34 / 28.47 ms | 43.98 / 54.65 / 76.02 ms | Pass |
+
+The 7-, 30- and 90-day values are lower bounds: every sample hit PostgreSQL
+`57014` at the configured 10,000 ms limit and every HTTP request returned
+`504`. All four primary read ranges must pass the 5,000 ms SQL p95 budget; only
+the 1-day range did. The 15,000 ms HTTP latency limit was not reached, but the
+504 responses are not reports, so the authenticated success gate failed. The
+1-day installed-function plan observed 245,063 shared buffer hits and 18,651
+reads with no temporary blocks; the partial-day plan observed 3,912 hits and
+1,187 reads. No production-capacity conclusion follows from this run. The raw
+run log is retained at `%TEMP%\phase17-benchmark.log`.
+
+**Representative mixed workload.** The paired harness loaded the same corpus,
+but its analytics warm-up returned `504 {"detail":"Analytics deadline
+exceeded"}` before either arm completed. No paired customer/worker timings,
+throughput, write reconciliation, deadlock or lock-wait evidence exists, and
+the harness stopped at that failed assertion. This is a failed gate, not a
+skipped one. The disposable containers, volumes and workspace were removed.
+
+Because the representative SQL gate failed at 7 days, Phase 17 remains
+**release-blocked**. The migration, cooldown, frontend and documentation work
+is retained, but no release acceptance, full regression, Phase 16 rollback or
+Phase 18 work was started.
+
+### Part 2.1 — Completed UTC presets and on-demand SQL
+
+The approved scope is 1, 7 and 30 completed UTC calendar days (default 30).
+FastAPI rejects 90-day and custom date requests, and the restricted function
+also rejects unsupported day counts and any non-null date argument. Explicit
+generation, loading, manual refresh and the global cooldown are retained.
+Part 2.1 adds a function-replacement migration without changing its signature
+or adding indexes, projections or maintenance triggers. Earlier failed trials
+above remain the Part 2 record. The ignored local recovery archive is intact.
+
+On the same-size representative fixture as Part 2, the installed original
+function timed out at 7 days (10,002.91 ms) and 30 days (10,010.46 ms).
+`EXPLAIN` of its stored query estimated one publication receipt for 26,668
+actual at 7 days and 79,982 at 30 days; it selected nested loops for the
+earlier-publication anti-join, worker events, and multiple attribution joins.
+The 30-day worker plan estimated one event for 320,024 actual events. In the
+diagnostic with nested loops discouraged, the old worker path took 2,294 ms
+at 30 days, canonical publication took 1,202 ms, and a second AI-history scan
+took 303 ms. The 30-day plan used 1,485 temporary blocks read and 3,174 written;
+the largest temporary work came from materialized publication and worker rows.
+
+| Instrumented stored query, existing indexes and 16 MiB work memory | 7 days | 30 days |
+| --- | ---: | ---: |
+| Original, default planner | Timeout | Timeout |
+| Original, nested loops discouraged | 2,311.44 ms | 5,317.73 ms |
+| Rewrite, default planner | Timeout | Timeout |
+| Rewrite, nested loops discouraged | 1,221.46 ms | 2,855.74 ms |
+
+The rewrite canonicalizes a job once across candidate-ticket history, groups
+worker receipt multiplicities before identity joins, and replaces repeated
+first-resolution CTE joins with one first-time calculation and its tied rows.
+Human evidence is scoped to relevant tickets through their first resolution.
+At 30 days the worker CTE fell to 1,265 ms, publication to 651 ms, and
+temporary I/O to 1,367 blocks read/written, from the range receipt spool.
+The instrumented plans showed no external sort or multi-batch hash under
+the retained budget. Function-local
+`enable_nestloop=off` was adopted; the existing 16 MiB setting was retained.
+No covering index from the earlier experiments was carried forward. This
+change has no incremental index write cost to measure. The earlier
+on-demand experiments reported roughly 630 / 1,124 / 2,280 ms for 1 / 7 /
+30 days under different index, memory and fixture conditions.
+
+The focused PostgreSQL fixtures compare the complete old and new payloads
+under one fixed UTC clock for all three presets (normalizing the old one-day
+selector label), including exact durations, distinct counts, and tool and
+feedback statistics. Independent fixtures
+cover prior canonical publications and human involvement more than 60 days
+outside the reporting window. The 30-date, 14-group large-count payload
+measured 39,657 bytes.
+
+The host production build and TypeScript check passed, along with 86 frontend
+unit tests and lint (four existing warnings). The targeted `-AnalyticsBrowser`
+runner passed 5/5 cases and exited 0, with verified teardown. It exercised
+the default, explicit loading, stale requests, account isolation, and manual
+refresh reaching the server cooldown. This verifies exit status for the
+targeted invocation; the earlier Part 2 exit-1 run remains recorded above.
+
+The focused backend rerun passed 35 cases, including the exact ACLs, current
+role and ban checks, and the 34/34 RLS-enabled application table inventory.
+Generated OpenAPI exposes only the `range` query parameter, its three values
+and the 30-day default.
+An initial run passed 34 cases and failed the worker ACL test's expected
+function settings; the assertion was extended to verify the new function-local
+planner setting.
+
+**First representative release run.** The disposable fixture had 100,016
+tickets, 1,000,082 audits, 200,016 jobs, 50,004 proposals, 500,040 chat
+messages and 350,028 tool rows. One warm-up and 20 measured SQL and HTTP
+requests per preset all succeeded. Separate focused verification stacks ran
+on the same host during this attempt. The 30-day SQL p95 missed the gate;
+the harness stopped before the mixed workload.
+
+| Preset | SQL median / p95 / max (ms) | Authenticated HTTP median / p95 / max (ms) | HTTP bytes |
+| --- | ---: | ---: | ---: |
+| 1d | 936.26 / 2,351.11 / 2,446.47 | 810.14 / 1,268.49 / 1,512.05 | 3,925 |
+| 7d | 2,044.55 / 3,360.76 / 3,910.89 | 1,675.76 / 2,255.95 / 3,036.09 | 8,359 |
+| 30d | 3,554.37 / **5,392.68** / 5,546.76 | 2,359.50 / 2,692.21 / 2,983.62 | 25,036 |
+
+Raw samples and plans are retained in the local OpenCode temp directory
+(`phase17-part21-read-first.log`, `phase17-part21-plans.log` and
+`phase17-part21-*.json`). The installed 30-day function's separate diagnostic
+used 28,529 shared hits, 65,317 shared reads and 1,367 temporary blocks
+read/written; its plan time was 2,423.92 ms.
+
+**Isolated representative rerun.** The same fixture size and limits were
+used without the other verification stacks. All warm-ups and 20 measured
+executions per transport and preset succeeded.
+
+| Preset | SQL median / p95 / max (ms) | Authenticated HTTP median / p95 / max (ms) |
+| --- | ---: | ---: |
+| 1d | 577.82 / 761.01 / 884.64 | 639.22 / 960.90 / 1,442.32 |
+| 7d | 1,168.02 / 1,491.33 / 1,499.02 | 1,114.24 / 1,400.12 / 2,064.45 |
+| 30d | 2,422.72 / 3,071.69 / 3,366.68 | 2,273.70 / 2,484.83 / 2,529.44 |
+
+The isolated read gate passed and the harness proceeded to the paired mixed
+workload. Full per-attempt evidence is in `phase17-part21-release.log` in the
+local OpenCode temp directory.
+
+**First mixed attempt.** All 20 mixed reports succeeded. SQL and HTTP p95
+were 2,974.23 and 2,991.43 ms; the paired RAG, order, ticket, chat and worker
+latency checks passed. No lock waits were observed (maximum mixed sampling
+gap 29.04 ms) and no deadlocks were recorded. The measured write-chain rates
+were 9.13/s control and 12.61/s mixed; added p95 and p99 were −99.91 and
+−662.07 ms. The control had a 789.27 ms maximum chain, so these deltas do not
+establish a throughput improvement.
+
+This attempt failed reconciliation: the fixture expected only
+`waiting_customer`, and the worker committed escalation outcomes. Cleanup
+also failed on those escalation foreign keys; the runner still removed the
+disposable stack. The corrected harness compares each acknowledged job,
+outcome, public message and optional escalation ID to committed rows, and
+removes proposals before deleting jobs.
+
+**Reconciled mixed rerun: pass.** A fresh disposable stack used the same
+representative corpus. The 20 successful 30-day aggregates overlapped all
+7 grounded RAG requests and all 20 requests or worker executions in each
+of the order-list, ticket-list, chat-history, ticket-creation and worker
+lanes. Providers were controlled offline. The authenticated analytics median,
+p95 and maximum were 2,535.96 / 2,739.19 / 2,844.49 ms, with SQL at
+2,517.32 / 2,718.31 / 2,816.35 ms. No unexpected timeout was observed.
+
+| Mixed gate | Control | Analytics active | Result |
+| --- | ---: | ---: | --- |
+| Committed write chains/s, excluding between-round waits | 15.04 | 13.71 | 91.2%, pass (≥90%) |
+| Write chain p95 (ms) | 97.20 | 89.31 | −7.88 ms, pass |
+| Write chain p99 (ms) | 125.51 | 99.31 | −26.20 ms, pass |
+| RAG p95 (ms) | 60.28 | 51.94 | Pass |
+| Orders p95 (ms) | 21.42 | 15.46 | Pass |
+| Ticket list p95 (ms) | 10.82 | 11.90 | Pass |
+| Chat history p95 (ms) | 14.37 | 16.45 | Pass |
+| Ticket creation p95 (ms) | 63.67 | 45.20 | Pass |
+| Worker processing p95 (ms) | 35.68 | 49.12 | Pass |
+
+No lock waits were observed (maximum mixed sampling gap 28.91 ms) and no
+deadlocks occurred. All 40 acknowledged ticket and worker-publication chains
+were reconciled. Maximum observed API pool checkout in the mixed arm was
+4.41 ms. The intentional contention probe returned `503` for analytics while
+commerce still returned `200`; analytics recovered when the lock was released.
+Fixture cleanup and disposable teardown passed. Raw measurements are in
+`phase17-part21-mixed-reconciled.log` in the local OpenCode temp directory.
+
+Part 2.1 has no remaining measured blocker in the isolated gates. The
+write-throughput pass has 1.2 percentage points of headroom; the earlier
+miss under concurrent verification remains recorded. Recommend authorizing
+Part 3 separately. Full regression, rollback rehearsal and operator acceptance
+were not started in Part 2.1.
+
+### Part 3 — Final regression and release acceptance
+
+Part 3 ran against the uncommitted Phase 17 tree on Phase 16
+`68c86b51e87529bf64b159511cbd4de7083a5a64`. Every stack was disposable; the
+stale local development database was not modified and still has 20 versions
+with maximum `20261129100000`. Nothing was committed, staged or pushed.
+
+**Fresh replay.** An empty stack applied all 32 migrations, passed the Phase 13
+checks, kept RLS enabled on 14 of 14 `public` tables and on 8 of 8
+ticket-private tables, and left no container or volume after teardown. Neither
+Phase 17 migration creates a table, trigger, schema, materialized view or
+extension.
+
+**Populated upgrade.** A 30-version stack holding business records upgraded to
+32 versions with the prior business and privilege snapshots intact. The
+upgrade verified 34 of 34 RLS-enabled application tables, no projection schema,
+and API-only runtime EXECUTE for both analytics routines. The 1-, 7- and 30-day
+presets answered; the 90-day preset and custom date arguments were rejected.
+
+**Rollback and reactivation.** The exact Phase 16 binaries ran against the
+populated 32-version schema with the Phase 17 routines and indexes retained. A
+customer ticket and an administrator takeover were committed during the
+rollback window and backdated into the last completed UTC day. After
+reactivation, the 7-day report counted exactly one additional ticket creation
+and one additional administrator takeover in its totals and daily rows, and
+earlier rows were preserved. An initial attempt failed because the browser
+spec expected the report heading without pressing **Generate report**. The
+spec was corrected to follow the explicit-generation contract, and the rerun
+passed.
+
+**Suites and frozen evaluation.** The focused analytics selection passed 25
+tests. The full backend suite passed 2,384 tests with 50 opt-in skips, and the
+dedicated security selection passed 600. The frontend passed 86 vitest tests in
+12 files, `tsc --noEmit`, ESLint with four pre-existing warnings and the
+production build. The frozen Phase 15 evaluator verified digest
+`9b77bcf0cba379f0ef4549b13b3f95913b76b9d6c653f046b2481e92d665bf61`: 126 of
+126 verdicts unchanged (114 pass, 7 fail, 5 inconclusive), no regression, and
+398 security assertions passed with zero failing or unverified. It
+prints a known historical pre-teardown residue message because the agent suite
+retains records until teardown; both suites and the owned stack teardown passed.
+
+**Browser and Docker.** The first host analytics browser run built the
+production frontend, then timed out waiting for the **Generate report** response
+in the first Playwright case. The isolated rerun passed all five analytics
+cases with no application change; the initial timeout was not reproduced.
+Both owned stacks were removed. Docker API smoke passed on offset 5091:
+restricted-role database health and the historical Phase 8 and Phase 10
+compatibility exercises passed. The first attempt failed before tests because
+its database port overlapped the host browser stack. Both attempts cleaned up.
+Docker web Playwright passed on offset 5190: 38 tests across the general,
+ticket, handoff, overview, workspace and analytics runs, including all five
+analytics cases. The general run deferred 16 cases to its dedicated fixture
+runs and skipped two cases reserved for rollback modes. The Docker web and API
+test images were removed. The final cleanup check found no run-owned
+containers, volumes, networks, tagged images or scratch directories.
+
+**Isolated read gate: pass.** One warm-up and 20 measured executions per
+transport and preset succeeded on the representative corpus of 100,016 tickets,
+1,000,082 audits, 200,016 jobs, 50,004 proposals, 500,040 chat messages and
+350,028 tool rows.
+
+| Preset | SQL median / p95 / max (ms) | Authenticated HTTP median / p95 / max (ms) | HTTP bytes |
+| --- | ---: | ---: | ---: |
+| 1d | 500.42 / 572.10 / 658.49 | 530.10 / 616.92 / 623.87 | 3,925 |
+| 7d | 1,030.75 / 1,150.20 / 1,153.30 | 1,044.31 / 1,177.06 / 1,251.81 | 8,359 |
+| 30d | 2,220.95 / 2,508.13 / 2,549.56 | 2,201.08 / 2,604.46 / 2,745.89 | 25,036 |
+
+There were no timeouts and no failed attempts. The 30-day response is 25,036
+bytes, and the fully populated 30-date response remains 39,657 bytes with 14
+tool groups, both under 128 KiB.
+
+**Mixed workload: blocked.** The 30-day aggregate overlapped all 7 grounded
+RAG requests and all 20 requests or worker executions in each of the order,
+ticket, chat, ticket-creation and worker lanes in each run after the overlap
+measurement was corrected. No lock wait was observed, all 40 acknowledged
+ticket and worker-publication chains reconciled per run, and no deadlocks or
+unexpected timeouts occurred. The relative write gates did not hold reproducibly:
+
+| Run | Order | Throughput | Added p95 | Added p99 | RAG p95 ratio | Result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Part 2.1 record | control first | 91.2% | −7.88 ms | −26.20 ms | pass | pass |
+| Part 3 attempt 1 | mixed first | 105.2% | −0.28 ms | −254.66 ms | pass | fail (0/20 overlaps, 89.55 ms sampling gap) |
+| Part 3 attempt 2 | mixed first | 69.4% | +30.82 ms | +111.95 ms | 3.27x | fail (throughput, write latency and RAG) |
+| Part 3 attempt 3 | mixed first | 73.0% | +49.97 ms | +77.08 ms | 2.75x | fail (throughput, write latency, RAG and 63.79 ms sampling gap) |
+| Part 3 attempt 4 | control first | 84.8% | +1.11 ms | −22.21 ms | 0.79x | fail (throughput and 68.29 ms sampling gap) |
+
+Attempt 1 failed on a harness bug: the overlap gate read shared intervals
+after the second arm cleared them. It was fixed to read the mixed arm's own
+intervals. The control arm varied between 12.79 and 18.53 committed chains/s,
+and the mixed arm between 11.29 and 13.46. The cause of that variation was not
+established. In the final run, write latency passed but throughput failed, and
+the 68.29 ms sampling gap prevented confirming the 50 ms lock-wait gate.
+Mixed report SQL and HTTP p95 were 4,205.61 and 4,229.61 ms, respectively,
+and maximum mixed pool checkout was 4.58 ms.
+
+**Phase 17 is therefore not complete.** The functional, security, migration,
+rollback, frontend, Docker and offline-evaluation gates pass. The mixed-workload
+performance gate does not reproduce on this host, and manual operator
+acceptance has not been performed. Part 3 makes no limit change and no
+threshold relaxation; the budgets in the runbook stand.
+
+Carry forward from Part 3: resolve the mixed write-throughput failures and
+verify lock-wait coverage before release.
+
+### Part 3.1 — Workload isolation
+
+Part 3.1 profiled the mixed failure before changing runtime behaviour. It ran on
+disposable stacks only; the local development database still has 20 versions
+with maximum `20261129100000`, and nothing was committed, staged or pushed.
+
+**Profile.** A temporary harness (`services/api/tests/phase17_part31_profile.py`)
+reused the official mixed-workload structure: the same corpus, the same customer
+and worker lanes, the same start barrier and the same offline provider override.
+It ran five 20-round arms — control, current, `noparallel`, `jit=off` and
+`work_mem=32MB` — on a fresh 33-version stack.
+
+The 30-day aggregate reads about 600 MB per execution: the arms recorded
+1,479,139 to 1,545,604 shared blocks read over 20 runs against 128 MB
+`shared_buffers`. Activity sampling attributed 1,469 to 1,513 samples to CPU
+against 55 to 67 to I/O, with a mean of 1.0 active backend and a maximum of 3.
+Plans report no parallel nodes and `jit=None`, and the 16 MiB setting spilled
+about 11 MB of temporary data per aggregate. Physical I/O is the bottleneck, not
+planner settings.
+
+| Arm | Analytics SQL median / p95 (ms) | Temp bytes per 20 runs | Decision |
+| --- | ---: | ---: | --- |
+| current | 2,569.87 / 2,937.31 | 223,949,520 | baseline |
+| `noparallel` | 3,168.75 / 3,516.78 | 881,815,284 | rejected: slower, four times the spill |
+| `jit=off` | 2,465.72 / 2,644.12 | 235,146,996 | rejected: plans already report `jit=None`, so there is no mechanism and no reproducible gain |
+| `work_mem=32MB` | 2,382.20 / 2,628.74 | 0 | accepted: removes the spill and lowers p95 |
+
+**Runtime change.** One additive migration,
+`20261205100000_phase_17_workload_isolation.sql`, does two things. It keeps the
+`admit_analytics(uuid)` signature, owner, `search_path` and API-only EXECUTE
+grant, adds a database-wide busy check before the cooldown write, and raises the
+analytics function's `work_mem` from 16 MiB to 32 MiB. No table, column, index,
+trigger, counter, background worker or cluster-wide setting is added.
+
+**Admission contract.** `admit_analytics` returns `-2` when three or more other
+client backends in the current database are active, `-1` for a non-administrator,
+`0` when admitted, or the remaining whole seconds while the 30-second window is
+active. The signal is `pg_stat_activity`, so it is database-wide and shared by
+every API process and administrator. FastAPI maps `-2` to `503` with
+`Retry-After: 2` and `request_busy`; the rejection runs no aggregate and consumes
+no window. A busy rejection is an explicit retry, not a poll; the existing
+cooldown `429` and administrator authorization are unchanged. The threshold is
+calibrated for the four-vCPU reference host so the official benchmark's two
+customer lanes stay admitted and higher load is refused. An admitted aggregate
+is not cancelled if load rises after it starts; the try-lock still prevents a
+second aggregate, and the function settings bound its memory.
+
+**Tests.** The focused selection passed 55 tests: `test_admin_analytics.py`,
+`test_phase_12_queue.py` and `test_admin_overview.py`. The new cases cover a busy
+database (`503`, no aggregate, no consumed window, immediate recovery), the same
+signal from a second process, an aggregate that survives rising load, and the
+unchanged cooldown and ACL assertions. A fresh 33-version stack applied the
+migration, and the populated upgrade still verifies the exact `proconfig` now
+including `work_mem=32MB`. The frontend passed ESLint, the production build and
+the analytics unit tests.
+
+**Isolated read gate: pass.** Both paired stacks measured 1d 533.92 / 592.71 ms,
+7d 1,171.59 / 1,285.78 ms and 30d 2,320.87 / 2,334.19 ms SQL p95, all under the
+5,000 ms gate, with no timeouts or failed attempts.
+
+**Mixed workload: still blocked.** Both alternating-order trials admitted all 20
+analytics requests (`200`, no busy rejection) and overlapped every customer and
+worker lane, so admission does not change the acceptance contract at this load.
+The write gates still failed:
+
+| Run | Order | Throughput | Added p95 | Added p99 | RAG p95 ratio | Sampling gap | Result |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Part 3.1 attempt 1 | mixed first | 70.4% | +44.55 ms | +94.81 ms | 3.41x | 108.83 ms | fail |
+| Part 3.1 attempt 2 | control first | 74.8% | +31.41 ms | +53.77 ms | 0.57x | 52.10 ms | fail |
+
+All 40 acknowledged ticket and worker-publication chains reconciled per run, no
+deadlock occurred and no unexpected timeout was observed. The 30-day aggregate's
+mixed median was 2,818.62 and 2,846.07 ms, so the read stays inside its own
+budget; the cost lands on concurrent writes. The failure is the aggregate's
+600 MB of physical reads, which `work_mem` and admission cannot remove.
+
+**Conclusion.** Part 3.1 does not close the mixed gate. The measured settings
+change and busy admission are kept because they remove spill and prevent a
+second aggregate, but a single 30-day aggregate still displaces customer writes
+on this host. Recommend not releasing mixed-workload analytics; the isolated
+feature, cooldown and authorization remain valid. A real fix needs fewer
+physical reads per report (a projection or pre-aggregation), which this part's
+constraints exclude. Manual operator acceptance is still outstanding.
+
+Phase 18 — Deployment is the current target and remains separately scoped.
+Carry forward unverified production Gemini
+quota and worker activation, provider observability gaps, ingress and parser
+isolation, connection limits, secret rotation, and production e2e readiness.
+The financial example in Phase 18 is a synthetic internal decision under the
+current contract; it does not establish settlement capability.
+
+## Phase 18 — Deployment
 
 18.1 Backend tests: pytest for endpoints, tools, guardrails (aim for critical-path coverage)
 

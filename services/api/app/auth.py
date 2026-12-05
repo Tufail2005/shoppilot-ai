@@ -274,13 +274,13 @@ async def get_current_user(
     return {"id": user_id}
 
 
-def require_role(*roles: str):
+def require_role(*roles: str, checkout_timeout: float | None = None):
 
     async def role_dependency(
         current_user=Depends(get_current_user),
         pool: AsyncConnectionPool = Depends(get_db),
     ):
-        async with pool.connection() as conn:
+        async with pool.connection(timeout=checkout_timeout) as conn:
             async with conn.cursor() as cursor:
                 user_role = await auth_service.get_user_role(
                     cursor,

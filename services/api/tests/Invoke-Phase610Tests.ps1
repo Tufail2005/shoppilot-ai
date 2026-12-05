@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback', 'Phase17Upgrade', 'Phase17Rollback', 'Phase17Manual')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -8,6 +8,7 @@ param(
     [string[]]$TestPath = @(),
     [switch]$DockerWeb,
     [switch]$OverviewBrowser,
+    [switch]$AnalyticsBrowser,
     [switch]$ToolRecheck,
     [switch]$TicketKnowledgeOnly,
     [string]$EvaluationArtifact,
@@ -18,6 +19,9 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($OverviewBrowser -and $Mode -ne 'Browser') {
     throw '-OverviewBrowser requires Browser mode.'
+}
+if ($AnalyticsBrowser -and ($Mode -ne 'Browser' -or $DockerWeb)) {
+    throw '-AnalyticsBrowser requires host Browser mode.'
 }
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
 $apiDir = Join-Path $repo 'services\api'
@@ -31,6 +35,7 @@ $ragEvaluation = $Mode -in @('RagEval', 'RagEvalLive', 'RagEvalEmbeddings')
 $liveRagEvaluation = $Mode -in @('RagEvalLive', 'RagEvalEmbeddings')
 $agentEvaluation = $Mode -in @('AgentEval', 'AgentEvalLive')
 $integratedEvaluation = $Mode -eq 'Eval'
+$phase17Rehearsal = $Mode -in @('Phase17Upgrade', 'Phase17Rollback')
 $liveEvaluation = $liveRagEvaluation -or $Mode -eq 'AgentEvalLive'
 if (($ragEvaluation -or $agentEvaluation) -and -not $EvaluationArtifact) {
     throw 'Specify an explicit -EvaluationArtifact path.'
@@ -156,7 +161,7 @@ try {
     $env:TICKET_LIVE = '0'
     $env:PHASE13_LIVE = '0'
     $env:PHASE14_LIVE = '0'
-    if ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback')) {
+    if ($Offline -and ($phase17Rehearsal -or $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback', 'Phase17Manual'))) {
         $env:GEMINI_API_KEY = ''
         $env:GEMINI_SHARED_BUDGET = 'false'
     }
@@ -249,7 +254,7 @@ try {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
         Invoke-IsolatedSupabase migration up --local
     }
-    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback')) { '--retain-reservation' }
+    [string[]]$retention = if ($phase17Rehearsal -or $Mode -in @('Phase16Upgrade', 'Phase16Rollback')) { '--retain-reservation' }
     Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot @retention
     $handoffSnapshot = Join-Path $scratch 'before-phase13-handoff.json'
     Invoke-TestPython -B $prep before-phase13-handoff --snapshot $handoffSnapshot
@@ -268,6 +273,9 @@ try {
         } finally { Pop-Location }
     }
     $phase14Migrations = $migrations | Where-Object { $_.Name -gt $phase13Clarification }
+    if ($phase17Rehearsal) {
+        $phase14Migrations = $phase14Migrations | Where-Object { $_.Name -le '20261202120000_phase_16_admin_workspaces.sql' }
+    }
     if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback')) {
         $phase14Migrations = $phase14Migrations | Where-Object { $_.Name -le '20261202100000_phase_14_guardrails.sql' }
     }
@@ -304,9 +312,32 @@ try {
         return
     }
 
+    if ($phase17Rehearsal) {
+        $phase17State = Join-Path $scratch 'before-phase17.json'
+        $analyticsMigrations = @(
+            '20261203150000_phase_17_admin_analytics.sql'
+            '20261204150000_phase_17_analytics_presets.sql'
+            '20261205100000_phase_17_workload_isolation.sql'
+        )
+        Push-Location -LiteralPath $apiDir
+        try {
+            Invoke-TestPython -B -m tests.phase17_upgrade before $phase17State
+            foreach ($analyticsMigration in $analyticsMigrations) {
+                Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$analyticsMigration") -Destination $scratchMigrations
+                Invoke-IsolatedSupabase migration up --local
+            }
+            Invoke-TestPython -B -m tests.phase17_upgrade after $phase17State
+            if ($Mode -eq 'Phase17Rollback') {
+                $env:E2E_ANON_KEY = $stack.ANON_KEY
+                Invoke-TestPython -B -m tests.phase13_rollback --phase17
+            }
+        } finally { Pop-Location }
+        return
+    }
+
     Push-Location -LiteralPath $apiDir
     try {
-        $pytest = @('-B', '-m', 'pytest', '-q', '-rs', '-p', 'no:cacheprovider', '--tb=short')
+        $pytest = @('-B', '-m', 'pytest', '-q', '-rs', '-s', '-p', 'no:cacheprovider', '--tb=short')
         if ($Mode -eq 'Targeted') {
             if (-not $TestPath) { throw 'Specify -TestPath for targeted verification.' }
             Invoke-TestPython @pytest @TestPath
@@ -350,6 +381,7 @@ try {
             $browserArgs = @('-B', '-m', 'tests.run_phase8_browser')
             if ($DockerWeb) { $browserArgs += '--docker-web' }
             if ($OverviewBrowser) { $browserArgs += '--overview-browser' }
+            if ($AnalyticsBrowser) { $browserArgs += '--analytics-browser' }
             Invoke-TestPython @browserArgs
         }
         if ($Mode -eq 'DockerApi') {
@@ -399,6 +431,12 @@ try {
             Invoke-TestPython -B -m tests.run_phase8_browser --phase13-manual
             return  # The interactive operator's fixtures live until stack teardown.
         }
+        if ($Mode -eq 'Phase17Manual') {
+            if (-not $Offline) { throw 'Phase17Manual requires -Offline.' }
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Invoke-TestPython -B -m tests.run_phase8_browser --phase17-manual
+            return
+        }
         if ($Mode -in @('MemoryLive', 'AgentLive', 'ToolsLive')) {
             $env:RAG_ACCEPTANCE = '1'
             $env:MEMORY_LIVE = '1'
@@ -434,6 +472,9 @@ try {
             $security = @(
                 'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
                 'tests/test_admin_overview.py',
+                'tests/test_admin_analytics.py::test_acl_and_rls',
+                'tests/test_admin_analytics.py::test_http_auth_validation_and_concurrent_revocation',
+                'tests/test_admin_analytics.py::test_cancelled_read_releases_aggregate_slot',
                 'tests/test_admin_workspaces.py::test_function_acl_and_rls',
                 'tests/test_admin_workspaces.py::test_legacy_commerce_rechecks_issued_bearers',
                 'tests/test_admin_workspaces.py::test_active_account_boolean',

@@ -30,6 +30,7 @@ from tests.test_phase_13_live import human_followup
 BASELINE = "c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60"
 PHASE13 = "4dc6c33306c0ee3f2d141e69daf5adf4a92005fb"
 PHASE15 = "4c1b3c6ba805118c6c207bc8158a0b91782c27bb"
+PHASE16 = "68c86b51e87529bf64b159511cbd4de7083a5a64"
 
 
 def rollback_ingress(app, phase):
@@ -95,7 +96,7 @@ def web(path, cli, port, env):
         yield
 
 
-def verify_rollback(*, phase14=False, phase16=False):
+def verify_rollback(*, phase14=False, phase16=False, phase17=False):
     _require_isolated_stack()
     root = WEB.parents[1]
     api_port, web_port = free_port(), free_port()
@@ -117,7 +118,7 @@ def verify_rollback(*, phase14=False, phase16=False):
         "NEXT_TELEMETRY_DISABLED": "1",
     }
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
-    baseline = PHASE15 if phase16 else PHASE13 if phase14 else BASELINE
+    baseline = PHASE16 if phase17 else PHASE15 if phase16 else PHASE13 if phase14 else BASELINE
     with tempfile.TemporaryDirectory(prefix="shoppilot_application_rollback_") as folder:
         archive = subprocess.check_output(["git", "archive", baseline, "apps/web", "services/api"], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as source:
@@ -133,12 +134,110 @@ def verify_rollback(*, phase14=False, phase16=False):
             current = apis.enter_context(server(current_api, env=api_env))
             wait_for(f"{api_url}/health/db", current)
             webs.enter_context(web(WEB, new_cli, web_port, web_env))
-            if phase16:
+            if phase17:
+                exercise_phase17(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
+                                 api_port, web_port, api_env, web_env)
+            elif phase16:
                 exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
                                  api_port, web_port, api_env, web_env)
             else:
                 exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
                          api_port, web_port, api_env, web_env, phase14=phase14)
+
+
+def preserved(before, after):
+    for name, value in before.items():
+        if isinstance(value, list):
+            assert all(row in after[name] for row in value), name
+        else:
+            assert after[name] == value, name
+
+
+def exercise_phase17(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
+                     api_port, web_port, api_env, web_env):
+    from tests.phase17_upgrade import VERSIONS, state
+
+    url = f"http://localhost:{api_port}"
+    actor, customer = create_user(role="admin"), create_user()
+    before = state(db)
+    assert before["shoppilot_ticket.refund_decisions"]
+    with httpx.Client(base_url=url, timeout=10, trust_env=False) as http:
+        def analytics(status):
+            db.execute("delete from shoppilot_guardrail.request_windows where operation='admin_analytics'")
+            response = http.get("/admin/analytics?range=7d", headers=user_headers(actor.access_token))
+            assert response.status_code == status, (status, response.status_code)
+            return response.json()
+
+        def browser(stage):
+            db.execute("delete from shoppilot_guardrail.request_windows where operation='admin_analytics'")
+            fixture = {"id": actor.id, "email": actor.email, "password": TEMP_PASSWORD}
+            subprocess.run(
+                ["node", "node_modules/@playwright/test/cli.js", "test", "phase13-rollback.spec.ts",
+                 "-g", "Phase 17", "--output", f"test-results/phase17-{stage}"], cwd=WEB,
+                env=web_env | {"E2E_BASE_URL": api_env["E2E_BASE_URL"],
+                               "E2E_PHASE17_ROLLBACK": json.dumps(fixture), "E2E_ROLLBACK_PHASE": stage},
+                check=True,
+            )
+
+        initial = analytics(200)
+        assert initial["tickets"]["created"] > 0
+        webs.close()
+        apis.close()
+        apis.enter_context(old_api(historical_api, api_port, api_env, None))
+        webs.enter_context(web(historical_web, old_cli, web_port, web_env))
+        browser("rollback")
+        analytics(404)
+        for path in ("/admin/overview", "/admin/ai-operations", "/admin/documents", "/admin/escalations"):
+            assert http.get(path, headers=user_headers(actor.access_token)).status_code == 200, path
+        db.execute("update auth.users set banned_until=now()+interval '1 day' where id=%s", (customer.id,))
+        assert http.get("/me", headers=user_headers(customer.access_token)).status_code == 403
+        db.execute("update auth.users set banned_until=null where id=%s", (customer.id,))
+        created = http.post("/tickets", headers=user_headers(customer.access_token),
+                            json={"subject": "Phase 17 rollback-window ticket",
+                                  "client_request_id": str(uuid4())})
+        assert created.status_code == 201, created.text
+        created = created.json()["id"]
+        handoff = http.get(f"/admin/tickets/{created}/handoff-state",
+                           headers=user_headers(actor.access_token)).json()
+        takeover = http.post(f"/admin/tickets/{created}/takeover",
+                             headers=user_headers(actor.access_token),
+                             json={"expected_state": handoff["expected_state"],
+                                   "client_request_id": str(uuid4())})
+        assert takeover.status_code == 200, takeover.text
+        assert takeover.json()["invalidated_job"]["status"] == "cancelled"
+        # Reports cover completed UTC days, so place the real rollback-window
+        # writes in the last completed day; today can never be reported.
+        completed = db.execute(
+            "select date_trunc('day', statement_timestamp() at time zone 'UTC') "
+            "- interval '1 day' + interval '12 hours'"
+        ).fetchone()[0]
+        db.execute("update public.tickets set created_at=%s, updated_at=%s where id=%s",
+                   (completed, completed, created))
+        db.execute("update public.audit_logs set created_at=%s where metadata->>'ticket_id'=%s",
+                   (completed, str(created)))
+        db.execute("update shoppilot_ticket.ticket_operations set created_at=%s where ticket_id=%s",
+                   (completed, created))
+        preserved(before, state(db))
+        version_count = 30 + len(VERSIONS)
+        assert db.execute("select count(*) from supabase_migrations.schema_migrations").fetchone() == (version_count,)
+        webs.close()
+        apis.close()
+        process = apis.enter_context(server(current_api, env=api_env))
+        wait_for(f"{url}/health/db", process)
+        webs.enter_context(web(WEB, new_cli, web_port, web_env))
+        reactivated = analytics(200)
+        assert reactivated.keys() == initial.keys()
+        assert reactivated["tickets"]["created"] == initial["tickets"]["created"] + 1
+        assert reactivated["human"]["takeovers"] == initial["human"]["takeovers"] + 1
+        assert reactivated["daily"][-1]["tickets_created"] == initial["daily"][-1]["tickets_created"] + 1
+        assert reactivated["daily"][-1]["takeovers"] == initial["daily"][-1]["takeovers"] + 1
+        for metric in ("attribution", "escalations", "chat"):
+            assert reactivated[metric] == initial[metric], metric
+        browser("reactivation")
+        preserved(before, state(db))
+        print(f"Exact Phase 16 {PHASE16} rollback and Phase 17 reactivation passed "
+              f"with {version_count} migrations, one rollback-window ticket and takeover, "
+              "and preserved state.")
 
 
 def exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
@@ -473,4 +572,5 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
 
 
 if __name__ == "__main__":
-    verify_rollback(phase14="--phase14" in sys.argv[1:], phase16="--phase16" in sys.argv[1:])
+    verify_rollback(phase14="--phase14" in sys.argv[1:], phase16="--phase16" in sys.argv[1:],
+                    phase17="--phase17" in sys.argv[1:])

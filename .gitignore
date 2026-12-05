@@ -296,6 +296,7 @@ embeddings/
 
 # Local reports
 reports/
+/.phase17-archive/
 
 # Secrets / certificates
 *.pem

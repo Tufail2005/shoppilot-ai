@@ -26,6 +26,7 @@ from app.db import DATABASE_UNAVAILABLE_ERRORS, init_db
 from app.routers import (
     admin,
     admin_escalations,
+    admin_analytics,
     admin_overview,
     admin_tickets,
     admin_workspaces,
@@ -207,6 +208,7 @@ app.include_router(products.router)
 app.include_router(orders.router)
 app.include_router(tickets.router)
 app.include_router(admin.router)
+app.include_router(admin_analytics.router)
 app.include_router(admin_overview.router)
 app.include_router(admin_workspaces.router)
 app.include_router(admin_escalations.router)

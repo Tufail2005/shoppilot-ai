@@ -187,3 +187,34 @@ discards the in-memory request; inspect current review, ticket and message
 state before attempting a new operation. See
 [`services/api/README.md`](../../services/api/README.md#phase-16-operator-acceptance--pending)
 for the disposable browser runner and the three release acceptance workflows.
+
+### Historical analytics (Phase 17)
+
+Open **Analytics** in the administrator navigation (`/dashboard/analytics`).
+Nothing is queried on page entry or when the date selection changes. The
+selection defaults to the last 30 completed UTC days. You can also choose the
+last 1 or 7 completed UTC days. The current UTC day is excluded.
+Charts have exact-value tables; gaps in duration series mean no qualifying
+sample.
+
+Press **Generate report** to request the selected interval. While it runs, the
+page shows an animated skeleton, a spinner and a live-region message; the query
+buttons are disabled. The date choice stays in the URL.
+**Refresh** re-reads the same interval after the database-wide 30-second
+cooldown. A `429` shows the remaining `Retry-After` time. A same-range refresh
+keeps the previous snapshot labelled with its original `as_of`; changing the
+range removes it. Stale responses, signed-out sessions and account changes do
+not restore old data. The same-origin handler keeps the bearer on the server.
+There is no polling or automatic retry. The existing native browser back-forward
+restoration limitation still applies.
+
+The page labels recorded and retained history and distinguishes zero,
+insufficient data, limited coverage, unavailable sources and errors. Current
+ratings belong to the assistant-message creation cohort, and tool metrics are
+recorded executions only. Live backlog and budgets remain in Overview and AI
+Operations. See the [API runbook](../../services/api/README.md#historical-administrator-analytics-phase-17)
+for metric definitions and the three disposable operator workflows.
+
+Release acceptance for this page is blocked on the mixed-workload performance
+gate. The three operator workflows are pending developer confirmation. See the
+[Part 3 record](../../docs/roadmap.md#part-3--final-regression-and-release-acceptance).

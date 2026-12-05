@@ -10,6 +10,7 @@ const destinations = [
   ["/dashboard/escalations", "Escalations"],
   ["/dashboard/knowledge-base", "Knowledge base"],
   ["/dashboard/ai-operations", "AI operations"],
+  ["/dashboard/analytics", "Analytics"],
 ] as const;
 
 export function DashboardNavigation() {

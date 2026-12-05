@@ -182,11 +182,10 @@ class TestRouteContract:
 
         # `require_role("admin")` is bound at import time; its closure
         # carries the trusted role tuple resolved server-side.
-        cells = [
-            cell.cell_contents
-            for cell in admin_router.metrics_access.__closure__
-        ]
-        assert cells == [("admin",)]
+        dependency = admin_router.metrics_access
+        captured = dict(zip(dependency.__code__.co_freevars,
+                            (cell.cell_contents for cell in dependency.__closure__), strict=True))
+        assert captured["roles"] == ("admin",)
 
     def test_unauthenticated_request_returns_401(
         self, client, registry, monkeypatch

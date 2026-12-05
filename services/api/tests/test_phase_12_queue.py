@@ -94,6 +94,7 @@ def test_worker_login_and_effective_privileges(queue_db):
             "escalation_review_facts(uuid)",
             "admin_escalation_queue(text, text, integer, integer)",
             "admin_overview(uuid)",
+            "admin_analytics(uuid, integer, date, date)",
             "admin_document_list(uuid, integer, integer, document_status, document_visibility, uuid)",
             "admin_ai_operations(uuid)",
             "account_is_active(uuid)",
@@ -127,7 +128,11 @@ def test_worker_login_and_effective_privileges(queue_db):
             if api:
                 allowed.add("shoppilot_api")
             assert set(grantees) == allowed, name
-            assert settings == ['search_path=""'] and owner == "postgres", name
+            expected = ['search_path=""']
+            if name == "admin_analytics(uuid, integer, date, date)":
+                expected.extend(("TimeZone=UTC", "work_mem=32MB", "plan_cache_mode=force_custom_plan",
+                                 "enable_nestloop=off"))
+            assert settings == expected and owner == "postgres", name
             if worker or api:
                 assert definer, name
         assert admin.execute(

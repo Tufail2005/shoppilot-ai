@@ -6,6 +6,27 @@ const fixture = process.env.E2E_PHASE13_ROLLBACK ? JSON.parse(process.env.E2E_PH
 } : null;
 const handoffAvailable = process.env.E2E_ROLLBACK_PHASE === "reactivation" || process.env.E2E_PHASE14_ROLLBACK === "1";
 
+test("Phase 17 adds Analytics only after reactivation", async ({ page }) => {
+  const account = process.env.E2E_PHASE17_ROLLBACK;
+  test.skip(!account, "Run through the disposable Phase 17 rollback runner.");
+  await page.goto("/dashboard");
+  await signIn(page, JSON.parse(account!) as TestUser);
+  const nav = page.getByRole("navigation", { name: "Administrator workspace" });
+  for (const name of ["Overview", "Tickets", "Escalations", "Knowledge base", "AI operations"]) {
+    await expect(nav.getByRole("link", { name, exact: true })).toBeVisible();
+  }
+  const analytics = nav.getByRole("link", { name: "Analytics", exact: true });
+  if (process.env.E2E_ROLLBACK_PHASE === "rollback") {
+    await expect(analytics).toHaveCount(0);
+    expect((await page.goto("/dashboard/analytics"))?.status()).toBe(404);
+  } else {
+    await analytics.click();
+    await expect(page.getByRole("button", { name: "Generate report" })).toBeVisible();
+    await page.getByRole("button", { name: "Generate report" }).click();
+    await expect(page.getByRole("heading", { name: "Ticket activity", exact: true })).toBeVisible({ timeout: 20000 });
+  }
+});
+
 test("Phase 13 rollback and reactivation keep the exact customer visibility boundary", async ({ browser, page }) => {
   test.skip(!fixture, "Run through the disposable Phase 13 rollback runner.");
   const { customer, admin, owned, escalation } = fixture!;

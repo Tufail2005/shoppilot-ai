@@ -34,6 +34,26 @@ async def admit_attempt(pool, operation: str, actor: UUID) -> None:
         await admit(cursor, operation, actor)
 
 
+async def admit_analytics(cursor, actor: UUID) -> None:
+    """Consume the database-wide analytics cooldown in its own committed transaction."""
+    await cursor.execute("SELECT shoppilot_guardrail.admit_analytics(%s)", (actor,))
+    retry, = await cursor.fetchone()
+    if retry == -1:
+        record_guardrail_outcome("access_denied")
+        raise HTTPException(403, "Insufficient permissions")
+    if retry == -2:
+        # The database is already executing customer work; the aggregate would
+        # displace it. Nothing was consumed, so an explicit retry can succeed.
+        record_guardrail_outcome("request_busy")
+        raise HTTPException(503, "Analytics is busy with customer requests. Try again shortly.",
+                            headers={"Retry-After": "2"})
+    if retry:
+        record_guardrail_outcome("request_rate_limit")
+        raise HTTPException(429, "Analytics was requested recently. Try again shortly.",
+                            headers={"Retry-After": str(retry)})
+    record_guardrail_outcome("request_admitted")
+
+
 def connection_bucket(client) -> UUID:
     try:
         address = ipaddress.ip_address(client.host).packed if client else b""
