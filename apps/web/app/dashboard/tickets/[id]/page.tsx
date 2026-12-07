@@ -38,19 +38,33 @@ export default async function AdminTicket({ params, searchParams }: PageProps<"/
 
   return (
     <main className={commerceMain}>
-      <Link href="/dashboard/tickets" prefetch={false} className="underline">Back to tickets</Link>
-      <header className={commerceCard}>
-        <h1 className="wrap-anywhere text-3xl font-semibold">{ticket.subject}</h1>
-        <p className="break-all text-sm">Ticket {ticket.id}</p>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="wrap-anywhere">{ticket.subject}</h1>
+          <p className="sp-muted break-all text-sm">Ticket {ticket.id}</p>
+        </div>
+        <Link href="/dashboard/tickets" prefetch={false} className="sp-button">Back to tickets</Link>
+      </header>
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(18rem,1fr)_minmax(0,2fr)]">
+      <div className="min-w-0 space-y-4">
+      <section className={commerceCard}>
+        <h2 className="font-semibold">Ticket details</h2>
+        <div>
+          <p className="sp-muted text-sm">Customer</p>
+          {ticket.customer_label?.display_name && <p className="wrap-anywhere font-medium">{ticket.customer_label.display_name}</p>}
+          <p className="sp-muted wrap-anywhere text-xs">{ticket.customer_id}</p>
+        </div>
         <TicketFacts accountId={access.me.id} ticket={"error" in state ? ticket : {
           ...ticket, status: state.status, priority: state.priority,
           assigned_to_type: state.assignment.type, assigned_admin_id: state.assignment.admin_id,
         }} />
-      </header>
+      </section>
       <section className={commerceCard}>
         <h2 className="text-xl font-semibold">Customer request</h2>
         <p className="whitespace-pre-wrap wrap-anywhere">{ticket.description ?? "No description provided."}</p>
-        {ticket.order_id ? <p className="break-words">Related order <span className="break-all">{ticket.order_id}</span>
+        {ticket.order_id ? <p className="wrap-anywhere">Related order {order && !("error" in order)
+          ? <Link href={`/dashboard/orders/${order.id}`} prefetch={false} className="text-[var(--accent)] underline">{order.id}</Link>
+          : <span>{ticket.order_id}</span>}
           {order && ("error" in order
             ? order.error instanceof ApiError && order.error.status === 404
               ? " · Associated order was not found."
@@ -70,16 +84,18 @@ export default async function AdminTicket({ params, searchParams }: PageProps<"/
           {state.reply.awaiting_customer && <p className="break-all">Waiting for customer clarification
             {state.reply.clarification_id ? ` · ${state.reply.clarification_id}` : " · No bound clarification available"}</p>}
       </section>}
-      <TicketActions key={`${access.me.id}:${id}`} accountId={access.me.id} ticketId={id} state={"error" in state ? null : state} />
+      </div>
+      <div className="min-w-0 space-y-4">
       <section className={commerceCard}>
         <h2 className="text-xl font-semibold">Ticket messages</h2>
+        <p className="sp-muted text-sm">Conversation and administrator-only notes.</p>
         {"error" in messages ? <AdminReadFailure resource="ticket messages" href={href} /> : <>
           {messages.items.length === 0 && <p>No messages on this page.</p>}
-          <ol className="divide-y divide-slate-200">
+          <ol className="space-y-3">
             {messages.items.map((message) => (
-              <li className={`space-y-1 p-3 ${message.is_internal ? "bg-amber-50" : ""}`} key={message.id}>
+              <li className={`space-y-1 rounded-lg border border-[var(--line)] p-3 ${message.is_internal ? "bg-amber-50" : "bg-[var(--canvas)]"}`} key={message.id}>
                 <p className="font-medium">{message.is_internal ? "Private internal note · " : ""}{senderLabels[message.sender_type]}
-                  {" · "}<Timestamp value={message.created_at} /></p>
+                  {" · "}<span className="sp-muted text-xs"><Timestamp value={message.created_at} /></span></p>
                 {!("error" in state) && state.reply.clarification_id === message.id && <p>Current clarification request</p>}
                 <p className="whitespace-pre-wrap wrap-anywhere">{message.content}</p>
                 {message.citations?.map((citation) => <p className="break-words" key={citation.chunk_id}>Source: {citation.document_title}</p>)}
@@ -90,6 +106,9 @@ export default async function AdminTicket({ params, searchParams }: PageProps<"/
           {offset < lastOffset && <Link prefetch={false} href={pageHref(path, lastOffset, "messages")} className="underline">Latest page</Link>}
         </>}
       </section>
+      <TicketActions key={`${access.me.id}:${id}`} accountId={access.me.id} ticketId={id} state={"error" in state ? null : state} />
+      </div>
+      </div>
     </main>
   );
 }

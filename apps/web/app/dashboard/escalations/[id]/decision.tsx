@@ -28,12 +28,12 @@ export function EscalationDecision({ accountId, detail }: {
   const marker = detail?.proposal.fingerprint;
   const current = selection !== null && selection.marker === marker && actions.includes(selection.action);
   return (
-    <section className="space-y-2 rounded-xl border border-black/10 bg-white p-5">
+    <section className="sp-card space-y-2">
       <h2 className="text-xl font-semibold">Human decision</h2>
       <WorkspaceRefresh resource="the escalation review" label="Refresh review" hasSnapshot={!!detail} />
       {!actions.length && <p>No decision is available for this review.</p>}
       <div className="flex flex-wrap gap-2">
-        {actions.map((action) => <button className="rounded border px-3 py-1 disabled:opacity-50" key={action} type="button"
+        {actions.map((action) => <button className={`sp-button ${action === "approve" ? "sp-primary" : ""}`} key={action} type="button"
           disabled={mutation.busy || mutation.pending}
           onClick={() => {
             if (!marker) return;
@@ -44,7 +44,7 @@ export function EscalationDecision({ accountId, detail }: {
       <p role="status" className={!mutation.busy && !mutation.notice ? "sr-only" : undefined}>
         {mutation.notice || (mutation.busy && "Submitting the decision…")}
       </p>
-      {mutation.pending && <button className="rounded border px-3 py-1" type="button" disabled={mutation.busy}
+      {mutation.pending && <button className="sp-button" type="button" disabled={mutation.busy}
         onClick={mutation.retry}>Retry same request</button>}
       {selection && <ConfirmationDialog title={confirmation[selection.action]} confirmLabel={confirmation[selection.action]}
         disabled={!current || mutation.busy || mutation.pending || (selection.action === "reject" && !validReviewReason(reason))}
@@ -65,7 +65,7 @@ export function EscalationDecision({ accountId, detail }: {
               selection.action === "acknowledge" ? <p>Record review of the existing internal approval.
                 This does not approve a new refund, create another reservation, settle payment, or complete fulfillment.</p> : (
                 <label className="block">Private rejection reason (3–500 characters after normalization)
-                  <textarea required maxLength={4000} className="block w-full rounded border p-2" value={reason}
+                  <textarea required maxLength={4000} className="sp-input block w-full" value={reason}
                     onChange={(event) => setReason(event.target.value)} />
                 </label>
               )}

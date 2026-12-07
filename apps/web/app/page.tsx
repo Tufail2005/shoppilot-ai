@@ -5,6 +5,7 @@ import { HowItWorks } from "./components/home/how-it-works";
 import { Navbar } from "./components/home/navbar";
 import { getApiHealth } from "@/lib/api";
 import { navigationAccount } from "@/lib/customer-session";
+import styles from "./public-page.module.css";
 
 export default async function Home() {
   const me = await navigationAccount();
@@ -18,10 +19,9 @@ export default async function Home() {
   }
 
   return (
-    <main className="min-h-screen overflow-x-hidden bg-[#f7f5f0] text-[#171717]">
+    <main className={`${styles.page} min-h-screen overflow-x-hidden bg-[#f7f5f0] text-[#171717]`}>
       <Navbar me={me} publicPage />
-      <Hero />
-      {/* <Stats /> */}
+      <Hero workspace={me?.role === "admin" ? "/dashboard" : me?.role === "customer" ? "/chat" : undefined} />
       <HowItWorks />
       <Architecture />
       <Footer apiStatus={apiStatus} />

@@ -141,29 +141,26 @@ export function TicketEditor({ accountId, initialOrder, initialSubject = "", ini
   }
 
   return (
-    <form onSubmit={submit} className="space-y-4">
-      <fieldset disabled={locked} className="space-y-4 disabled:opacity-80">
-        <div>
+    <form onSubmit={submit} className="space-y-4 text-sm">
+      <fieldset disabled={locked} className="grid min-w-0 items-start gap-4 disabled:opacity-80 md:grid-cols-2">
+        <div className="min-w-0 space-y-1">
           <label htmlFor={`${id}-subject`} className="block font-medium">Subject</label>
           <input id={`${id}-subject`} value={subject} onChange={(event) => setSubject(event.target.value)}
-            required className="w-full rounded-lg border border-slate-400 bg-white p-2 text-slate-950" />
+            required placeholder="For example, an item arrived damaged" className="sp-input w-full" />
         </div>
-        <div>
-          <label htmlFor={`${id}-description`} className="block font-medium">Description (optional)</label>
-          <textarea id={`${id}-description`} value={description} onChange={(event) => setDescription(event.target.value)}
-            rows={4} className="w-full rounded-lg border border-slate-400 bg-white p-2 text-slate-950" />
-        </div>
-        <div className="space-y-2">
+        <div className="min-w-0 space-y-1">
           <p className="font-medium">Related order (optional)</p>
-          <p className="break-all">{selectedOrder ? `Order ${selectedOrder.id} · ${statusLabel(selectedOrder.status)}` : "No related order"}</p>
-          {selectedOrder && <button type="button" className="mr-3 underline" onClick={() => setOrder(null)}>Remove order</button>}
-          {!chooseOrder && <button type="button" className="underline" onClick={() => loadOrders(0)}>Choose an order</button>}
+          <p className="sp-muted [overflow-wrap:anywhere]">{selectedOrder ? `Order ${selectedOrder.id} · ${statusLabel(selectedOrder.status)}` : "No related order"}</p>
+          <div className="sp-actions">
+            {selectedOrder && <button type="button" className="sp-button" onClick={() => setOrder(null)}>Remove order</button>}
+            {!chooseOrder && <button type="button" className="sp-button" onClick={() => loadOrders(0)}>Choose an order</button>}
+          </div>
           {chooseOrder && (
             <div className="space-y-2">
               {orderError ? <p role="alert">Could not load orders. <button type="button" className="underline" onClick={() => loadOrders(offset)}>Try again</button></p>
                 : orderPage ? (
                   <>
-                    {orderPage.items.length ? <select aria-label="Choose a related order" className="w-full rounded border bg-white p-2 text-slate-950"
+                    {orderPage.items.length ? <select aria-label="Choose a related order" className="sp-input w-full"
                       value={orderPage.items.some(({ id }) => id === selectedOrder?.id) ? selectedOrder?.id : ""}
                       onChange={(event) => {
                         setSelectedAfterClear(orderContextCleared);
@@ -174,32 +171,37 @@ export function TicketEditor({ accountId, initialOrder, initialSubject = "", ini
                         <option key={item.id} value={item.id}>Order {item.id} · {statusLabel(item.status)}</option>
                       ))}
                     </select> : <p>No orders on this page.</p>}
-                    <div className="flex gap-3">
-                      {offset > 0 && <button type="button" className="underline" onClick={() => loadOrders(offset - orderPage.limit)}>Previous orders</button>}
+                    <div className="sp-actions">
+                      {offset > 0 && <button type="button" className="sp-button" onClick={() => loadOrders(offset - orderPage.limit)}>Previous orders</button>}
                       {offset + orderPage.limit < orderPage.total && (
-                        <button type="button" className="underline" onClick={() => loadOrders(offset + orderPage.limit)}>Next orders</button>
+                        <button type="button" className="sp-button" onClick={() => loadOrders(offset + orderPage.limit)}>Next orders</button>
                       )}
                     </div>
                   </>
                 ) : <p role="status">Loading orders…</p>}
-              <button type="button" className="underline" onClick={() => setChooseOrder(false)}>Close order selector</button>
+              <button type="button" className="sp-button" onClick={() => setChooseOrder(false)}>Close order selector</button>
             </div>
           )}
+        </div>
+        <div className="min-w-0 space-y-1 md:col-span-2">
+          <label htmlFor={`${id}-description`} className="block font-medium">Description (optional)</label>
+          <textarea id={`${id}-description`} value={description} onChange={(event) => setDescription(event.target.value)}
+            placeholder="Tell us what happened and how we can help" rows={5} className="sp-input w-full" />
         </div>
       </fieldset>
       {error && <p role="alert">{error}</p>}
       {warning && <p role="status">{warning}</p>}
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="sp-actions justify-end border-t border-[var(--line)] pt-3">
+        {submission === "idle" && onCancel && <button type="button" className="sp-button" onClick={onCancel}>Cancel</button>}
         <button type="submit" disabled={submission === "pending" || submission === "confirmed"}
-          className="rounded-lg bg-indigo-600 px-4 py-2 text-white disabled:opacity-60">
+          className="sp-primary">
           {submission === "pending" ? "Submitting…" : submission === "confirmed" ? "Ticket created"
             : submission === "uncertain" ? "Retry same request" : confirmLabel}
         </button>
-        {submission === "idle" && onCancel && <button type="button" className="underline" onClick={onCancel}>Cancel</button>}
         {submission === "uncertain" && (
           <>
-            <Link href="/tickets" prefetch={false} className="underline">My Tickets</Link>
-            <button type="button" className="underline" onClick={() => {
+            <Link href="/tickets" prefetch={false} className="sp-button">My Tickets</Link>
+            <button type="button" className="sp-button" onClick={() => {
               attempt.current = null;
               setSubmission("idle");
               setError(null);

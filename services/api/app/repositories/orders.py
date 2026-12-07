@@ -30,51 +30,49 @@ async def list_orders(
     *,
     limit: int,
     offset: int,
-    customer_id: uuid.UUID | None, 
+    customer_id: uuid.UUID | None,
+    status: str | None = None,
+    order_id: uuid.UUID | None = None,
+    include_item_summary: bool = False,
 ) -> tuple[list[dict], int]:
-    
-    params: list = []
-    where_sql = ""
-
-    # A customer_id means customer-scoped access.
-    # None means all orders, decided by the service layer.
-    if customer_id is not None:
-        where_sql = "WHERE customer_id = %s"
-        params.append(customer_id)
-
-    # Count the orders in the permitted scope.
-    count_sql = f"""
-        SELECT count(*)
-        FROM public.orders
-        {where_sql}
-    """
-
-    await cursor.execute(count_sql, params)
-    row = await cursor.fetchone()
-    total = row[0] if row else 0
-
-    # Fetch the requested page.
-    page_sql = f"""
-        SELECT {_ORDER_COLUMNS}
-        FROM public.orders
-        {where_sql}
-        ORDER BY created_at DESC, id
-        LIMIT %s OFFSET %s
-    """
-
-    page_params = params + [limit, offset]
-
-    await cursor.execute(page_sql, page_params)
+    filters = [
+        ("customer_id = %s", customer_id),
+        ("status = %s", status),
+        ("id = %s", order_id),
+    ]
+    predicates = [sql for sql, value in filters if value is not None]
+    where_sql = "WHERE " + " AND ".join(predicates) if predicates else ""
+    params = [value for _, value in filters if value is not None]
+    # Item reads run only against the authorized, bounded page.
+    summary_sql = """
+        , jsonb_build_object(
+            'line_count', (SELECT count(*) FROM public.order_items WHERE order_id = page.id),
+            'first_product_name', (
+                SELECT left(p.name, 200)
+                FROM public.order_items oi JOIN public.products p ON p.id = oi.product_id
+                WHERE oi.order_id = page.id
+                ORDER BY oi.created_at, oi.id LIMIT 1
+            )
+        ) AS item_summary
+    """ if include_item_summary else ""
+    await cursor.execute(
+        f"""
+        WITH filtered AS NOT MATERIALIZED (
+            SELECT {_ORDER_COLUMNS} FROM public.orders {where_sql}
+        ), page AS MATERIALIZED (
+            SELECT * FROM filtered ORDER BY created_at DESC, id LIMIT %s OFFSET %s
+        )
+        SELECT totals.total, page.* {summary_sql}
+        FROM (SELECT count(*) AS total FROM filtered) totals
+        LEFT JOIN page ON true
+        ORDER BY page.created_at DESC, page.id
+        """,
+        [*params, limit, offset],
+    )
     rows = await cursor.fetchall()
 
-    column_names = [column.name for column in cursor.description]
-
-    items = [
-        dict(zip(column_names, row, strict=True))
-        for row in rows
-    ]
-
-    return items, total
+    columns = [column.name for column in cursor.description[1:]]
+    return [dict(zip(columns, row[1:], strict=True)) for row in rows if row[1] is not None], rows[0][0]
 
 
 async def get_order(

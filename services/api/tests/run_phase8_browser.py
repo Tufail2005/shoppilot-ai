@@ -310,6 +310,8 @@ def verify_overview_browser(playwright, env, output):
         pdf.write_bytes(_build_pdf(["Synthetic administrator guide. The return window is within 30 days."]))
         fixtures = HandoffFixtures(conn)
         document = None
+        internal = None
+        public = None
         try:
             ticket = fixtures.ticket(status="open")
             subject = "Long administrator ticket subject " + "T" * 150
@@ -339,12 +341,46 @@ def verify_overview_browser(playwright, env, output):
                     "document": str(document), "title": title,
                 })}, check=True,
             )
+            # Seed scoped, cited answers through real retrieval with the controlled provider.
+            # The workspaces spec deletes its fixture document, so the answer fixture is separate.
+            internal = conn.execute(
+                "insert into public.documents(title,storage_path,status,visibility) "
+                "values (%s,%s,'ready','internal') returning id",
+                (title, f"phase18a-internal-{uuid.uuid4()}.pdf"),
+            ).fetchone()[0]
+            public = conn.execute(
+                "insert into public.documents(title,storage_path,status,visibility) "
+                "values ('Store returns policy',%s,'ready','public') returning id",
+                (f"phase18a-public-{uuid.uuid4()}.pdf",),
+            ).fetchone()[0]
+            try:
+                vector = "[1," + ",".join(["0"] * 767) + "]"
+                match = "Customers may return an eligible product within 30 days."
+                # Rank the internal document first for admins without changing what customers can retrieve.
+                public_vector = "[1,0.1," + ",".join(["0"] * 766) + "]"
+                for doc, embedding in [(internal, vector), (public, public_vector)]:
+                    conn.execute(
+                        "insert into public.document_chunks(document_id,chunk_index,content,embedding) "
+                        "values (%s,0,%s,%s::extensions.vector)",
+                        (doc, match, embedding),
+                    )
+                product = conn.execute("select id from public.products order by id limit 1").fetchone()[0]
+                subprocess.run(
+                    [*playwright, "--output", f"{output}-phase18a", "phase18a.spec.ts"],
+                    cwd=WEB, env=env | {"E2E_PHASE18A_FIXTURE": json.dumps({
+                        "ticket": str(ticket), "escalation": str(escalation), "product": str(product),
+                        "internalTitle": title,
+                    })}, check=True,
+                )
+            finally:
+                conn.execute("delete from public.documents where id=%s", (public,))
         finally:
             # A failed ingestion leaves its stored file; the product treats that
             # cleanup as best effort, so the disposable harness removes it.
             cleanup_browser_documents(conn, env, "e2e-workspaces-%")
-            if document is not None:
-                conn.execute("delete from public.documents where id=%s", (document,))
+            for created in (document, internal, public):
+                if created is not None:
+                    conn.execute("delete from public.documents where id=%s", (created,))
             fixtures.cleanup()
 
 

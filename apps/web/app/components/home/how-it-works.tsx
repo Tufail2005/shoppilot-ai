@@ -18,7 +18,7 @@ const steps = [
     number: "02",
     title: "Take action",
     description:
-      "It can check orders, update information, create tickets, or trigger workflows across your tools.",
+      "It can check order status, answer product and policy questions, and help customers create support tickets.",
     icon: Zap,
   },
   {
@@ -32,7 +32,7 @@ const steps = [
     number: "04",
     title: "Get better over time",
     description:
-      "Learn from every conversation to improve answers, workflows, and support operations.",
+      "Review support conversations and keep your knowledge base up to date to improve future answers.",
     icon: TrendingUp,
   },
 ];
@@ -61,8 +61,8 @@ export function HowItWorks() {
           </h2>
 
           <p className="mt-6 max-w-[420px] text-[17px] leading-relaxed text-gray-700 font-medium">
-            ShopPilot connects your store, data, and AI agents so your support
-            team can handle customer requests end-to-end.
+            ShopPilot brings product, order, and policy information together so your support
+            team can help customers in one place.
           </p>
 
           <div className="mt-10">

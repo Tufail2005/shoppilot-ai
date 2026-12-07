@@ -10,5 +10,6 @@ export function NewTicketForm({ accountId, order }: {
 }) {
   const router = useRouter();
   return <TicketEditor accountId={accountId} initialOrder={order} confirmLabel="Create ticket"
+    onCancel={() => router.push("/tickets")}
     onSuccess={(ticket) => router.replace(`/tickets/${ticket.id}`)} />;
 }

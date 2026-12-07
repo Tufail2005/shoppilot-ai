@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useReducer,
   useRef,
   useState,
@@ -30,6 +31,10 @@ import { TicketEditor } from "../tickets/ticket-editor";
 
 const PAGE_SIZE = 50;
 const MAX_MESSAGE_CHARS = 3200;
+const suggestions = ["What is the return policy?", "How do I cancel an order?", "Show me my orders."];
+const messageTime = new Intl.DateTimeFormat("en", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+});
 
 function newId(): string {
   return crypto.randomUUID();
@@ -62,9 +67,12 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
   const customerVersion = useRef(0);
   const conversationVersion = useRef(0);
   const lastSend = useRef<PendingSend | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  const historyAnchor = useRef<{ element: HTMLElement; top: number } | null>(null);
 
   const [token, setToken] = useState<string | null>(null);
-  const [userId, setUserId] = useState<string | null>(null);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState(initialConversation);
   const [order, setOrder] = useState(initialOrder);
@@ -81,6 +89,18 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
   useEffect(() => {
     historyRef.current = chat.messages;
+  }, [chat.messages]);
+
+  useLayoutEffect(() => {
+    const transcript = transcriptRef.current;
+    if (!transcript) return;
+    const anchor = historyAnchor.current;
+    historyAnchor.current = null;
+    if (anchor?.element.isConnected) {
+      transcript.scrollTop += anchor.element.getBoundingClientRect().top - transcript.getBoundingClientRect().top - anchor.top;
+    } else if (followLatest.current) {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
   }, [chat.messages]);
 
   const supabase = useCallback(() => {
@@ -102,6 +122,8 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     abortRef.current = null;
     sendingRef.current = false;
     historyRef.current = [];
+    historyAnchor.current = null;
+    followLatest.current = true;
   }, []);
 
   const leaveConversation = useCallback(() => {
@@ -127,7 +149,6 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
     dispatch({ type: "reset" });
     setToken(null);
-    setUserId(null);
     setConversations([]);
     setSelectedId(null);
     setOrder(null);
@@ -173,6 +194,11 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
           return;
         }
 
+        const transcript = transcriptRef.current;
+        const element = append ? transcript?.querySelector("article") : null;
+        if (transcript && element) {
+          historyAnchor.current = { element, top: element.getBoundingClientRect().top - transcript.getBoundingClientRect().top };
+        }
         setHistoryTotal(data.total);
         dispatch({
           type: "history",
@@ -243,7 +269,6 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
       }
 
       userIdRef.current = session.user.id;
-      setUserId(session.user.id);
       setToken(session.access_token);
     });
 
@@ -343,6 +368,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     const { conversationId, optimistic } = attempt;
     const requestId = newId();
     sendingRef.current = true;
+    followLatest.current = true;
     lastSend.current = attempt;
     setLoadError(null);
     setFeedbackError(null);
@@ -457,170 +483,132 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     }
   })();
 
+  const awaitingAnswer = chat.status === "sending" || chat.status === "streaming";
+  const hasOlderMessages = historyTotal > chat.messages.filter((message) => !message.optimistic).length;
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100">
-      <div className="mx-auto flex min-h-screen max-w-6xl flex-col gap-4 p-4 lg:flex-row">
-        <aside className="w-full shrink-0 rounded-2xl bg-slate-900 p-4 lg:w-72">
-          <div className="flex items-center justify-between gap-2">
-            <h1 className="text-lg font-semibold">Support chat</h1>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleNewConversation}
-            className="mt-4 w-full rounded-xl bg-indigo-500 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-400"
-          >
-            New conversation
-          </button>
-
-          <nav aria-label="Conversations" className="mt-4 space-y-1">
-            {conversations.map((conversation) => (
-              <button
-                key={conversation.id}
-                type="button"
-                onClick={() => selectConversation(conversation.id)}
-                aria-current={
-                  selectedId === conversation.id ? "true" : undefined
-                }
-                className={`block w-full truncate rounded-lg px-3 py-2 text-left text-sm ${
-                  selectedId === conversation.id
-                    ? "bg-slate-700 text-white"
-                    : "text-slate-300 hover:bg-slate-800"
-                }`}
-              >
-                {conversation.title || "Untitled conversation"}
-              </button>
-            ))}
-          </nav>
+    <main className="sp-main">
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1>Support chat</h1>
+          <p className="sp-muted mt-1 text-sm">Ask the AI assistant about store policies, orders, or support.</p>
+        </div>
+        <div className="sp-actions">
+          <button type="button" className="sp-button" disabled={!token || Boolean(ticketDraft)}
+            onClick={() => {
+              setCreatedTicket(null);
+              setTicketDraft({ subject: "", description: "", order: orderRef.current });
+            }}>Create ticket</button>
+          <button type="button" className="sp-primary" onClick={handleNewConversation}>New conversation</button>
+        </div>
+      </header>
+      <div className="sp-card grid items-stretch !p-0 md:grid-cols-[minmax(0,1fr)_minmax(0,3fr)]">
+        <aside className="min-w-0 space-y-2 border-b border-[var(--line)] bg-[var(--canvas)] p-3 md:rounded-l-xl md:border-r md:border-b-0" aria-labelledby="chat-history">
+          <h2 id="chat-history" className="text-sm font-semibold">Conversation history</h2>
+          {conversations.length ? (
+            <nav aria-label="Conversations" className="flex max-h-24 flex-wrap gap-1 overflow-y-auto p-1 md:max-h-[65dvh] md:flex-col md:flex-nowrap">
+              {conversations.map((conversation) => (
+                <button key={conversation.id} type="button" onClick={() => selectConversation(conversation.id)}
+                  aria-current={selectedId === conversation.id ? "true" : undefined}
+                  className={`min-w-0 max-w-full shrink-0 truncate rounded-lg px-2 py-2 text-left text-sm ${
+                    selectedId === conversation.id
+                      ? "bg-[var(--surface)] font-semibold text-[var(--accent)]"
+                      : "sp-muted hover:bg-[var(--surface)]"
+                  }`}>
+                  {conversation.title || "Untitled conversation"}
+                </button>
+              ))}
+            </nav>
+          ) : <p className="sp-muted text-xs">Your recent conversations will appear here.</p>}
         </aside>
 
-        <section className="flex min-h-[70vh] flex-1 flex-col rounded-2xl bg-slate-900">
-          <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-            <p className="text-sm text-slate-300">
-              {selectedId ? "Conversation" : "New conversation"}
-            </p>
-            <p className="text-xs text-slate-500" aria-hidden="true">
-              {userId ? "Signed in" : ""}
-            </p>
-            <button type="button" disabled={!token || Boolean(ticketDraft)} className="text-sm underline disabled:opacity-50"
-              onClick={() => {
-                setCreatedTicket(null);
-                setTicketDraft({ subject: "", description: "", order: orderRef.current });
-              }}>Create ticket</button>
+        <section className="min-w-0" aria-label="Support assistant">
+          <div className="border-b border-[var(--line)] px-4 py-3 text-sm font-semibold [overflow-wrap:anywhere]">
+            {selectedId ? conversations.find(({ id }) => id === selectedId)?.title || "Conversation" : "New conversation"}
           </div>
 
           {workspaceNotices.length > 0 && (
-            <div role="status" className="space-y-2 border-b border-slate-800 p-4">
+            <div role="status" className="space-y-2 border-b border-[var(--line)] p-4 text-sm">
               {workspaceNotices.map((notice) => <p key={notice}>{notice}</p>)}
-              <button type="button" className="underline" onClick={() => clearOrder(selectedId)}>Clear selection</button>
+              <button type="button" className="sp-button" onClick={() => clearOrder(selectedId)}>Clear selection</button>
             </div>
           )}
           {order && (
-            <section aria-label="Selected order" className="space-y-2 border-b border-slate-800 p-4">
-              <p className="break-all">
-                <Link href={`/orders/${order.id}`} prefetch={false} className="underline">Order {order.id}</Link>
-                {" · "}{statusLabel(order.status)}
-              </p>
-              <p className="text-sm text-slate-300">AI answers from the store knowledge base. It cannot inspect live orders, track shipments, or modify orders.</p>
-              <button type="button" className="underline" onClick={() => clearOrder(selectedId)}>Clear order</button>
+            <section aria-label="Selected order" className="space-y-2 border-b border-[var(--line)] p-4 text-sm">
+              <div className="sp-actions justify-between">
+                <div className="sp-actions min-w-0">
+                  <Link href={`/orders/${order.id}`} prefetch={false} className="font-medium text-[var(--accent)] [overflow-wrap:anywhere] hover:underline">Order {order.id}</Link>
+                  <span className="sp-badge" data-status={order.status}>{statusLabel(order.status)}</span>
+                </div>
+                <button type="button" className="sp-button" onClick={() => clearOrder(selectedId)}>Clear order</button>
+              </div>
+              <p className="sp-muted">The assistant can answer questions about store policies and look up saved order records. It cannot inspect live orders, track shipments, or modify orders.</p>
             </section>
           )}
 
-          <div
-            className="flex-1 space-y-4 overflow-y-auto p-4"
-            aria-live="polite"
-            aria-busy={chat.status === "sending" || chat.status === "streaming"}
-          >
-            {loadError && (
-              <p role="alert" className="text-sm text-red-400">
-                {loadError}
-              </p>
+          <div ref={transcriptRef} className="h-[clamp(15rem,48dvh,42rem)] space-y-4 overflow-y-auto p-4 [overflow-anchor:none]"
+            role="region" aria-label="Chat messages" aria-live="polite" aria-busy={awaitingAnswer} tabIndex={0}
+            onScroll={(event) => {
+              const { scrollHeight, clientHeight, scrollTop } = event.currentTarget;
+              followLatest.current = scrollHeight - clientHeight - scrollTop < 32;
+            }}>
+            {loadError && <p role="alert" className="text-sm text-red-800">{loadError}</p>}
+            {loadingHistory && chat.messages.length === 0 && <p role="status" className="sp-muted text-sm">Loading messages…</p>}
+            {chat.messages.length === 0 && !loadError && !loadingHistory && (
+              <div className="mx-auto grid max-w-md justify-items-center gap-2 py-8 text-center sm:py-12">
+                <span aria-hidden="true" className="grid size-11 place-items-center rounded-xl bg-[var(--accent)] text-sm font-semibold text-white">AI</span>
+                <h2 className="text-lg font-semibold">How can I help?</h2>
+                <p className="sp-muted text-sm">Ask about returns, shipping, or your orders. You can also create a support ticket from here.</p>
+              </div>
+            )}
+            {hasOlderMessages && selectedId && (
+              <button type="button" onClick={() => {
+                if (token && !sendingRef.current) void loadMessages(token, selectedId, true);
+              }} disabled={loadingHistory || awaitingAnswer} className="sp-button">
+                {loadingHistory ? "Loading…" : "Load older messages"}
+              </button>
             )}
 
-            {chat.messages.length === 0 && !loadError && (
-              <p className="text-sm text-slate-400">
-                Ask about store policies such as returns and shipping. For live order details, open My orders.
-              </p>
-            )}
-
-            {chat.messages.map((message) => (
-              <article
-                key={message.id}
-                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-6 ${
-                  message.role === "user"
-                    ? "ml-auto bg-indigo-500 text-white"
-                    : "bg-slate-800 text-slate-100"
-                }`}
-              >
-                <p className="whitespace-pre-wrap break-words">
-                  {message.content}
-                </p>
-
-                {message.citations.length > 0 && (
-                  <ol className="mt-2 list-decimal space-y-1 pl-5 text-xs text-slate-400">
-                    {message.citations.map((citation) => (
-                      <li key={`${message.id}:${citation.chunk_id}`}>
-                        {citation.document_title}
-                      </li>
-                    ))}
-                  </ol>
-                )}
-
-                {message.role === "assistant" && !message.optimistic && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      type="button"
-                      aria-label="Helpful answer"
-                      aria-pressed={message.feedback_rating === 1}
-                      onClick={() => handleFeedback(message.id, 1)}
-                      className={`rounded-md px-2 py-1 text-xs ${
-                        message.feedback_rating === 1
-                          ? "bg-emerald-600 text-white"
-                          : "bg-slate-700 text-slate-200 hover:bg-slate-600"
-                      }`}
-                    >
-                      Helpful
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Unhelpful answer"
-                      aria-pressed={message.feedback_rating === -1}
-                      onClick={() => handleFeedback(message.id, -1)}
-                      className={`rounded-md px-2 py-1 text-xs ${
-                        message.feedback_rating === -1
-                          ? "bg-rose-600 text-white"
-                          : "bg-slate-700 text-slate-200 hover:bg-slate-600"
-                      }`}
-                    >
-                      Not helpful
-                    </button>
+            {chat.messages.map((message) => {
+              const createdAt = Date.parse(message.created_at);
+              return (
+                <article key={message.id}
+                  className={`w-fit max-w-[min(92%,43rem)] rounded-xl border border-[var(--line)] px-3 py-2 text-sm ${
+                    message.role === "user" ? "ml-auto bg-[var(--canvas)]" : "bg-[var(--surface)]"
+                  }`}>
+                  <div className="sp-muted mb-1 flex flex-wrap items-baseline gap-x-2 text-xs">
+                    <p className="font-semibold text-[var(--accent)]">{message.role === "assistant" ? "ShopPilot AI" : "You"}</p>
+                    {!message.optimistic && Number.isFinite(createdAt) &&
+                      <time dateTime={message.created_at}>{messageTime.format(createdAt)} UTC</time>}
                   </div>
-                )}
-              </article>
-            ))}
-
-            {historyTotal > chat.messages.filter((m) => !m.optimistic).length &&
-              selectedId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (token && selectedId) {
-                      void loadMessages(token, selectedId, true);
-                    }
-                  }}
-                  disabled={loadingHistory}
-                  className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
-                >
-                  {loadingHistory ? "Loading…" : "Load older messages"}
-                </button>
-              )}
+                  <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+                  {message.citations.length > 0 && (
+                    <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-xs">
+                      <p className="font-semibold">Sources</p>
+                      <ol className="sp-muted list-decimal space-y-1 pl-4 [overflow-wrap:anywhere]">
+                        {message.citations.map((citation) => <li key={citation.chunk_id}>{citation.document_title}</li>)}
+                      </ol>
+                    </div>
+                  )}
+                  {message.role === "assistant" && !message.optimistic && (
+                    <div className="sp-actions mt-2">
+                      <button type="button" aria-label="Helpful answer" aria-pressed={message.feedback_rating === 1}
+                        onClick={() => handleFeedback(message.id, 1)}
+                        className="sp-button !text-xs aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">Helpful</button>
+                      <button type="button" aria-label="Unhelpful answer" aria-pressed={message.feedback_rating === -1}
+                        onClick={() => handleFeedback(message.id, -1)}
+                        className="sp-button !text-xs aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">Not helpful</button>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
           </div>
 
-          <div className="border-t border-slate-800 p-4">
+          <div className="space-y-3 border-t border-[var(--line)] p-4">
             {ticketDraft && (
-              <section aria-label="Ticket draft" className="mb-4 space-y-3 rounded-lg border border-slate-600 p-4">
+              <section aria-label="Ticket draft" className="sp-card space-y-3">
                 <h2 className="text-lg font-semibold">Review your support ticket</h2>
-                <p className="text-sm">Edit the draft before confirming. It will not be submitted until you confirm.</p>
+                <p className="sp-muted text-sm">Edit the draft before confirming. It will not be submitted until you confirm.</p>
                 <TicketEditor accountId={accountId} initialOrder={ticketDraft.order}
                   initialSubject={ticketDraft.subject} initialDescription={ticketDraft.description}
                   orderContextCleared={Boolean(ticketDraft.order && !order)}
@@ -633,28 +621,23 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
               </section>
             )}
             {createdTicket && (
-              <p role="status" className="mb-4 break-all">
+              <p role="status" className="rounded-lg border border-[var(--line)] bg-[var(--canvas)] p-3 text-sm [overflow-wrap:anywhere]">
                 Ticket created.{" "}
-                <Link href={`/tickets/${createdTicket}`} prefetch={false} className="underline">
+                <Link href={`/tickets/${createdTicket}`} prefetch={false} className="font-semibold text-[var(--accent)] hover:underline">
                   View ticket {createdTicket}
                 </Link>
               </p>
             )}
-            <p
-              role="status"
-              className={`mb-2 min-h-5 text-xs ${
-                chat.status === "error" || chat.status === "interrupted"
-                  ? "text-rose-400"
-                  : "text-slate-400"
-              }`}
-            >
+            <p role="status" className={`text-xs ${
+              chat.status === "error" || chat.status === "interrupted" ? "text-red-800" : "sp-muted"
+            }`}>
               {statusText}
             </p>
 
             {!ticketDraft && (chat.status === "interrupted" || chat.status === "error") && (
               <button
                 type="button"
-                className="mb-2 rounded-md bg-slate-800 px-3 py-2 text-xs"
+                className="sp-button"
                 onClick={() => {
                   if (token && lastSend.current) {
                     void sendMessage(token, lastSend.current);
@@ -666,24 +649,35 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
             )}
 
             {feedbackError && (
-              <p role="alert" className="mb-2 text-xs text-rose-400">
+              <p role="alert" className="text-xs text-red-800">
                 {feedbackError}
               </p>
             )}
 
+            {!ticketDraft && !loadingHistory && !awaitingAnswer && (
+              <div className="sp-actions" role="group" aria-label="Suggested questions">
+                {suggestions.map((suggestion) => (
+                  <button type="button" key={suggestion} className="sp-button !text-xs" onClick={() => {
+                    setDraft(suggestion);
+                    composerRef.current?.focus();
+                  }}>{suggestion}</button>
+                ))}
+              </div>
+            )}
             <form onSubmit={handleSend} className="flex items-end gap-2">
               <label htmlFor="chat-message" className="sr-only">
                 Message
               </label>
               <textarea
                 id="chat-message"
+                ref={composerRef}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
                 rows={2}
                 maxLength={MAX_MESSAGE_CHARS}
                 placeholder="Type your message…"
                 disabled={Boolean(ticketDraft)}
-                className="min-h-12 flex-1 resize-none rounded-xl bg-slate-800 px-3 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:ring-2 focus:ring-indigo-500"
+                className="sp-input min-w-0 flex-1 resize-y"
               />
               <button
                 type="submit"
@@ -692,10 +686,9 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
                   Boolean(ticketDraft) ||
                   loadingHistory ||
                   draft.trim().length === 0 ||
-                  chat.status === "sending" ||
-                  chat.status === "streaming"
+                  awaitingAnswer
                 }
-                className="h-12 rounded-xl bg-indigo-500 px-5 text-sm font-medium text-white hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
+                className="sp-primary"
               >
                 Send
               </button>

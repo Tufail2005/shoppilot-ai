@@ -50,9 +50,9 @@ export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publ
             </>
           ) : (
             <span className="hidden items-center gap-6 text-black/60 md:flex">
-              <a href="#product" className="hover:text-black">Product</a>
-              <a href="#workflow" className="hover:text-black">How it works</a>
-              <a href="#architecture" className="hover:text-black">Architecture</a>
+              <Link href="/#product" className="hover:text-black">Product</Link>
+              <Link href="/#workflow" className="hover:text-black">How it works</Link>
+              <Link href="/#architecture" className="hover:text-black">Architecture</Link>
             </span>
           )}
         </nav>

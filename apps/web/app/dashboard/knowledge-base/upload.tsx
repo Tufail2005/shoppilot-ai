@@ -6,8 +6,9 @@ import { useEffect, useRef, useState, useTransition, type FormEvent } from "reac
 import { ApiError } from "@/lib/api";
 import { uploadAdminDocument, type DocumentVisibility } from "@/lib/admin-workspaces";
 import { createClient } from "@/lib/supabase/browser";
+import { pdfSelectionError } from "./pdf-selection";
 
-const button = "rounded border px-3 py-2 disabled:opacity-50";
+const button = "sp-button";
 
 type Result =
   | { kind: "idle" }
@@ -21,6 +22,7 @@ type Result =
 export function DocumentUpload({ accountId }: { accountId: string }) {
   const router = useRouter();
   const request = useRef<AbortController | null>(null);
+  const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [visibility, setVisibility] = useState<DocumentVisibility>("internal");
   const [publicConfirmed, setPublicConfirmed] = useState(false);
@@ -41,9 +43,15 @@ export function DocumentUpload({ accountId }: { accountId: string }) {
     };
   }, [accountId]);
 
-  function reset(nextFile: File | null) {
-    setFile(nextFile);
-    setResult({ kind: "idle" });
+  function selectFiles(files: FileList, dropped = false) {
+    if (uploading || request.current) return;
+    const error = files.length || dropped ? pdfSelectionError(files) : null;
+    setFile(error ? null : files[0] ?? null);
+    setPublicConfirmed(false);
+    setResult(error ? { kind: "refused", message: error } : { kind: "idle" });
+    if (!input.current) return;
+    if (error) input.current.value = "";
+    else if (dropped) input.current.files = files;
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -98,16 +106,32 @@ export function DocumentUpload({ accountId }: { accountId: string }) {
   }
 
   return (
-    <section className="space-y-3 rounded-xl border border-black/10 bg-white p-5">
+    <section id="upload-document" className="sp-card scroll-mt-4 space-y-3" tabIndex={-1}>
       <h2 className="text-xl font-semibold">Upload a document</h2>
+      <p className="sp-muted text-sm">The document title is derived from the file name. Ingestion starts on upload.</p>
       <form className="space-y-3" onSubmit={submit}>
-        <label className="grid gap-1">PDF file (required, up to 20 MiB)
-          <input type="file" accept="application/pdf" required disabled={uploading}
-            onChange={(event) => reset(event.target.files?.[0] ?? null)} />
-        </label>
-        <p className="text-sm">The document title is derived from the file name.</p>
-        <label className="grid gap-1">Visibility
-          <select className="rounded border p-1" value={visibility} disabled={uploading}
+        <div className="grid grid-cols-1 justify-items-center gap-2 rounded-lg border-2 border-dashed border-[var(--line)] bg-[var(--canvas)] px-3 py-5 text-center focus-within:border-[var(--accent)]"
+          onDragOver={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = uploading ? "none" : "copy";
+          }}
+          onDrop={(event) => {
+            if (!event.dataTransfer.types.includes("Files")) return;
+            event.preventDefault();
+            selectFiles(event.dataTransfer.files, true);
+          }}>
+          <svg className="size-7 text-[var(--accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+            <path d="M12 16V4m-4 4 4-4 4 4M4 15v5h16v-5" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+          <label htmlFor="document-pdf" className="font-semibold">Drop a PDF or choose a file</label>
+          <p className="sp-muted text-sm" id="document-pdf-limit">One PDF, up to 20 MiB</p>
+          <input ref={input} id="document-pdf" className="max-w-full text-sm file:mr-2 file:rounded-md file:border-0 file:bg-[var(--surface)] file:px-3 file:py-1.5 file:font-semibold file:text-[var(--accent)]"
+            type="file" accept="application/pdf,.pdf" aria-describedby="document-pdf-limit" required disabled={uploading}
+            onChange={(event) => { if (event.target.files) selectFiles(event.target.files); }} />
+        </div>
+        <label className="grid max-w-sm gap-1 text-sm">Visibility
+          <select className="sp-input" value={visibility} disabled={uploading}
             onChange={(event) => {
               setVisibility(event.target.value as DocumentVisibility);
               setPublicConfirmed(false);
@@ -121,7 +145,7 @@ export function DocumentUpload({ accountId }: { accountId: string }) {
             onChange={(event) => setPublicConfirmed(event.target.checked)} />
           <span>I confirm this document will be readable by customers.</span>
         </label>}
-        <button className={button} type="submit" disabled={!canSubmit}>
+        <button className={`${button} sp-primary`} type="submit" disabled={!canSubmit}>
           {uploading ? "Uploading…" : needsConfirmation ? "Upload public document" : "Upload internal document"}
         </button>
       </form>

@@ -4,7 +4,7 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { getSupabaseServerConfig } from "./lib/supabase/env";
 
-const PROTECTED_PREFIXES = ["/chat", "/dashboard", "/orders", "/tickets"];
+const PROTECTED_PREFIXES = ["/account", "/chat", "/dashboard", "/orders", "/tickets"];
 
 export async function proxy(request: NextRequest) {
   const { url, anonKey, cookieName } = getSupabaseServerConfig();

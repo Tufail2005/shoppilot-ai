@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { safeRedirect } from "@/lib/login-redirect";
+import styles from "../public-page.module.css";
 import { LoginForm } from "./login-form";
 
 export const metadata: Metadata = {
@@ -9,15 +10,11 @@ export const metadata: Metadata = {
   description: "Log in to your ShopPilot AI account.",
 };
 
-export default async function LoginPage({
-  searchParams,
-}: {
-  searchParams: Promise<{ redirectTo?: string | string[] }>;
-}) {
+export default async function LoginPage({ searchParams }: PageProps<"/login">) {
   const { redirectTo } = await searchParams;
 
   return (
-    <main className="min-h-screen bg-slate-950">
+    <main className={`${styles.page} min-h-screen bg-slate-950`}>
       <div className="grid min-h-screen lg:grid-cols-2">
         {/* Left — Branding */}
         <div className="relative hidden overflow-hidden lg:flex">
@@ -44,10 +41,10 @@ export default async function LoginPage({
                 AI-powered customer support
               </div>
 
-              <h1 className="text-5xl font-semibold leading-tight tracking-tight text-white">
+              <p className="text-5xl font-semibold leading-tight tracking-tight text-white">
                 Turn customer conversations into{" "}
                 <span className="text-indigo-400">better experiences.</span>
-              </h1>
+              </p>
 
               <p className="mt-6 max-w-md text-base leading-7 text-slate-400">
                 Let AI handle customer questions, understand your products,
@@ -104,9 +101,9 @@ export default async function LoginPage({
 
             <div className="rounded-2xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
               <div className="mb-8">
-                <h2 className="text-2xl font-semibold tracking-tight text-slate-950">
+                <h1 className="text-2xl font-semibold tracking-tight text-slate-950">
                   Welcome back
-                </h2>
+                </h1>
 
                 <p className="mt-2 text-sm leading-6 text-slate-500">
                   Sign in to your ShopPilot account.

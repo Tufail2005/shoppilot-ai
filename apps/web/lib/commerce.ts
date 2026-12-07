@@ -9,6 +9,8 @@ export type OrderSummary = {
   status: string;
   total: string;
   created_at: string;
+  item_summary?: { line_count: number; first_product_name: string | null };
+  customer_label?: { display_name: string | null };
 };
 
 export type OrderDetail = OrderSummary & {
@@ -37,6 +39,7 @@ export type Ticket = {
   assigned_admin_id: string | null;
   created_at: string;
   updated_at: string;
+  customer_label?: { display_name: string | null };
 };
 export type TicketMessage = {
   id: string;
@@ -86,22 +89,50 @@ export function parseOffset(value: string | string[] | undefined): number {
     offset % PAGE_SIZE === 0 ? offset : 0;
 }
 
-export function pageHref(path: string, offset: number, param = "offset"): string {
-  return offset ? `${path}?${param}=${offset}` : path;
+type Params = Record<string, string | string[] | undefined>;
+export const orderStatuses = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "refunded"] as const;
+export const ticketStatuses = ["open", "in_progress", "waiting_customer", "escalated", "resolved", "closed"] as const;
+export const ticketPriorities = ["low", "medium", "high", "urgent"] as const;
+export type OrderFilters = { status?: string; order_id?: string };
+export type TicketFilters = { status?: TicketStatus; priority?: TicketPriority; order_id?: string };
+
+export function orderFilters(params: Params): OrderFilters {
+  return {
+    status: orderStatuses.find((value) => value === params.status),
+    order_id: uuidParam(params.order_id) ?? undefined,
+  };
 }
 
-function customerView(path: string, offset?: number): string {
+export function ticketFilters(params: Params): TicketFilters {
+  return {
+    status: ticketStatuses.find((value) => value === params.status),
+    priority: ticketPriorities.find((value) => value === params.priority),
+    order_id: uuidParam(params.order_id) ?? undefined,
+  };
+}
+
+export function pageHref(path: string, offset: number, param = "offset", filters: Record<string, string | undefined> = {}): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+  if (offset) query.set(param, String(offset));
+  return query.size ? `${path}?${query}` : path;
+}
+
+function customerView(path: string, offset?: number, filters: Record<string, string | undefined> = {}): string {
   const query = new URLSearchParams({ customer_view: "true" });
   if (offset !== undefined) {
     query.set("limit", String(PAGE_SIZE));
     query.set("offset", String(offset));
   }
+  for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
   return `${path}?${query}`;
 }
 
-export function listOrders(token: string, offset = 0, signal?: AbortSignal) {
+export function listOrders(token: string, offset = 0, signal?: AbortSignal,
+  { include_item_summary, ...filters }: OrderFilters & { include_item_summary?: boolean } = {}) {
   return authenticatedJson<Page<OrderSummary>>(
-    customerView("/orders", offset), token, { signal }, typeof window !== "undefined",
+    customerView("/orders", offset, { ...filters, include_item_summary: include_item_summary ? "true" : undefined }),
+    token, { signal }, typeof window !== "undefined",
   );
 }
 
@@ -109,8 +140,18 @@ export function getOrder(token: string, id: string) {
   return authenticatedJson<OrderDetail>(customerView(`/orders/${id}`), token);
 }
 
-export function listTickets(token: string, offset: number) {
-  return authenticatedJson<Page<Ticket>>(customerView("/tickets", offset), token);
+export function listTickets(token: string, offset: number, filters?: TicketFilters) {
+  return authenticatedJson<Page<Ticket>>(customerView("/tickets", offset, filters), token);
+}
+
+export function listAdminOrders(token: string, offset: number, filters: OrderFilters) {
+  return authenticatedJson<Page<OrderSummary>>(pageHref("/orders", offset, "offset", {
+    ...filters, limit: String(PAGE_SIZE), include_item_summary: "true", include_customer_label: "true",
+  }), token);
+}
+
+export function getAdminOrder(token: string, id: string) {
+  return authenticatedJson<OrderDetail>(`/orders/${id}?include_customer_label=true`, token);
 }
 
 export function getTicket(token: string, id: string) {

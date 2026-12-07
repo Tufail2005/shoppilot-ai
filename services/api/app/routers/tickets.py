@@ -11,7 +11,7 @@ from psycopg_pool import AsyncConnectionPool
 from app.auth import get_current_user
 from app.core.admission import admit_attempt
 from app.db import get_db
-from app.schemas.chat_tools import ConfirmTicket
+from app.schemas.chat_tools import CanonicalUUID, ConfirmTicket
 from app.schemas.tickets import (
     TicketCreateIn,
     TicketListOut,
@@ -19,8 +19,11 @@ from app.schemas.tickets import (
     TicketMessageOut,
     TicketOut,
     TicketPatchIn,
+    TicketPriority,
     TicketProcessingOut,
+    TicketReadOut,
     TicketReplyIn,
+    TicketStatus,
 )
 from app.services import tickets as tickets_service
 from app.services.chat_tools import execute_confirmation
@@ -66,12 +69,16 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=TicketListOut)
+@router.get("", response_model=TicketListOut, response_model_exclude_unset=True)
 async def list_tickets(
     current_user: Annotated[dict, Depends(get_current_user)],
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     customer_view: bool = False,
+    status_filter: TicketStatus | None = Query(default=None, alias="status"),
+    priority: TicketPriority | None = None,
+    order_id: CanonicalUUID | None = None,
+    include_customer_label: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
@@ -84,6 +91,10 @@ async def list_tickets(
                 limit=limit,
                 offset=offset,
                 customer_view=customer_view,
+                status=status_filter,
+                priority=priority,
+                order_id=uuid.UUID(order_id) if order_id is not None else None,
+                include_customer_label=include_customer_label,
             )
 
     return TicketListOut(
@@ -148,11 +159,12 @@ async def create_ticket(
     return ticket
 
 
-@router.get("/{ticket_id}", response_model=TicketOut)
+@router.get("/{ticket_id}", response_model=TicketReadOut, response_model_exclude_unset=True)
 async def get_ticket(
     ticket_id: uuid.UUID,
     current_user: Annotated[dict, Depends(get_current_user)],
     customer_view: bool = False,
+    include_customer_label: bool = False,
     pool: AsyncConnectionPool = Depends(get_db),
 ):
     user_id = uuid.UUID(current_user["id"])
@@ -164,6 +176,7 @@ async def get_ticket(
                 user_id=user_id,
                 ticket_id=ticket_id,
                 customer_view=customer_view,
+                include_customer_label=include_customer_label,
             )
 
     return ticket

@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Activity, FileText, Inbox, ShieldAlert } from "lucide-react";
 
 import { Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { getAdminOverview, type AdminOverview } from "@/lib/admin-overview";
@@ -13,15 +14,19 @@ function Counts({ title, entries, empty }: {
   entries: readonly CountEntry[];
   empty: string;
 }) {
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
   return (
     <section className={commerceCard}>
       <h2 className="font-semibold">{title}</h2>
-      {entries.every(([, count]) => count === 0) ? <p>{empty}</p> : (
-        <dl>
+      {total === 0 ? <p className="sp-muted text-sm">{empty}</p> : (
+        <dl className="space-y-2 text-sm">
           {entries.map(([label, count]) => (
-            <div key={label} className="flex justify-between gap-4 border-t border-black/10 py-1">
-              <dt>{label}</dt>
-              <dd>{count}</dd>
+            <div key={label} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
+              <dt className="sp-muted">{label}</dt>
+              <dd className="font-semibold tabular-nums">{count}</dd>
+              <dd className="col-span-2 h-1.5 overflow-hidden rounded-full bg-[var(--canvas)]" aria-hidden="true">
+                <div className="h-full rounded-full bg-[var(--accent)]" style={{ width: `${count / total * 100}%` }} />
+              </dd>
             </div>
           ))}
         </dl>
@@ -33,20 +38,23 @@ function Counts({ title, entries, empty }: {
 function Snapshot({ data }: { data: AdminOverview }) {
   const { tickets, escalations, jobs, documents } = data;
   const status = tickets.by_status;
-  const cards: CountEntry[] = [
-    ["Open tickets", status.open],
-    ["Pending ticket escalations", escalations.pending],
-    ["AI jobs with live claims", jobs.running_live],
-    ["Ready knowledge-base documents", documents.ready],
+  const cards = [
+    { label: "Open tickets", count: status.open, Icon: Inbox, tone: "bg-indigo-50 text-indigo-700" },
+    { label: "Pending ticket escalations", count: escalations.pending, Icon: ShieldAlert, tone: "bg-amber-50 text-amber-800" },
+    { label: "AI jobs with live claims", count: jobs.running_live, Icon: Activity, tone: "bg-violet-50 text-violet-700" },
+    { label: "Ready knowledge-base documents", count: documents.ready, Icon: FileText, tone: "bg-emerald-50 text-emerald-700" },
   ];
   return (
     <>
-      <p className="text-sm">Database snapshot: <Timestamp value={data.as_of} /></p>
+      <p className="sp-muted text-sm">Database snapshot: <Timestamp value={data.as_of} /></p>
       <dl aria-label="Operational summary" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        {cards.map(([label, count]) => (
+        {cards.map(({ label, count, Icon, tone }) => (
           <div key={label} className={commerceCard}>
-            <dt>{label}</dt>
-            <dd className="text-2xl font-semibold tabular-nums">{count}</dd>
+            <dt className="sp-muted flex flex-col items-start gap-2 text-sm">
+              <span className={`rounded-lg p-2 ${tone}`}><Icon aria-hidden="true" size={17} /></span>
+              {label}
+            </dt>
+            <dd className="text-3xl font-semibold tabular-nums">{count}</dd>
           </div>
         ))}
       </dl>
@@ -72,12 +80,12 @@ function Snapshot({ data }: { data: AdminOverview }) {
         <h2 className="font-semibold">Recent pending ticket escalations</h2>
         {escalations.recent_pending.length === 0 ? <p>No pending ticket escalations.</p> : (
           <>
-            <p>Pending records may require further checks before a decision.</p>
+            <p className="sp-muted text-sm">Pending records may require further checks before a decision.</p>
             <ul className="space-y-2">
               {escalations.recent_pending.map(({ id, created_at }) => (
-                <li key={id} className="flex flex-wrap gap-x-3">
+                <li key={id} className="flex flex-wrap justify-between gap-x-3 border-t border-[var(--line)] pt-2 text-sm">
                   <Link href={`/dashboard/escalations/${id}`} prefetch={false}
-                    className="break-all underline">Review {id}</Link>
+                    className="break-all font-semibold text-[var(--accent)] hover:underline">Review {id}</Link>
                   <Timestamp value={created_at} />
                 </li>
               ))}
@@ -101,7 +109,13 @@ export default async function Dashboard() {
 
   return (
     <main className={commerceMain}>
-      <h1 className="text-3xl font-semibold">Operational overview</h1>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1>Operational overview</h1>
+          <p className="sp-muted">A current snapshot of tickets, escalations, AI jobs and documents.</p>
+        </div>
+        <Link href="/dashboard/escalations" prefetch={false} className="sp-button sp-primary">Review escalations</Link>
+      </header>
       <WorkspaceRefresh resource="the overview" hasSnapshot={!("error" in result)}>
         {"error" in result ? (
           <p className={commerceCard} role="alert">Could not load the operational overview.</p>

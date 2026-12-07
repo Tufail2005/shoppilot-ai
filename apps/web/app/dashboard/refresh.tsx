@@ -14,7 +14,7 @@ export function WorkspaceRefresh({ children, hasSnapshot, resource, label = "Ref
   return (
     <div className="space-y-4">
       <button type="button" disabled={pending}
-        className="rounded border px-3 py-2 focus-visible:outline-2 focus-visible:outline-offset-2"
+        className="sp-button"
         onClick={() => {
           if (!pending) startTransition(() => router.refresh());
         }}>

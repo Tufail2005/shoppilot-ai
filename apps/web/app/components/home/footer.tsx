@@ -58,6 +58,7 @@ export function Footer({ apiStatus }: { apiStatus: string }) {
             {/* X / Twitter */}
             <a 
               href="https://twitter.com" 
+              aria-label="X homepage"
               target="_blank" 
               rel="noreferrer"
               className="text-gray-400 transition-all duration-200 hover:text-[#111] hover:-translate-y-0.5"
@@ -70,6 +71,7 @@ export function Footer({ apiStatus }: { apiStatus: string }) {
             {/* GitHub */}
             <a 
               href="https://github.com" 
+              aria-label="GitHub homepage"
               target="_blank" 
               rel="noreferrer"
               className="text-gray-400 transition-all duration-200 hover:text-[#111] hover:-translate-y-0.5"
@@ -82,6 +84,7 @@ export function Footer({ apiStatus }: { apiStatus: string }) {
             {/* LinkedIn */}
             <a 
               href="https://linkedin.com" 
+              aria-label="LinkedIn homepage"
               target="_blank" 
               rel="noreferrer"
               className="text-gray-400 transition-all duration-200 hover:text-[#111] hover:-translate-y-0.5"

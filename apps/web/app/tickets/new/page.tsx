@@ -20,15 +20,30 @@ export default async function NewTicketPage({ searchParams }: PageProps<"/ticket
   return (
     <CustomerPage me={access.me}>
       <main className={commerceMain}>
-        <Link href="/tickets" prefetch={false} className="underline">Back to tickets</Link>
-        <h1 className="text-3xl font-semibold">Create a support ticket</h1>
-        <section className={commerceCard}>
-          {requestedOrder !== undefined && !order && <p role="status">
-            {unavailable ? "Could not verify the selected order. Refresh to retry or continue without it."
-              : "The selected order is unavailable. Choose another order or continue without one."}
-          </p>}
-          <NewTicketForm accountId={access.me.id} order={order} />
-        </section>
+        <Link href="/tickets" prefetch={false} className="text-sm font-medium text-[var(--accent)] hover:underline">Back to tickets</Link>
+        <header className="space-y-1">
+          <h1>Create a support ticket</h1>
+          <p className="sp-muted text-sm">Tell us about your issue so we can help.</p>
+        </header>
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+          <section className={commerceCard} aria-label="Ticket form">
+            {requestedOrder !== undefined && !order && <p role="status" className="mb-3 rounded-lg bg-[var(--canvas)] p-3 text-sm">
+              {unavailable ? "Could not verify the selected order. Refresh to retry or continue without it."
+                : "The selected order is unavailable. Choose another order or continue without one."}
+            </p>}
+            <NewTicketForm key={`${access.me.id}:${order?.id ?? ""}`} accountId={access.me.id} order={order} />
+          </section>
+          <aside className={commerceCard} aria-labelledby="ticket-hints">
+            <h2 id="ticket-hints" className="font-semibold">Common issues</h2>
+            <ul className="sp-muted list-disc space-y-2 pl-5 text-sm">
+              <li>Damaged or missing items</li>
+              <li>Order delivery problems</li>
+              <li>Returns and refund questions</li>
+              <li>Product or payment questions</li>
+            </ul>
+            <p className="sp-muted border-t border-[var(--line)] pt-2 text-sm">Include relevant details, but never share passwords or full card numbers.</p>
+          </aside>
+        </div>
       </main>
     </CustomerPage>
   );

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createTicket, getOrder, getTicket, listOrders, listTicketMessages, listTickets, parseOffset, prepareTicketAttempt, uuidParam, validateTicketFields } from "./commerce";
+import { createTicket, getAdminOrder, getOrder, getTicket, listAdminOrders, listOrders, listTicketMessages, listTickets, orderFilters, pageHref, parseOffset, prepareTicketAttempt, ticketFilters, uuidParam, validateTicketFields } from "./commerce";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -32,6 +32,28 @@ it("scopes all ticket reads including the independently paged messages", async (
     "/tickets?customer_view=true&limit=20&offset=0", "/tickets/ticket?customer_view=true",
     "/tickets/ticket/messages?customer_view=true&limit=20&offset=20",
   ]);
+});
+
+it("keeps canonical filters on later pages and requests labels only for admin order reads", async () => {
+  const fetch = vi.fn().mockImplementation(() => Response.json({}));
+  vi.stubGlobal("fetch", fetch);
+  const id = "7ea40123-1234-1234-1234-123456789abc";
+  const filters = orderFilters({ status: "pending", order_id: id.toUpperCase(), customer_view: "false" });
+  expect(filters).toEqual({ status: "pending", order_id: id });
+  expect(ticketFilters({ status: "resolved", priority: ["high"], order_id: "bad" })).toEqual({
+    status: "resolved", priority: undefined, order_id: undefined,
+  });
+  expect(pageHref("/orders", 20, "offset", filters)).toBe(`/orders?status=pending&order_id=${id}&offset=20`);
+  await listOrders("customer", 0, undefined, { ...filters, include_item_summary: true });
+  await listAdminOrders("admin", 0, filters);
+  await getAdminOrder("admin", id);
+  const [customer, admin, detail] = fetch.mock.calls.map(([url]) => new URL(url).searchParams);
+  expect(customer.get("customer_view")).toBe("true");
+  expect(customer.get("include_item_summary")).toBe("true");
+  expect(customer.has("include_customer_label")).toBe(false);
+  expect(admin.get("include_customer_label")).toBe("true");
+  expect(admin.has("customer_view")).toBe(false);
+  expect(detail.get("include_customer_label")).toBe("true");
 });
 
 it("freezes the normalized fields and keeps the same retry key and JSON payload", async () => {

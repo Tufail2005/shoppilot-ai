@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
-import { Timestamp } from "@/app/components/commerce";
+import { StatusBadge, Timestamp } from "@/app/components/commerce";
 import { ApiError } from "@/lib/api";
 import {
   deleteAdminDocument,
@@ -15,7 +15,7 @@ import {
 import { createClient } from "@/lib/supabase/browser";
 import { ConfirmationDialog } from "../confirmation-dialog";
 
-const button = "rounded border px-2 py-1 text-sm disabled:opacity-50";
+const button = "sp-button";
 
 type Action = "public" | "internal" | "delete";
 
@@ -127,16 +127,27 @@ export function DocumentRow({ accountId, document, snapshot }: {
   }
 
   return (
-    <div className="space-y-2">
+    <tr>
       {shown ? <>
-        <h2 className="wrap-anywhere text-lg font-semibold">{shown.title}</h2>
-        <p>Status: {shown.status}; visibility: {shown.visibility}; version {shown.version}.</p>
-        <p className="text-sm">Created <Timestamp value={shown.created_at} />; updated <Timestamp value={shown.updated_at} />.</p>
-        {shown.failure_message && <p role="status">Failure: {shown.failure_message}
-          {shown.failure_stage && <> (stage: {shown.failure_stage})</>}.</p>}
-        {shown.ingestion_claim && <p>{claimText[shown.ingestion_claim]}</p>}
-        <p className="break-all text-sm">Document ID: {shown.id}</p>
-        <div className="flex flex-wrap gap-2">
+        <td>
+          <h3 className="wrap-anywhere font-semibold">{shown.title}</h3>
+          <p className="sp-muted text-xs">Document ID: {shown.id}</p>
+        </td>
+        <td><StatusBadge value={shown.visibility} /></td>
+        <td className="tabular-nums">{shown.version}</td>
+        <td>
+          <StatusBadge value={shown.status} />
+          {shown.failure_message && <p role="status" className="mt-1">Failure: {shown.failure_message}
+            {shown.failure_stage && <> (stage: {shown.failure_stage})</>}.</p>}
+          {shown.ingestion_claim && <p className="sp-muted mt-1 text-xs">{claimText[shown.ingestion_claim]}</p>}
+        </td>
+        <td className="whitespace-nowrap text-xs">
+          <p>Created <Timestamp value={shown.created_at} /></p>
+          <p className="sp-muted">Updated <Timestamp value={shown.updated_at} /></p>
+        </td>
+      </> : <td colSpan={5}>{!denied && <p role="status">This document is no longer in the list. Refresh to reconcile the page.</p>}</td>}
+      <td className="relative">
+        {shown && <div className="sp-actions">
           {shown.visibility === "internal"
             ? <button className={button} type="button" disabled={busy}
                 onClick={() => ask("public")}>Make public</button>
@@ -144,8 +155,7 @@ export function DocumentRow({ accountId, document, snapshot }: {
                 onClick={() => ask("internal")}>Make internal</button>}
           <button className={button} type="button" disabled={busy}
             onClick={() => ask("delete")}>Delete</button>
-        </div>
-      </> : !denied && <p role="status">This document is no longer in the list. Refresh to reconcile the page.</p>}
+        </div>}
       <p role="status" className={!busy && !notice ? "sr-only" : undefined}>
         {busy ? "Updating the document and checking its current state…" : notice}
       </p>
@@ -164,6 +174,7 @@ export function DocumentRow({ accountId, document, snapshot }: {
             ? "This makes the document readable by customers."
             : "This deletes the document record and its chunks. Stored file cleanup is best effort."}</p>}
       </ConfirmationDialog>}
-    </div>
+      </td>
+    </tr>
   );
 }

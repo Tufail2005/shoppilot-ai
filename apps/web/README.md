@@ -4,6 +4,78 @@ Next.js App Router frontend. All data access goes through the FastAPI
 service; Supabase provides Auth only (no database grants are relied on
 from the browser).
 
+## Phase 18A status
+
+The public landing, login, and signup layouts have been restored from
+`d3a3f5d07d87177815fdd149b6bc7574f06fb4a1`. The customer and administrator
+workspaces retain the Phase 18A redesign. Manual acceptance and the Git
+checkpoint are pending; Phase 18B has not started.
+
+Launch a disposable stack from the repository root. It applies all 31 migrations
+to an isolated database (never the development or cloud database), uses offline
+providers with no Gemini key, prompts for a temporary password, prints the
+fixture account emails and URLs, and tears the stack down when you press Enter:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Manual -Offline -PortOffset 4311
+```
+
+Provider budget: keep `-Offline`. A run without it uses a real `GEMINI_API_KEY`
+and bills each chat or knowledge question; if that is intentional, use a
+low-quota key, ask only a few questions, and revoke the key afterwards.
+
+Manual acceptance workflows (record only after developer confirmation):
+
+1. **Public pages.** Compare `/`, `/login`, and `/signup` with the original
+   captures at 1440 and 390 px. On `/`, check the plant background, tilted
+   dashboard preview, workflow cards, architecture and footer, including the
+   hover transitions and the status pulse while the API is online. The dashboard
+   is illustrative; its controls are inactive. From `/products` at desktop
+   width, click `Product`, `How it works`, and `Architecture` in the top
+   navigation and confirm each scrolls to `/#product`, `/#workflow`, and
+   `/#architecture` on `/`. Check the landing calls to action, the links
+   between login and signup, the password visibility toggle, and the signup
+   password minimum. Try signup with an unused test email on the disposable
+   stack and confirm the expected email-confirmation notice if enabled.
+2. **Customer workspace.** In a private browser profile open `/account` and
+   sign in as the printed customer. Confirm the requested page opens. Check `/account`
+   (read-only identity), `/products` (empty state: this disposable stack is
+   unseeded), `/tickets`, the printed ticket details and `/tickets/new`. Check
+   `/orders`: the filter form, an invalid-ID message, and the empty state. At
+   390 px open and close the navigation drawer (Escape, backdrop and link click).
+3. **Administrator workspace.** In a second profile open `/dashboard/orders`
+   and sign in as the printed administrator. Confirm the requested page opens.
+   Check `/dashboard` counts and refresh,
+   `/dashboard/orders` filters and empty state (the stack has no orders;
+   customer labels and order summaries are covered by the automated fixtures),
+   `/dashboard/tickets` filters and the printed ticket detail,
+   `/dashboard/escalations` including the printed escalation, and
+   `/dashboard/ai-operations`. Upload the printed PDF at
+   `/dashboard/knowledge-base`, wait for Ready, make it public. Ask one question
+   in `/dashboard/knowledge-assistant`. Switch to the customer profile, send one
+   question in `/chat` and confirm a deterministic offline answer is rendered.
+   Return to the administrator workspace and delete the document. Collapse and
+   expand the sidebar.
+
+Run `npm run test:e2e -- public-pages.spec.ts` from `apps/web` against the
+running stack to check the public pages and cross-page section links.
+The broader Phase 18A browser runner checks all 22 pages at 360, 390, 768,
+1024, 1440 and 1920 px. Set `E2E_PHASE18A_CAPTURE_DIR` to an absolute directory
+outside the checkout to retain full-page screenshots at 390 and 1440 px.
+The separately fixture-backed suites cover chat interruption and retry,
+linked ticket clarification, administrator decisions and private notes,
+uploads, and account switching.
+
+The workspaces use the inspected ShopPilot walkthrough's navy rail, violet
+actions, compact tables and split detail layouts. Desktop navigation can
+collapse; the mobile drawer closes on navigation, Escape or backdrop click and
+returns focus to its trigger. The authenticated account boundary and
+server-side route checks still apply.
+
+The disabled password-recovery placeholder and unused image-error scratch
+route were removed. Password recovery/change, social login, profile editing,
+avatars, notification preferences, and account deletion remain outside this redesign.
+
 ## Environment
 
 | Variable | Used by | Purpose |

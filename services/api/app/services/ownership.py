@@ -3,10 +3,11 @@
 import uuid
 
 from fastapi import HTTPException, status
-from psycopg import AsyncCursor
+from psycopg import AsyncCursor, errors
 
 from app.repositories import conversations as conversations_repository
 from app.repositories import orders as orders_repository
+from app.repositories import profiles as profiles_repository
 from app.services import auth as auth_service
 
 
@@ -15,6 +16,7 @@ async def commerce_owner(
     *,
     user_id: uuid.UUID,
     customer_view: bool,
+    include_customer_label: bool = False,
 ) -> uuid.UUID | None:
     role = await auth_service.get_user_role(
         cursor,
@@ -27,11 +29,24 @@ async def commerce_owner(
             detail="User profile not found",
         )
 
-    if role == "customer":
+    if role == "customer" and not include_customer_label:
         return user_id
     if role == "admin" and not customer_view:
         return None
     raise HTTPException(403, "Insufficient permissions")
+
+
+async def attach_commerce_customer_labels(
+    cursor: AsyncCursor, *, user_id: uuid.UUID, resource: str, rows: list[dict]
+) -> None:
+    try:
+        labels = await profiles_repository.commerce_customer_labels(
+            cursor, actor=user_id, resource=resource, ids=[row["id"] for row in rows]
+        )
+    except errors.InsufficientPrivilege as exc:
+        raise HTTPException(403, "Insufficient permissions") from exc
+    for row in rows:
+        row["customer_label"] = {"display_name": labels.get((row["id"], row["customer_id"]))}
 
 
 async def assert_can_access_order(

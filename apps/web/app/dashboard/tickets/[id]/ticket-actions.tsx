@@ -13,7 +13,7 @@ import type { Ticket } from "@/lib/commerce";
 import { ConfirmationDialog } from "../../confirmation-dialog";
 import { WorkspaceRefresh } from "../../refresh";
 
-const button = "rounded border px-3 py-1 disabled:opacity-50";
+const button = "sp-button";
 const reasons = [
   ["customer_followup", "Customer follow-up"],
   ["previous_processing_failed", "Previous processing failed"],
@@ -96,7 +96,7 @@ export function TicketActions({ accountId, ticketId, state }: {
   }
 
   return (
-    <section className="space-y-3 rounded-xl border border-black/10 bg-white p-5">
+    <section className="sp-card space-y-3">
       <h2 className="text-xl font-semibold">Ticket actions</h2>
       <WorkspaceRefresh resource="the ticket" label="Refresh ticket" hasSnapshot={!!state} />
       {!state && <p role="alert">Handoff state is unavailable. Refresh to check current actions.</p>}
@@ -120,7 +120,7 @@ export function TicketActions({ accountId, ticketId, state }: {
           if (priority && priority !== state.priority) void patch({ priority });
         }}>
           <label className="grid gap-1">Priority
-            <select className="rounded border p-1" value={priority ?? state.priority} disabled={locked}
+            <select className="sp-input" value={priority ?? state.priority} disabled={locked}
               onChange={(event) => setPriority(event.target.value as Ticket["priority"])}>
               <option value="low">Low</option><option value="medium">Medium</option>
               <option value="high">High</option><option value="urgent">Urgent</option>
@@ -150,7 +150,7 @@ export function TicketActions({ accountId, ticketId, state }: {
           }}>
             <label className="block">{draft.mode === "note" ? "Internal note (administrators only)" :
               draft.mode === "clarify" ? "Customer-visible clarification" : "Customer-visible reply"}
-              <textarea required className="block w-full rounded border p-2" maxLength={3200} value={draft.content}
+              <textarea required className="sp-input block w-full" maxLength={3200} value={draft.content}
                 aria-describedby={draft.marker !== marker ? "ticket-draft-stale" : undefined}
                 onChange={(event) => setDraft({ ...draft, content: event.target.value })} />
             </label>
@@ -195,7 +195,7 @@ export function TicketActions({ accountId, ticketId, state }: {
                   another financial decision.</p>
                 <p className="break-all">Authorized customer input: {confirmation.inputId}</p>
                 <label className="grid gap-1">Return reason
-                  <select className="rounded border p-1" value={reason} onChange={(event) => setReason(event.target.value as ReturnReason)}>
+                  <select className="sp-input" value={reason} onChange={(event) => setReason(event.target.value as ReturnReason)}>
                     {reasons.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
                   </select>
                 </label>

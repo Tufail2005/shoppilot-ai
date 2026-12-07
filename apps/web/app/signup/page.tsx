@@ -1,11 +1,17 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
-import {SignupForm} from "./signup-form";
+import styles from "../public-page.module.css";
+import { SignupForm } from "./signup-form";
+
+export const metadata: Metadata = {
+  title: "Create account",
+  description: "Create your ShopPilot AI account.",
+};
 
 export default function SignupPage() {
   return (
-    <main className="min-h-screen bg-slate-950">
+    <main className={`${styles.page} min-h-screen bg-slate-950`}>
       <div className="grid min-h-screen lg:grid-cols-2">
         {/* Left — Branding */}
         <div className="relative hidden overflow-hidden lg:flex">
@@ -28,14 +34,14 @@ export default function SignupPage() {
                 Built for modern support teams
               </div>
 
-              <h1 className="text-5xl font-semibold leading-tight tracking-tight text-white">
+              <p className="text-5xl font-semibold leading-tight tracking-tight text-white">
                 Your support team,{" "}
                 <span className="text-indigo-400">supercharged by AI.</span>
-              </h1>
+              </p>
 
               <p className="mt-6 max-w-md text-base leading-7 text-slate-400">
-                Connect your store, give your AI access to your knowledge, and
-                build a better customer support experience.
+                Get help with products and orders, find answers to store
+                questions, and reach the support team when you need it.
               </p>
 
               <div className="mt-10 grid grid-cols-2 gap-3">
@@ -77,9 +83,9 @@ export default function SignupPage() {
 
             <div className="rounded-2xl border border-slate-200 bg-white p-7 shadow-sm sm:p-9">
               <div className="mb-8">
-                <h2 className="text-2xl font-semibold tracking-tight text-slate-950">
+                <h1 className="text-2xl font-semibold tracking-tight text-slate-950">
                   Create your account
-                </h2>
+                </h1>
 
                 <p className="mt-2 text-sm leading-6 text-slate-500">
                   Get started with ShopPilot AI.

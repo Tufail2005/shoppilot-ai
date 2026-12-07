@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.text_admission import reject_disallowed_control_characters
+from app.schemas.orders import CustomerLabelOut
 
 
 # Mirrors public.ticket_status. The database enum remains the storage
@@ -42,8 +43,12 @@ class TicketOut(BaseModel):
     updated_at: datetime
 
 
+class TicketReadOut(TicketOut):
+    customer_label: CustomerLabelOut | None = None
+
+
 class TicketListOut(BaseModel):
-    items: list[TicketOut]
+    items: list[TicketReadOut]
     total: int
     limit: int
     offset: int

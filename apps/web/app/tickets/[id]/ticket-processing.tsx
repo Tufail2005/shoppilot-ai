@@ -178,11 +178,13 @@ export function TicketProcessingPanel({ accountId, ticketId, initial }: {
 
   if (!authorized) return null;
   const label = !refreshing && processing && target?.kind !== "human" ? labels[processing.state] : "";
-  return <div className="space-y-3">
-    {refreshing ? <p role="status">Refreshing ticket…</p> : label && <p role="status">{label}</p>}
-    <button type="button" className="underline" disabled={busy || refreshing} onClick={() => {
-      setError(""); refreshTicket();
-    }}>Refresh ticket</button>
+  return <div className="space-y-3 text-sm">
+    <div className="sp-actions">
+      <button type="button" className="sp-button" disabled={busy || refreshing} onClick={() => {
+        setError(""); refreshTicket();
+      }}>Refresh ticket</button>
+      {refreshing ? <p role="status">Refreshing ticket…</p> : label && <p role="status">{label}</p>}
+    </div>
     {target?.kind === "human" && <div className="space-y-1">
       <p className="font-semibold">An administrator requested a reply</p>
       <p className="whitespace-pre-wrap break-words">{target.content}</p>
@@ -195,24 +197,24 @@ export function TicketProcessingPanel({ accountId, ticketId, initial }: {
         </label>
       ) : (
         <label className="block">Your reply
-          <textarea className="block w-full rounded border p-2" value={text} required maxLength={3200}
+          <textarea className="sp-input mt-1 block w-full" value={text} required maxLength={3200}
             disabled={busy || refreshing} onChange={(event) => setText(event.target.value)} />
         </label>
       ))}
       {!uncertain && target?.kind === "order" && <>
         <label className="block">Related order
-          <select className="block rounded border p-2" required value={order} disabled={busy || refreshing}
+          <select className="sp-input mt-1 block w-full" required value={order} disabled={busy || refreshing}
             onChange={(event) => setOrder(event.target.value)}>
             <option value="">Select your order</option>
             {orders?.items.map((item) => <option key={item.id} value={item.id}>{item.id} — {item.status}</option>)}
           </select>
         </label>
-        {orders && offset > 0 && <button type="button" disabled={busy || refreshing}
+        {orders && offset > 0 && <button type="button" className="sp-button" disabled={busy || refreshing}
           onClick={() => { setOrder(""); setOffset(offset-orders.limit); }}>Previous orders</button>}
-        {orders && offset+orders.limit < orders.total && <button type="button" disabled={busy || refreshing}
+        {orders && offset+orders.limit < orders.total && <button type="button" className="sp-button" disabled={busy || refreshing}
           onClick={() => { setOrder(""); setOffset(offset+orders.limit); }}>More orders</button>}
       </>}
-      <button type="submit" disabled={busy || refreshing}>{uncertain ? "Retry reply" : "Send reply"}</button>
+      <button type="submit" className="sp-primary" disabled={busy || refreshing}>{uncertain ? "Retry reply" : "Send reply"}</button>
     </form>}
     {error && <p role="alert">{error}</p>}
   </div>;

@@ -2,9 +2,11 @@
 
 export default function DashboardError({ reset }: { reset: () => void }) {
   return (
-    <main className="mx-auto max-w-5xl space-y-4 px-5 py-8">
-      <h1 className="text-2xl font-semibold">Administrator workspace unavailable</h1>
-      <button type="button" onClick={reset} className="underline">Retry rendering</button>
+    <main className="sp-main">
+      <section className="sp-card space-y-3" role="alert">
+        <h1>Administrator workspace unavailable</h1>
+        <button type="button" onClick={reset} className="sp-button sp-primary">Retry rendering</button>
+      </section>
     </main>
   );
 }

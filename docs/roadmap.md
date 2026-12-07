@@ -124,10 +124,12 @@ Completed:
 - Phase 13 — Human-in-the-Loop (complete). Parts 1–6 are implemented and automated release verification passed; manual acceptance remains pending.
 - Phase 14 — Guardrails (Parts 1–6 implemented; automated verification and focused live confirmation passed). Checkpointed on `main`; manual acceptance remains pending.
 - Phase 16 — Administrator workspace (complete). Consolidated operator acceptance passed 2026-12-03; checkpoint `68c86b51e87529bf64b159511cbd4de7083a5a64`.
+- Phase 18A — Reference-driven frontend redesign (complete). Automated verification and manual acceptance passed (2026-12-07).
 
 ## Current target:
 
-Phase 18 — Deployment (requires separate scope approval).
+Phase 18B — Comprehensive application testing and quality remediation (pending
+separate scope approval). Phase 18C follows separately.
 
 ## Outstanding acceptance and deferred work
 
@@ -137,6 +139,17 @@ Phase 16 consolidated operator acceptance is recorded (2026-12-03). It covers
 the administrator workspace, Knowledge Base lifecycle and HITL workflows only;
 it is not Phase 13 or Phase 14 manual sign-off.
 
+- Phase 18A manual acceptance passed (2026-12-07) covering the public pages,
+  customer workflows, and administrator workflows in `apps/web/README.md`.
+- Phase 18A session-loss incident remains unresolved. One earlier focused
+  browser run hung for about 285 seconds with the login visible in the captured
+  state; four subsequent identical runs passed. The new guards fail fast with
+  diagnostics. The root cause is not established; `AccountBoundary`
+  `SIGNED_OUT` handling remains a hypothesis, not a verified cause.
+- A comprehensive accessibility audit remains pending. The recorded responsive,
+  role, label and focus checks passed and do not constitute a full audit.
+- Phase 18A dependency triage remains pending: 16 npm advisories (8 moderate,
+  4 high, 4 critical). No dependency or lockfile change was made.
 - Phase 10, 11, 12 and 13 manual workflows remain unconfirmed. Phase 13's three
   operator workflows are in the API README runbook.
 - Phase 14 workflows A–C (chat authorization, autonomous/human workflow,
@@ -1627,11 +1640,129 @@ Historical analytics passed functional and security verification but did not
 meet mixed-workload performance gates. The implementation, tests and recorded
 benchmark evidence are archived on `feature/phase-17-analytics`.
 
-## Phase 18 — Deployment
+## Phase 18 — Redesign, release verification, and deployment
+
+### Phase 18A — Reference-driven frontend redesign
+
+Baseline: `d3a3f5d07d87177815fdd149b6bc7574f06fb4a1`; Phase 16 runtime:
+`68c86b51e87529bf64b159511cbd4de7083a5a64`. Phase 17 remains archived at
+`8615eb27a2689e349f53cdb3af6263b753dec87d`.
+
+Reference-independent preparation added bounded commerce filters and read
+projections, removed `/scratch-onerror`, and removed the disabled
+password-recovery placeholder. The walkthrough was then inspected at
+1920×1080 over 90.03 seconds. The numbered title bars and white margins are
+part of the presentation, not the application. The embedded application uses
+a roughly one-fifth-width navy rail, violet selection and calls to action,
+near-white surfaces, compact rows, soft status badges, and split detail
+workspaces. The implementation uses Geist, a 208–224 px desktop rail, 64 px
+collapsed rail, 14 px body/table copy, 8–12 px corners, navy `#06172B`, violet
+`#4032EC`, muted active violet `#302C80`, canvas `#F6F9FD`, white surfaces,
+ink `#131C31`, and borders `#DFE7F1`. Narrow layouts use cards or bounded
+table scrolling and a dismissible navigation drawer.
+
+| Frame (s) | Reference | Application mapping |
+| --- | --- | --- |
+| 2.2 | 01 Login / Sign Up | `/login`, `/signup`; split brand and form; password only |
+| 6.2 | 02 AI Chat | `/chat`; real SSE, conversation history, citations and supported actions |
+| 11.2 | 03 My Orders | `/orders`; exact ID and status filters, verified summary |
+| 15.2 | 04 Order Details | `/orders/[id]`; line items and stored total, no invented shipping facts |
+| 20.2 | 05 My Tickets | `/tickets`; status filter and new-ticket action |
+| 25.2 | 06 Ticket Details | `/tickets/[id]`; visible conversation and bound clarification |
+| 29.2 | 07 Create New Ticket | `/tickets/new`; existing confirmation, no priority/category input |
+| 33.2 | 08 Account Settings | `/account`; read-only identity, no save UI |
+| 38.2 | 09 Notifications | No route; no delivery or preference contract |
+| 43.2 | 10 Dashboard Overview | `/dashboard`; live snapshot counts and distributions, no history |
+| 47.2 | 11 Admin AI Chat | `/dashboard/knowledge-assistant`; stateless knowledge answers |
+| 52.2 | 12 All Orders | `/dashboard/orders`; scoped list, no export |
+| 56.2 | 13 Admin Order Details | `/dashboard/orders/[id]`; verified identity and related ticket filter |
+| 61.2 | 14 Support Tickets | `/dashboard/tickets`; authoritative filters, no admin create control |
+| 65.2 | 15 Admin Ticket Details | `/dashboard/tickets/[id]`; conversation, notes and permitted actions |
+| 70.2 | 16 Knowledge Base | `/dashboard/knowledge-base`; actual visibility/status and valid filters |
+| 74.2 | 17 Upload / Manage Document | Knowledge-base upload and document controls; one PDF and confirmed public visibility |
+| 79.2 | 18 Human Escalations | `/dashboard/escalations`; authoritative filters and statuses |
+| 85.2 | 19 Escalation Details | `/dashboard/escalations/[id]`; approved evidence and permitted decisions only |
+
+Outside the walkthrough, `/`, `/products`, `/products/[id]` and
+`/dashboard/ai-operations` follow the same design. Video frames and test
+screenshots are external artifacts.
+
+Public UI restoration supersedes the public designs in this walkthrough:
+`/`, `/login`, and `/signup` use their layouts from the baseline commit. The
+original landing hero, preview, workflow, architecture, and footer are back.
+The preview is illustrative, and the landing calls to action and cross-page
+anchors resolve to real destinations. Existing login and signup behaviors
+continue to apply. Public typography and auth field styling are scoped;
+workspace styles are unchanged.
+
+Focused restoration checks passed: TypeScript, ESLint, production build
+(22 routes), 23 Vitest redirect and session-proxy tests, and six Playwright
+tests covering the desktop and mobile public pages, catalog-to-landing links,
+password controls, and role-aware login redirects.
+
+Chrome captures at 1440 and 390 px compare the original commit, the Phase 18A
+redesign before restoration, and the restored public pages. Authentication
+captures retain the password toggle and omit the disabled recovery placeholder;
+the landing copy changes affect some line wrapping. On the disposable stack,
+customer and administrator login returned to `/orders` and `/dashboard/orders`.
+Of 28 catalog, workspace, and sidebar image pairs, 26 were pixel-identical.
+The two chat captures differed only within the status-message area: the
+comparison origin failed to load history, and the restored build showed the
+normal empty state. Workspace sources and shared CSS matched the
+before-restoration snapshot. Captures remain outside Git.
+
+Phase 18A verification: ESLint reported no errors or warnings and 89 Vitest
+tests in 11 files passed. A run-owned disposable stack applied all 31
+migrations — including `20261206120000_phase_18a_commerce_customer_labels.sql` —
+and 54 targeted backend and security tests passed in 5.5 seconds covering the
+commerce read projections and filters, cross-customer record isolation, API
+role privileges and RAG authorization. That stack reported 34 RLS-enabled
+application tables, 14/14 RLS assertions, 8/8 private ticket tables and no
+client schema or job residue, then removed its containers and volumes.
+
+Host Playwright passed 22 ordinary and fixture-backed tests and, in a separate
+focused run, 4 administrator overview, 7 administrator workspace and 1
+reference acceptance spec. A single Docker run passed the same 34 tests, built
+and served the production web and API images, then untagged them. The
+acceptance spec loaded all 22 routes, exercised the administrator takeover,
+order and ticket filters, order and ticket details, document and escalation
+actions and the stateless Knowledge Assistant in both roles, and asserted no
+horizontal overflow at 360, 390, 768, 1024, 1440 and 1920 px. Captures at 390
+and 1440 px were compared with all 19 reference frames; remaining differences
+are limited to the deferred capabilities listed below. No native persisted
+browser history restore was observed. Frames and screenshots remain external
+artifacts and are excluded from Git.
+
+Phase 18A status (2026-12-07): complete. Automated verification and manual
+acceptance passed. Checkpointed on `main` (`feat(web): complete Phase 18A interactive frontend redesign`).
+Phase 18B not started. Phase 18C deployment not started.
+
+Deferred: notification delivery and preferences, persistent administrator
+conversations, profile edits and avatars, social login, password recovery and
+change, account deletion, checkout, historical analytics, and payment/refund
+execution. Password recovery remains a deployment-readiness concern. The
+existing Docker web dependency install reported 16 npm advisories (8 moderate,
+4 high, 4 critical); triage and remediation belong to Phase 18B. No dependency
+versions or lockfiles were changed during Phase 18A.
+
+### Phase 18B — Comprehensive application testing and quality remediation
+
+These verification tasks require separate scope approval after Phase 18A.
 
 18.1 Backend tests: pytest for endpoints, tools, guardrails (aim for critical-path coverage)
 
 18.2 Frontend tests: key flows (login, chat, ticket creation)
+
+Outstanding issues carried forward from Phase 18A for Phase 18B:
+
+- **Session-loss root-cause investigation**: one earlier focused browser run hung for ~285 s with login visible while four subsequent identical runs passed; `AccountBoundary` `SIGNED_OUT` handling remains an unverified hypothesis and needs root-cause confirmation.
+- **Comprehensive accessibility audit**: recorded responsive, role, label, and focus checks passed, but a full WCAG/accessibility audit remains pending.
+- **Dependency vulnerability triage**: 16 npm advisories (8 moderate, 4 high, 4 critical) were reported during Docker web build; triage and lockfile remediation belong to Phase 18B.
+- **Password recovery readiness**: the disabled password-recovery placeholder was removed in Phase 18A; implementing or resolving password recovery remains a deployment-readiness item.
+
+### Phase 18C — Production deployment
+
+These deployment tasks require separate scope approval after Phase 18B.
 
 18.3 Production Dockerfiles: multi-stage build for FastAPI; standalone output for Next.js
 
@@ -1645,6 +1776,8 @@ benchmark evidence are archived on `feature/phase-17-analytics`.
 
 18.8 Rotate all secrets; ensure service_role key only exists server-side
 
-18.9 Final end-to-end test: signup → ask question → create ticket → refund > $50 → escalation → agent approves → customer notified
+18.9 Final end-to-end test: signup → ask a question → create a ticket →
+authorized administrator review → verify the outcome in the customer-visible
+ticket timeline. Production financial activation and settlement are unsupported.
 
 18.10 Tag v1.0.0, write README with architecture diagram

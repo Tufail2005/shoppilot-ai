@@ -1,5 +1,5 @@
 import { authenticatedJson } from "./api";
-import { PAGE_SIZE, type OrderSummary, type Page, type Ticket, type TicketMessage } from "./commerce";
+import { PAGE_SIZE, pageHref, type OrderSummary, type Page, type Ticket, type TicketFilters, type TicketMessage } from "./commerce";
 
 type AdminTicketMessage = TicketMessage & { is_internal: boolean };
 
@@ -30,12 +30,14 @@ function pageQuery(offset: number) {
   return `?limit=${PAGE_SIZE}&offset=${offset}`;
 }
 
-export function listAdminTickets(token: string, offset: number) {
-  return authenticatedJson<Page<Ticket>>(`/tickets${pageQuery(offset)}`, token);
+export function listAdminTickets(token: string, offset: number, filters: TicketFilters) {
+  return authenticatedJson<Page<Ticket>>(pageHref("/tickets", offset, "offset", {
+    ...filters, limit: String(PAGE_SIZE), include_customer_label: "true",
+  }), token);
 }
 
 export function getAdminTicket(token: string, id: string) {
-  return authenticatedJson<Ticket>(`/tickets/${id}`, token);
+  return authenticatedJson<Ticket>(`/tickets/${id}?include_customer_label=true`, token);
 }
 
 export function listAdminTicketMessages(token: string, id: string, offset: number) {

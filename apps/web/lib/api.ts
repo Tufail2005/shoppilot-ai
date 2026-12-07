@@ -78,6 +78,18 @@ export async function getProducts(params: {
   return response.json() as Promise<ProductList>;
 }
 
+export async function getProduct(id: string): Promise<Product> {
+  const response = await fetch(`${API_URL}/products/${encodeURIComponent(id)}`, {
+    cache: "no-store",
+  });
+
+  if (!response.ok) {
+    throw new ApiError(response.status);
+  }
+
+  return response.json() as Promise<Product>;
+}
+
 export type Me = {
   id: string;
   role: "customer" | "admin";

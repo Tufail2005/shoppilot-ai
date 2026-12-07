@@ -1,43 +1,75 @@
 import Link from "next/link";
 
-import { CommerceFailure, Pagination, commerceCard, commerceMain } from "@/app/components/commerce";
+import { CommerceFailure, Pagination, StatusBadge, Timestamp, commerceMain } from "@/app/components/commerce";
 import { CustomerAccessNotice, CustomerPage } from "@/app/components/customer-page";
-import { listTickets, pageHref, parseOffset } from "@/lib/commerce";
+import { listTickets, pageHref, parseOffset, statusLabel, ticketFilters, ticketStatuses } from "@/lib/commerce";
 import { requireCustomer } from "@/lib/customer-session";
-import { TicketSummary } from "./ticket-summary";
 
 export default async function TicketsPage({ searchParams }: PageProps<"/tickets">) {
-  const offset = parseOffset((await searchParams).offset);
-  const href = pageHref("/tickets", offset);
+  const query = await searchParams;
+  const offset = parseOffset(query.offset);
+  const { status } = ticketFilters(query);
+  const filters = { status };
+  const href = pageHref("/tickets", offset, undefined, filters);
   const access = await requireCustomer(href);
   if (access.kind !== "customer") return <CustomerAccessNotice kind={access.kind} />;
 
-  const result = await listTickets(access.token, offset).catch((error: unknown) => ({ error }));
+  const result = await listTickets(access.token, offset, filters).catch((error: unknown) => ({ error }));
   return (
     <CustomerPage me={access.me}>
       <main className={commerceMain}>
         <header className="flex flex-wrap items-center justify-between gap-4">
-          <h1 className="text-3xl font-semibold">My tickets</h1>
-          <Link href="/tickets/new" prefetch={false} className="rounded-lg bg-slate-900 px-4 py-2 text-white">
+          <div>
+            <h1>My tickets</h1>
+            <p className="sp-muted mt-1 text-sm">View conversations and updates on your support requests.</p>
+          </div>
+          <Link href="/tickets/new" prefetch={false} className="sp-primary">
             Create ticket
           </Link>
         </header>
-        {"error" in result ? <CommerceFailure error={result.error} href={href} resource="tickets" />
-          : result.total === 0 ? <p>You have no tickets yet.</p> : (
-            <>
-              <ul className="grid gap-4 sm:grid-cols-2">
-                {result.items.map((ticket) => (
-                  <li key={ticket.id} className={commerceCard}>
-                    <Link href={`/tickets/${ticket.id}`} prefetch={false} className="break-words font-semibold underline">
-                      {ticket.subject}
-                    </Link>
-                    <TicketSummary ticket={ticket} />
-                  </li>
-                ))}
-              </ul>
-              <Pagination page={result} path="/tickets" />
-            </>
-          )}
+        <section className="sp-card !p-0" aria-label="Support tickets">
+          <nav aria-label="Ticket status" className="sp-actions border-b border-[var(--line)] p-2">
+            {[undefined, ...ticketStatuses].map((value) => (
+              <Link key={value ?? "all"} href={pageHref("/tickets", 0, undefined, { status: value })} prefetch={false}
+                aria-current={status === value ? "page" : undefined}
+                className={`border-b-2 px-2.5 py-2 text-sm font-medium ${
+                  status === value ? "border-[var(--accent)] text-[var(--accent)]"
+                    : "sp-muted border-transparent hover:text-[var(--accent)]"
+                }`}>
+                {value ? statusLabel(value) : "All"}
+              </Link>
+            ))}
+          </nav>
+          {"error" in result ? <CommerceFailure error={result.error} href={href} resource="tickets" />
+            : result.total === 0 ? (
+              <p className="sp-muted p-4 text-sm">{status ? "No tickets match this status." : "You have no tickets yet."}</p>
+            ) : (
+              <>
+                <table className="sp-table">
+                  <caption className="sr-only">Your support tickets</caption>
+                  <thead><tr>
+                    <th scope="col">Subject</th><th scope="col" className="hidden sm:table-cell">Created</th>
+                    <th scope="col">Status</th><th scope="col" className="hidden lg:table-cell">Priority</th>
+                  </tr></thead>
+                  <tbody>{result.items.map((ticket) => (
+                    <tr key={ticket.id}>
+                      <td>
+                        <Link href={`/tickets/${ticket.id}`} prefetch={false} className="font-semibold text-[var(--accent)] hover:underline">
+                          {ticket.subject}
+                        </Link>
+                        <p className="sp-muted mt-1 text-xs">{ticket.id}</p>
+                        <p className="sp-muted mt-1 text-xs sm:hidden"><Timestamp value={ticket.created_at} /></p>
+                      </td>
+                      <td className="hidden sm:table-cell"><Timestamp value={ticket.created_at} /></td>
+                      <td><StatusBadge value={ticket.status} /></td>
+                      <td className="hidden lg:table-cell"><StatusBadge value={ticket.priority} /></td>
+                    </tr>
+                  ))}</tbody>
+                </table>
+                <Pagination page={result} path="/tickets" filters={filters} />
+              </>
+            )}
+        </section>
       </main>
     </CustomerPage>
   );

@@ -34,57 +34,67 @@ export default async function KnowledgeBasePage({
 
   return (
     <main className={commerceMain}>
-      <h1 className="text-3xl font-semibold">Knowledge base</h1>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1>Knowledge base</h1>
+          <p className="sp-muted">Manage the documents available to the AI assistant.</p>
+        </div>
+        <a className="sp-button sp-primary" href="#upload-document">Upload document</a>
+      </header>
       <WorkspaceRefresh resource="the document list" hasSnapshot={!("error" in result)}>
-        <DocumentUpload accountId={access.me.id} />
         <section className={commerceCard}>
           <h2 className="font-semibold">Documents</h2>
-          <form method="get" action={path} aria-label="Document filters"
+          <form key={`${filters.status}:${filters.visibility}`} method="get" action={path} aria-label="Document filters"
             className="flex flex-wrap items-end gap-3">
-            <label className="grid gap-1">Status
-              <select className="rounded border p-1" name="status" defaultValue={filters.status ?? ""}>
+            <label className="grid gap-1 text-sm">Status
+              <select className="sp-input" name="status" defaultValue={filters.status ?? ""}>
                 <option value="">Any status</option>
                 <option value="processing">Processing</option>
                 <option value="ready">Ready</option>
                 <option value="failed">Failed</option>
               </select>
             </label>
-            <label className="grid gap-1">Visibility
-              <select className="rounded border p-1" name="visibility" defaultValue={filters.visibility ?? ""}>
+            <label className="grid gap-1 text-sm">Visibility
+              <select className="sp-input" name="visibility" defaultValue={filters.visibility ?? ""}>
                 <option value="">Any visibility</option>
                 <option value="internal">Internal</option>
                 <option value="public">Public</option>
               </select>
             </label>
-            <button type="submit" className="rounded border px-3 py-1">Apply filters</button>
+            <button type="submit" className="sp-button sp-primary">Apply filters</button>
           </form>
-          <p className="text-sm">Filters match exactly. Their combined result is shown.</p>
+          <p className="sp-muted text-sm">Filters match exactly. Their combined result is shown.</p>
         </section>
         {"error" in result ? <AdminReadFailure resource="documents" href={href} /> : <>
-          <p className="text-sm">Database snapshot: <Timestamp value={result.as_of} />; {result.total} matching document(s).</p>
-          {result.total === 0 ? <p>No documents found.</p>
-            : result.items.length === 0 ? <p>No documents on this page.</p>
-            : <ul className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {result.items.map((document) => (
-                <li key={document.id} className={commerceCard}>
-                  <DocumentRow accountId={access.me.id} document={document} snapshot={result.as_of} />
-                </li>
-              ))}
-            </ul>}
-          {(result.total > 0 || offset > 0) && <nav aria-label="Pagination"
-            className="flex flex-wrap items-center gap-4 border-t border-black/10 py-4">
-            {offset > 0 && <Link prefetch={false} className="underline"
-              href={documentsHref(path,
-                Math.max(0, Math.min(offset - result.limit, Math.floor((result.total - 1) / result.limit) * result.limit)),
-                filters)}>Previous</Link>}
-            <span>{result.items.length
-              ? `${offset + 1}–${offset + result.items.length} of ${result.total}`
-              : "No results on this page"}</span>
-            {offset + result.limit < result.total && offset + result.limit <= maxDocumentOffset &&
-              <Link prefetch={false} className="underline"
-                href={documentsHref(path, offset + result.limit, filters)}>Next</Link>}
-          </nav>}
+          <section className="sp-card !p-0">
+            <p className="sp-muted p-4 text-sm">Database snapshot: <Timestamp value={result.as_of} />; {result.total} matching document(s).</p>
+            {result.total === 0 ? <p className="px-4 pb-4">No documents found.</p>
+              : result.items.length === 0 ? <p className="px-4 pb-4">No documents on this page.</p>
+              : <div className="overflow-x-auto" role="region" aria-label="Document results" tabIndex={0}>
+                <table className="sp-table min-w-[46rem]">
+                  <thead><tr>{["Document", "Visibility", "Version", "Status", "Dates", "Actions"].map((label) =>
+                    <th key={label} scope="col">{label}</th>)}</tr></thead>
+                  <tbody>{result.items.map((document) => (
+                    <DocumentRow key={`${access.me.id}:${document.id}`} accountId={access.me.id} document={document} snapshot={result.as_of} />
+                  ))}</tbody>
+                </table>
+              </div>}
+            {(result.total > 0 || offset > 0) && <nav aria-label="Pagination"
+              className="sp-actions border-t border-[var(--line)] px-4 py-3 text-sm">
+              {offset > 0 && <Link prefetch={false} className="sp-button"
+                href={documentsHref(path,
+                  Math.max(0, Math.min(offset - result.limit, Math.floor((result.total - 1) / result.limit) * result.limit)),
+                  filters)}>Previous</Link>}
+              <span>{result.items.length
+                ? `${offset + 1}–${offset + result.items.length} of ${result.total}`
+                : "No results on this page"}</span>
+              {offset + result.limit < result.total && offset + result.limit <= maxDocumentOffset &&
+                <Link prefetch={false} className="sp-button"
+                  href={documentsHref(path, offset + result.limit, filters)}>Next</Link>}
+            </nav>}
+          </section>
         </>}
+        <DocumentUpload key={access.me.id} accountId={access.me.id} />
       </WorkspaceRefresh>
     </main>
   );

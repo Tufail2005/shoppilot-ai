@@ -7,6 +7,8 @@ import { useState, useSyncExternalStore, type FormEvent } from "react";
 import { ApiError, getMe } from "@/lib/api";
 import { postLoginDestination } from "@/lib/login-redirect";
 import { createClient } from "@/lib/supabase/browser";
+import styles from "./auth-form.module.css";
+import { PasswordInput } from "./password-input";
 
 const subscribeToHydration = () => () => {};
 
@@ -130,40 +132,22 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
           onChange={(event) => setEmail(event.target.value)}
           required
           disabled={loading || !hydrated}
-          className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
+          className={styles.input}
         />
       </div>
 
       {/* Password */}
       <div>
-        <div className="mb-2 flex items-center justify-between">
-          <label
-            htmlFor="password"
-            className="block text-sm font-medium text-slate-700"
-          >
-            Password
-          </label>
+        <label htmlFor="password" className="mb-2 block text-sm font-medium text-slate-700">
+          Password
+        </label>
 
-          <button
-            type="button"
-            className="text-xs font-medium text-slate-500 hover:text-slate-950"
-            disabled
-          >
-            Forgot password?
-          </button>
-        </div>
-
-        <input
-          id="password"
-          name="password"
-          type="password"
+        <PasswordInput
           autoComplete="current-password"
           placeholder="Enter your password"
           value={password}
           onChange={(event) => setPassword(event.target.value)}
-          required
           disabled={loading || !hydrated}
-          className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
         />
       </div>
 
@@ -171,7 +155,7 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
       <button
         type="submit"
         disabled={loading || !hydrated}
-        className="flex h-12 w-full items-center justify-center rounded-xl bg-slate-950 px-4 text-sm font-medium text-white transition hover:bg-slate-800 focus:outline-none focus:ring-4 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60"
+        className={styles.submit}
       >
         {loading ? (
           <>

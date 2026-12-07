@@ -7,6 +7,7 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
+from app.schemas.orders import OrderStatus as OrderStatus
 from app.schemas.tickets import validate_ticket_text
 
 
@@ -14,7 +15,6 @@ class StrictToolModel(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)
 
 
-OrderStatus = Literal["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "refunded"]
 TicketStatus = Literal["open", "in_progress", "waiting_customer", "escalated", "resolved", "closed"]
 UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 CanonicalUUID = Annotated[str, StringConstraints(pattern=f"^{UUID_PATTERN}$", min_length=36, max_length=36)]

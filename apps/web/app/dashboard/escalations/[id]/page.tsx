@@ -18,49 +18,62 @@ export default async function ReviewPage({ params }: PageProps<"/dashboard/escal
   if ("error" in detail && adminReadDenied(detail.error, href, true)) return <AdminAccessNotice kind="denied" />;
   return (
     <main className={commerceMain}>
-      <Link href="/dashboard/escalations" prefetch={false} className="underline">Back to escalations</Link>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="wrap-anywhere">{"error" in detail ? "Escalation review" : statusLabel(detail.type)}</h1>
+          {"error" in detail || <p className="sp-muted break-all text-sm">{detail.id}</p>}
+        </div>
+        <Link href="/dashboard/escalations" prefetch={false} className="sp-button">Back to escalations</Link>
+      </header>
       {"error" in detail ? <AdminReadFailure href={href} resource="this escalation" /> : (
-        <>
-          <header className={commerceCard}>
-            <h1 className="break-words text-3xl font-semibold">{statusLabel(detail.type)}</h1>
-            <p>Escalation status: {escalationStatusLabel(detail.status)}</p>
+        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+          <section className={commerceCard}>
+            <h2 className="text-xl font-semibold">Summary</h2>
+            <p><span className="sp-badge" data-status={detail.status}>{`Escalation status: ${escalationStatusLabel(detail.status)}`}</span></p>
             <p>Review state: {statusLabel(detail.review.state)}</p>
-            <p className="break-all">{detail.id} · <Timestamp value={detail.created_at} /></p>
+            <p>Created <Timestamp value={detail.created_at} /></p>
             {detail.resolved_at && <p>
               {detail.status === "superseded" ? "Superseded" : detail.status === "resolved" ? "Legacy resolution" : "Decision recorded"}
               {" · "}<Timestamp value={detail.resolved_at} />
             </p>}
             {detail.resolved_by && <p className="break-all">Administrator: {detail.resolved_by}</p>}
-          </header>
-          <section className={commerceCard}>
-            <h2 className="text-xl font-semibold">Reviewed information</h2>
             {detail.ticket && <>
               <p className="break-words">{detail.ticket.subject} · {statusLabel(detail.ticket.status)}</p>
               <p className="break-all">Assignment: {detail.ticket.assigned_to_type === "ai" ? "AI" :
                 detail.ticket.assigned_admin_id === access.me.id ? "You" : "Another administrator"}</p>
-              <Link href={`/dashboard/tickets/${detail.ticket.id}`} prefetch={false} className="underline">Open ticket workspace</Link>
+              <Link href={`/dashboard/tickets/${detail.ticket.id}`} prefetch={false} className="sp-button">Open ticket workspace</Link>
             </>}
-            {detail.order && <p className="break-all">Order {detail.order.id} · {statusLabel(detail.order.status)} · Total {detail.order.total}</p>}
-            {detail.job && <p className="break-all">Job {detail.job.id} · Generation {detail.job.generation} · {statusLabel(detail.job.status)}
-              {detail.job.outcome && ` · ${statusLabel(detail.job.outcome)}`}</p>}
-            {detail.proposal.required_decision && <p>Proposed action: {statusLabel(detail.proposal.required_decision)}</p>}
-            {detail.proposal.reason && <p className="break-words">Proposal reason: {statusLabel(detail.proposal.reason)}</p>}
-            <p className="break-all">Review fingerprint: <code>{detail.proposal.fingerprint}</code></p>
+            {detail.order && <p className="wrap-anywhere">Order <Link className="text-[var(--accent)] underline"
+              href={`/dashboard/orders/${detail.order.id}`} prefetch={false}>{detail.order.id}</Link> · {statusLabel(detail.order.status)} · Total {detail.order.total}</p>}
           </section>
-          {detail.refund && <section className={commerceCard}>
-            <h2 className="text-xl font-semibold">Refund review</h2>
-            {detail.refund.calculated_amount !== null && <p>Proposed amount: {detail.refund.currency} {detail.refund.calculated_amount}</p>}
-            <p>Internal disposition: {statusLabel(detail.refund.disposition)}</p>
-            <p>Internal reservation: {detail.refund.currency} {detail.refund.reserved_amount}</p>
-            <p>Settlement: {statusLabel(detail.refund.settlement)}. This workspace does not settle payments.</p>
-          </section>}
-          {detail.message && <section className={commerceCard}>
-            <h2 className="text-xl font-semibold">Linked AI reply</h2>
-            <Timestamp value={detail.message.created_at} />
-            <p className="whitespace-pre-wrap break-words">{detail.message.content}</p>
-            {detail.message.citations?.map((citation) => <p className="break-words" key={citation.chunk_id}>Source: {citation.document_title}</p>)}
-          </section>}
-        </>
+          <section className={commerceCard}>
+            <h2 className="text-xl font-semibold">Reviewed information</h2>
+            {detail.message ? <div className="rounded-lg border border-[var(--line)] bg-[var(--canvas)] p-3">
+              <h3 className="font-semibold">Linked AI reply</h3>
+              <p className="sp-muted text-xs"><Timestamp value={detail.message.created_at} /></p>
+              <p className="mt-2 whitespace-pre-wrap wrap-anywhere">{detail.message.content}</p>
+              {detail.message.citations?.map((citation) => <p className="sp-muted wrap-anywhere text-sm" key={citation.chunk_id}>Source: {citation.document_title}</p>)}
+            </div> : <p className="sp-muted text-sm">No linked AI reply is available.</p>}
+            <details open className="border-t border-[var(--line)] pt-2">
+              <summary className="cursor-pointer font-semibold">Proposal evidence</summary>
+              {detail.proposal.required_decision && <p>Proposed action: {statusLabel(detail.proposal.required_decision)}</p>}
+              {detail.proposal.reason && <p className="wrap-anywhere">Proposal reason: {statusLabel(detail.proposal.reason)}</p>}
+              <p className="wrap-anywhere text-sm">Review fingerprint: <code>{detail.proposal.fingerprint}</code></p>
+            </details>
+            {detail.job && <details className="border-t border-[var(--line)] pt-2">
+              <summary className="cursor-pointer font-semibold">AI job evidence</summary>
+              <p className="wrap-anywhere">Job {detail.job.id} · Generation {detail.job.generation} · {statusLabel(detail.job.status)}
+                {detail.job.outcome && ` · ${statusLabel(detail.job.outcome)}`}</p>
+            </details>}
+            {detail.refund && <details open className="border-t border-[var(--line)] pt-2">
+              <summary className="cursor-pointer font-semibold">Refund review</summary>
+              {detail.refund.calculated_amount !== null && <p>Proposed amount: {detail.refund.currency} {detail.refund.calculated_amount}</p>}
+              <p>Internal disposition: {statusLabel(detail.refund.disposition)}</p>
+              <p>Internal reservation: {detail.refund.currency} {detail.refund.reserved_amount}</p>
+              <p>Settlement: {statusLabel(detail.refund.settlement)}. This workspace does not settle payments.</p>
+            </details>}
+          </section>
+        </div>
       )}
       <EscalationDecision key={`${access.me.id}:${id}`} accountId={access.me.id} detail={"error" in detail ? null : detail} />
     </main>

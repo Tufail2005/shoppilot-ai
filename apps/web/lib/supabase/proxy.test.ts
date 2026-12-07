@@ -14,7 +14,7 @@ vi.mock("./env", () => ({
 
 afterEach(() => getUser.mockReset());
 
-it.each(["/orders/123", "/tickets/new", "/tickets/123"])(
+it.each(["/account", "/account/settings", "/orders/123", "/tickets/new", "/tickets/123"])(
   "protects %s and preserves the query in the login return path",
   async (pathname) => {
     getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
@@ -24,9 +24,16 @@ it.each(["/orders/123", "/tickets/new", "/tickets/123"])(
   },
 );
 
-it("does not protect similarly prefixed paths", async () => {
+it.each(["/account-public", "/orders-public", "/products", "/products/10000000-0000-0000-0000-000000000001"])("keeps %s public", async (path) => {
   getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
-  expect((await proxy(new NextRequest("http://localhost/orders-public"))).status).toBe(200);
+  expect((await proxy(new NextRequest(`http://localhost${path}`))).status).toBe(200);
+});
+
+it("marks authenticated account responses private", async () => {
+  getUser.mockResolvedValue({ data: { user: { id: "test-customer" } }, error: null });
+  const response = await proxy(new NextRequest("http://localhost/account"));
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("private, no-store");
 });
 
 it.each([

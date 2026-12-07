@@ -1,3 +1,5 @@
+import uuid
+
 from psycopg import AsyncCursor
 
 
@@ -31,3 +33,13 @@ async def is_active_account(
     )
     row = await cursor.fetchone()
     return bool(row and row[0])
+
+
+async def commerce_customer_labels(
+    cursor: AsyncCursor, *, actor: uuid.UUID, resource: str, ids: list[uuid.UUID]
+) -> dict[tuple[uuid.UUID, uuid.UUID], str | None]:
+    await cursor.execute(
+        "SELECT * FROM shoppilot_ticket.admin_commerce_customer_labels(%s, %s, %s::uuid[])",
+        (actor, resource, ids),
+    )
+    return {(resource_id, customer_id): name for resource_id, customer_id, name in await cursor.fetchall()}

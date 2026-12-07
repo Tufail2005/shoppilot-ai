@@ -1,4 +1,6 @@
-import { Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
+import Link from "next/link";
+
+import { StatusBadge, Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { requireAdmin } from "@/lib/admin-session";
 import { getAdminOperations, type AiOperations } from "@/lib/admin-workspaces";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../notice";
@@ -7,10 +9,10 @@ import { WorkspaceRefresh } from "../refresh";
 const path = "/dashboard/ai-operations";
 
 function Counts({ entries }: { entries: readonly (readonly [string, number | string])[] }) {
-  return <dl>{entries.map(([label, value]) => (
-    <div key={label} className="flex justify-between gap-4 border-t border-black/10 py-1">
-      <dt>{label}</dt>
-      <dd className="tabular-nums">{value}</dd>
+  return <dl className="text-sm">{entries.map(([label, value]) => (
+    <div key={label} className="flex justify-between gap-4 border-t border-[var(--line)] py-2">
+      <dt className="sp-muted">{label}</dt>
+      <dd className="min-w-0 text-right font-medium wrap-anywhere tabular-nums">{value}</dd>
     </div>
   ))}</dl>;
 }
@@ -50,7 +52,7 @@ function Operations({ data }: { data: AiOperations }) {
   const { queue, metrics } = data;
   return (
     <div className="space-y-6">
-      <p className="text-sm">Database snapshot: <Timestamp value={data.as_of} /></p>
+      <p className="sp-muted text-sm">Database snapshot: <Timestamp value={data.as_of} /></p>
       <section className={commerceCard}>
         <h2 className="font-semibold">Queue</h2>
         <Counts entries={[
@@ -62,29 +64,37 @@ function Operations({ data }: { data: AiOperations }) {
           ["Global queue limit", queue.global_limit ?? "not configured"],
           ["Available slots", queue.available_slots ?? "not configured"],
         ]} />
-        <p>A live claim is not proof that the worker process is healthy. Schedule state is not a claimability guarantee.</p>
-        <h3 className="font-semibold">Up to 10 oldest diagnostics</h3>
+        <p className="sp-muted text-sm">A live claim is not proof that the worker process is healthy. Schedule state is not a claimability guarantee.</p>
+      </section>
+      <section className={commerceCard}>
+        <h2 className="font-semibold">Up to 10 oldest diagnostics</h2>
         {queue.diagnostics.length === 0 ? <p>No expired running claims or delayed queued jobs.</p> : (
-          <ul className="space-y-3">
-            {queue.diagnostics.map((entry) => (
-              <li key={entry.ticket_id} className="space-y-1 border-t border-black/10 pt-2">
-                <p className="break-all">Ticket: {entry.ticket_id}</p>
-                <Counts entries={[
-                  ["State", entry.status], ["Generation", entry.generation],
-                  ["Attempts", entry.attempt_count], ["Failure code", entry.failure_code ?? "none"],
-                ]} />
-                <p className="text-sm">Available since <Timestamp value={entry.available_at} />;
-                  lease {entry.lease_expires_at
-                    ? <>expires <Timestamp value={entry.lease_expires_at} /></> : "not held"};
-                  updated <Timestamp value={entry.updated_at} />.</p>
-              </li>
-            ))}
-          </ul>
+          <div className="overflow-x-auto" role="region" aria-label="Queue diagnostics" tabIndex={0}>
+            <table className="sp-table min-w-[50rem]">
+              <thead><tr>{["Ticket", "State", "Generation", "Attempts", "Failure code", "Available since", "Lease", "Updated"].map((label) =>
+                <th key={label} scope="col">{label}</th>)}</tr></thead>
+              <tbody>{queue.diagnostics.map((entry) => (
+                <tr key={entry.ticket_id}>
+                  <td><Link href={`/dashboard/tickets/${entry.ticket_id}`} prefetch={false}
+                    className="font-medium text-[var(--accent)] hover:underline">{entry.ticket_id}</Link></td>
+                  <td><StatusBadge value={entry.status} /></td>
+                  <td>{entry.generation}</td>
+                  <td>{entry.attempt_count}</td>
+                  <td>{entry.failure_code ?? "none"}</td>
+                  <td><Timestamp value={entry.available_at} /></td>
+                  <td>{entry.lease_expires_at ? <>Expires <Timestamp value={entry.lease_expires_at} /></> : "Not held"}</td>
+                  <td><Timestamp value={entry.updated_at} /></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
         )}
       </section>
       <section className="space-y-4">
         <h2 className="text-xl font-semibold">Provider budgets</h2>
-        {data.budgets.map((entry) => <Budget key={entry.scope} entry={entry} />)}
+        <div className="grid gap-4 lg:grid-cols-2">
+          {data.budgets.map((entry) => <Budget key={entry.scope} entry={entry} />)}
+        </div>
       </section>
       <section className={commerceCard}>
         <h2 className="font-semibold">Worker</h2>
@@ -130,7 +140,10 @@ export default async function AiOperationsPage() {
 
   return (
     <main className={commerceMain}>
-      <h1 className="text-3xl font-semibold">AI operations</h1>
+      <header>
+        <h1>AI operations</h1>
+        <p className="sp-muted">Observe the queue, provider budgets and serving-process metrics.</p>
+      </header>
       <WorkspaceRefresh resource="AI operations" hasSnapshot={!("error" in result)}>
         {"error" in result
           ? <AdminReadFailure resource="AI operations" href={path} />

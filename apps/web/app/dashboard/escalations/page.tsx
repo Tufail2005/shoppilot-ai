@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
+import { StatusBadge, Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { requireAdmin } from "@/lib/admin-session";
 import {
   escalationFilters, escalationQueueHref, escalationStatuses, escalationStatusLabel,
@@ -19,53 +19,69 @@ export default async function EscalationQueue({ searchParams }: PageProps<"/dash
   if ("error" in page && adminReadDenied(page.error, href)) return <AdminAccessNotice kind="denied" />;
   return (
     <main className={commerceMain}>
-      <h1 className="text-3xl font-semibold">Escalations</h1>
+      <header>
+        <h1>Escalations</h1>
+        <p className="sp-muted">Review support requests that require a human decision.</p>
+      </header>
       <form key={`${filters.status}:${filters.type}`} action="/dashboard/escalations" aria-label="Escalation filters"
         className={`${commerceCard} flex flex-wrap items-end gap-4`}>
-        <label className="grid gap-1">Status
-          <select name="status" defaultValue={filters.status} className="rounded border p-1">
+        <label className="grid gap-1 text-sm">Status
+          <select name="status" defaultValue={filters.status} className="sp-input">
             {escalationStatuses.map((status) => <option key={status} value={status}>{escalationStatusLabel(status)}</option>)}
           </select>
         </label>
-        <label className="grid gap-1">Escalation type
-          <select name="type" defaultValue={filters.type ?? ""} className="rounded border p-1">
+        <label className="grid gap-1 text-sm">Escalation type
+          <select name="type" defaultValue={filters.type ?? ""} className="sp-input">
             <option value="">All types</option>
             {escalationTypes.map((type) => <option key={type} value={type}>{statusLabel(type)}</option>)}
           </select>
         </label>
-        <button className="rounded border px-3 py-1" type="submit">Apply filters</button>
+        <button className="sp-button sp-primary" type="submit">Apply filters</button>
       </form>
       <WorkspaceRefresh resource="the escalation queue" label="Refresh queue" hasSnapshot={!("error" in page)}>
       {"error" in page ? <AdminReadFailure href={href} resource="the escalation queue" /> : (
-        <section className={commerceCard}>
-          <p>{page.total} matching {page.total === 1 ? "escalation" : "escalations"}</p>
-          {filters.status === "pending" && <p>Pending records can be stale or invalid. Open a review to check current actions.</p>}
-          {page.items.length === 0 ? <p>{page.total ? "No escalations on this page." : "No escalations match these filters."}</p> : (
-            <ul className="divide-y divide-slate-200">
-              {page.items.map((item) => (
-                <li className="space-y-1 py-3" key={item.id}>
-                  <Link className="break-all underline" href={`/dashboard/escalations/${item.id}`} prefetch={false}>
-                    {statusLabel(item.type)} · {item.id}
-                  </Link>
-                  <p>Escalation status: {escalationStatusLabel(item.status)} · Review state: {statusLabel(item.review_state)}</p>
-                  <p>Ticket status: {statusLabel(item.ticket_status)} · <Timestamp value={item.created_at} /></p>
-                  <Link className="break-all text-sm underline" href={`/dashboard/tickets/${item.ticket_id}`} prefetch={false}>
-                    Ticket {item.ticket_id}
-                  </Link>
-                  {item.reason && <p className="break-words">{statusLabel(item.reason)}</p>}
-                </li>
-              ))}
-            </ul>
+        <section className="sp-card !p-0">
+          <div className="p-4 text-sm">
+            <p className="font-semibold">{page.total} matching {page.total === 1 ? "escalation" : "escalations"}</p>
+            {filters.status === "pending" && <p className="sp-muted">Pending records can be stale or invalid. Open a review to check current actions.</p>}
+          </div>
+          {page.items.length === 0 ? <p className="px-4 pb-4">{page.total ? "No escalations on this page." : "No escalations match these filters."}</p> : (
+            <div className="overflow-x-auto" role="region" aria-label="Escalation results" tabIndex={0}>
+              <table className="sp-table min-w-[50rem]">
+                <thead><tr>{["Escalation", "Related ticket", "Review state", "Status", "Created", "Actions"].map((label) =>
+                  <th key={label} scope="col">{label}</th>)}</tr></thead>
+                <tbody>{page.items.map((item) => (
+                  <tr key={item.id}>
+                    <td>
+                      <Link className="font-semibold text-[var(--accent)] hover:underline" href={`/dashboard/escalations/${item.id}`} prefetch={false}>
+                        {statusLabel(item.type)} <span className="sp-muted block text-xs">{item.id}</span>
+                      </Link>
+                      {item.reason && <p className="sp-muted text-xs">{statusLabel(item.reason)}</p>}
+                    </td>
+                    <td>
+                      <Link className="block text-xs text-[var(--accent)] hover:underline" href={`/dashboard/tickets/${item.ticket_id}`} prefetch={false}>
+                        Ticket {item.ticket_id}
+                      </Link>
+                      <StatusBadge value={item.ticket_status} />
+                    </td>
+                    <td><span className="sp-badge" data-status={item.review_state === "stale" || item.review_state === "invalid" ? "failed" : item.review_state === "actionable" ? "open" : undefined}>{statusLabel(item.review_state)}</span></td>
+                    <td><span className="sp-badge" data-status={item.status}>{escalationStatusLabel(item.status)}</span></td>
+                    <td><Timestamp value={item.created_at} /></td>
+                    <td><Link className="sp-button" href={`/dashboard/escalations/${item.id}`} prefetch={false} aria-label={`View escalation ${item.id}`}>View</Link></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
           )}
-          <nav aria-label="Pagination" className="flex flex-wrap gap-4">
+          <nav aria-label="Pagination" className="sp-actions border-t border-[var(--line)] px-4 py-3 text-sm">
             {page.offset > 0 && (
-              <Link prefetch={false} className="underline" href={escalationQueueHref({
+              <Link prefetch={false} className="sp-button" href={escalationQueueHref({
                 ...filters, offset: Math.max(0, Math.min(page.offset - page.limit, Math.floor((page.total - 1) / page.limit) * page.limit)),
               })}>Previous</Link>
             )}
             {page.items.length > 0 && <span>{page.offset + 1}–{page.offset + page.items.length} of {page.total}</span>}
             {page.offset + page.limit < page.total && page.offset + page.limit <= maxEscalationOffset && (
-              <Link prefetch={false} className="underline"
+              <Link prefetch={false} className="sp-button"
                 href={escalationQueueHref({ ...filters, offset: page.offset + page.limit })}>Next</Link>
             )}
           </nav>

@@ -74,7 +74,7 @@ export function Architecture() {
 
           {/* Description */}
           <p className="mt-6 max-w-[480px] text-[17px] leading-relaxed text-gray-700 font-medium">
-            ShopPilot is built on a modern, production-ready stack to help you
+            ShopPilot is built on a modern stack to help you
             deliver reliable and secure customer support as your business
             grows.
           </p>
@@ -88,7 +88,8 @@ export function Architecture() {
               >
                 {/* Logo Box */}
                 <div className="flex size-14 shrink-0 items-center justify-center rounded-xl bg-[#F6F4F0] p-3 transition-transform duration-300 group-hover:scale-110">
-                  <img 
+                  {/* eslint-disable-next-line @next/next/no-img-element -- Keep the original remote SVGs without expanding the image host allowlist. */}
+                  <img
                     src={item.logo} 
                     alt={`${item.name} logo`} 
                     className="h-full w-full object-contain"

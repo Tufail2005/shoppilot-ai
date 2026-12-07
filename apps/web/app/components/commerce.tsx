@@ -2,7 +2,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 
 import { ApiError } from "@/lib/api";
-import { pageHref, type Page } from "@/lib/commerce";
+import { pageHref, statusLabel, type Page } from "@/lib/commerce";
 import { safeRedirect } from "@/lib/login-redirect";
 import { CustomerAccessNotice } from "./customer-page";
 
@@ -30,28 +30,32 @@ export function CommerceFailure({ error, href, resource, detail = false }: {
   );
 }
 
-export function Pagination({ page, path, param }: {
-  page: Page<unknown>; path: string; param?: string;
+export function Pagination({ page, path, param, filters }: {
+  page: Page<unknown>; path: string; param?: string; filters?: Record<string, string | undefined>;
 }) {
   const { items, offset, limit, total } = page;
   if (total === 0) return null;
   return (
-    <nav aria-label="Pagination" className="flex flex-wrap items-center gap-4 border-t border-black/10 py-4">
+    <nav aria-label="Pagination" className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] px-3 py-3 text-sm">
       {offset > 0 && (
-        <Link href={pageHref(path, Math.min(offset - limit, Math.floor((total - 1) / limit) * limit), param)}
-          prefetch={false} className="underline">Previous</Link>
+        <Link href={pageHref(path, Math.min(offset - limit, Math.floor((total - 1) / limit) * limit), param, filters)}
+          prefetch={false} className="sp-button">Previous</Link>
       )}
       <span>{items.length ? `${offset + 1}–${offset + items.length} of ${total}` : "No results on this page"}</span>
       {offset + limit < total && (
-        <Link href={pageHref(path, offset + limit, param)} prefetch={false} className="underline">Next</Link>
+        <Link href={pageHref(path, offset + limit, param, filters)} prefetch={false} className="sp-button">Next</Link>
       )}
     </nav>
   );
 }
 
 export function CommerceLoading() {
-  return <main className="mx-auto max-w-5xl p-8"><p role="status">Loading…</p></main>;
+  return <main className={commerceMain}><p role="status">Loading…</p><div className="sp-skeleton" aria-hidden /></main>;
 }
 
-export const commerceMain = "mx-auto max-w-5xl space-y-6 px-5 py-8 sm:px-8";
-export const commerceCard = "space-y-2 rounded-xl border border-black/10 bg-white p-5";
+export function StatusBadge({ value }: { value: string }) {
+  return <span className="sp-badge" data-status={value}>{statusLabel(value)}</span>;
+}
+
+export const commerceMain = "sp-main";
+export const commerceCard = "sp-card space-y-2";

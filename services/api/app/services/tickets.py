@@ -74,17 +74,27 @@ async def list_tickets(
     limit: int,
     offset: int,
     customer_view: bool = False,
+    status: str | None = None,
+    priority: str | None = None,
+    order_id: uuid.UUID | None = None,
+    include_customer_label: bool = False,
 ) -> tuple[list[dict], int]:
     customer_id = await ownership.commerce_owner(
-        cursor, user_id=user_id, customer_view=customer_view
+        cursor, user_id=user_id, customer_view=customer_view, include_customer_label=include_customer_label
     )
 
-    return await tickets_repository.list_tickets(
+    items, total = await tickets_repository.list_tickets(
         cursor,
         limit=limit,
         offset=offset,
         customer_id=customer_id,
+        status=status,
+        priority=priority,
+        order_id=order_id,
     )
+    if include_customer_label:
+        await ownership.attach_commerce_customer_labels(cursor, user_id=user_id, resource="ticket", rows=items)
+    return items, total
 
 
 async def get_ticket(
@@ -94,9 +104,10 @@ async def get_ticket(
     ticket_id: uuid.UUID,
     customer_view: bool = False,
     summary_only: bool = False,
+    include_customer_label: bool = False,
 ) -> dict:
     customer_id = await ownership.commerce_owner(
-        cursor, user_id=user_id, customer_view=customer_view
+        cursor, user_id=user_id, customer_view=customer_view, include_customer_label=include_customer_label
     )
 
     options = {"summary_only": True} if summary_only else {}
@@ -114,6 +125,8 @@ async def get_ticket(
             detail="Ticket not found",
         )
 
+    if include_customer_label:
+        await ownership.attach_commerce_customer_labels(cursor, user_id=user_id, resource="ticket", rows=[ticket])
     return ticket
 
 

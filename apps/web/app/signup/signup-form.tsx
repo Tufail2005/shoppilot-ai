@@ -5,6 +5,8 @@ import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
 
 import { createClient } from "@/lib/supabase/browser";
+import styles from "../login/auth-form.module.css";
+import { PasswordInput } from "../login/password-input";
 
 export function SignupForm() {
   const router = useRouter();
@@ -48,9 +50,7 @@ export function SignupForm() {
       }
 
       if (data.user) {
-        setConfirmationNotice(
-          true
-        );
+        setConfirmationNotice(true);
         return;
       }
 
@@ -63,7 +63,7 @@ export function SignupForm() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-5">
+    <form method="post" onSubmit={handleSubmit} className="space-y-5">
       {error ? (
         <div
           role="alert"
@@ -93,6 +93,7 @@ export function SignupForm() {
 
         <input
           id="email"
+          name="email"
           type="email"
           value={email}
           onChange={(event) => setEmail(event.target.value)}
@@ -100,7 +101,7 @@ export function SignupForm() {
           placeholder="you@example.com"
           required
           disabled={loading}
-          className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
+          className={styles.input}
         />
       </div>
 
@@ -112,20 +113,17 @@ export function SignupForm() {
           Password
         </label>
 
-        <input
-          id="password"
-          type="password"
+        <PasswordInput
           value={password}
           onChange={(event) => setPassword(event.target.value)}
           autoComplete="new-password"
           placeholder="Create a password"
-          required
           minLength={6}
           disabled={loading}
-          className="h-12 w-full rounded-xl border border-slate-200 bg-white px-4 text-sm text-slate-950 outline-none transition placeholder:text-slate-400 focus:border-slate-400 focus:ring-4 focus:ring-slate-100 disabled:cursor-not-allowed disabled:bg-slate-50"
+          aria-describedby="password-hint"
         />
 
-        <p className="text-xs text-slate-400">
+        <p id="password-hint" className="text-xs text-slate-400">
           Use at least 6 characters.
         </p>
       </div>
@@ -133,7 +131,7 @@ export function SignupForm() {
       <button
         type="submit"
         disabled={loading}
-        className="flex h-12 w-full items-center justify-center rounded-xl bg-slate-950 px-4 text-sm font-medium text-white transition hover:bg-slate-800 focus:outline-none focus:ring-4 focus:ring-slate-200 disabled:cursor-not-allowed disabled:opacity-60"
+        className={styles.submit}
       >
         {loading ? (
           <>

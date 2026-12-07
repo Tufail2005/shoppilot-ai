@@ -1,4 +1,4 @@
-import Image from 'next/image';
+import Link from 'next/link';
 
 import {
   CheckCircle2,
@@ -14,16 +14,17 @@ const features = [
 ];
 
 
-export function Hero() {
+export function Hero({ workspace }: { workspace?: "/dashboard" | "/chat" }) {
 return (
-    <section className="relative overflow-hidden bg-[#F6F4F0] min-h-screen flex items-center font-sans">
+    <section id="product" className="relative overflow-hidden bg-[#F6F4F0] min-h-screen flex items-center font-sans">
       
       {/* Background Decorators with Plant Image */}
       <div className="absolute inset-0 z-0 pointer-events-none overflow-hidden">
         {/* Plant Background positioned to the right */}
+        {/* eslint-disable-next-line @next/next/no-img-element -- Keep the original decorative background crop. */}
         <img
           src="/images/plant-background.png"
-          alt="Plant Background"
+          alt=""
           className="absolute right-0 top-0 h-full w-full lg:w-[85%] object-cover object-center lg:object-right"
         />
         
@@ -61,19 +62,19 @@ return (
 
             {/* Description */}
             <p className="mb-10 max-w-[500px] text-[17px] leading-relaxed text-gray-700 font-medium">
-              ShopPilot helps e-commerce brands automate support, answer customers instantly, and take action across your tools — all in one system.
+              ShopPilot helps e-commerce brands answer customer questions, look up orders, and manage support tickets — all in one system.
             </p>
 
             {/* CTAs */}
             <div className="mb-12 flex flex-wrap items-center gap-4">
-              <button className="inline-flex h-14 items-center justify-center gap-2 rounded-xl bg-[#151515] px-7 text-[15px] font-semibold text-white shadow-xl shadow-black/10 transition-all hover:bg-black hover:scale-[1.02] active:scale-[0.98]">
-                Get started
+              <Link href={workspace ?? "/signup"} prefetch={workspace ? false : undefined} className="inline-flex h-14 items-center justify-center gap-2 rounded-xl bg-[#151515] px-7 text-[15px] font-semibold text-white shadow-xl shadow-black/10 transition-all hover:bg-black hover:scale-[1.02] active:scale-[0.98]">
+                {workspace ? "Open workspace" : "Get started"}
                 <ArrowRight size={18} />
-              </button>
+              </Link>
 
-              <button className="inline-flex h-14 items-center justify-center gap-2 rounded-xl border-2 border-black/10 bg-white/50 px-7 text-[15px] font-semibold text-black backdrop-blur-sm transition-all hover:bg-white hover:border-black/20 active:scale-[0.98]">
+              <a href="#workflow" className="inline-flex h-14 items-center justify-center gap-2 rounded-xl border-2 border-black/10 bg-white/50 px-7 text-[15px] font-semibold text-black backdrop-blur-sm transition-all hover:bg-white hover:border-black/20 active:scale-[0.98]">
                 See how it works
-              </button>
+              </a>
             </div>
 
             {}
@@ -110,8 +111,10 @@ return (
                 <div className="absolute inset-0 bg-black/15 blur-[50px] rounded-[30px] transform translate-y-8" />
                 
                 {/* The Dashboard Mockup */}
-                <div className="relative z-10 pointer-events-auto">
-                  <DashboardMockup />
+                <div className="relative z-10" role="img" aria-label="Illustrative dashboard preview with a sample order conversation">
+                  <div inert aria-hidden="true">
+                    <DashboardMockup />
+                  </div>
                 </div>
                 
                 {/* Subtle glare effect */}

@@ -24,47 +24,37 @@ async def list_tickets(
     limit: int,
     offset: int,
     customer_id: uuid.UUID | None,
+    status: str | None = None,
+    priority: str | None = None,
+    order_id: uuid.UUID | None = None,
 ) -> tuple[list[dict], int]:
-    params: list = []
-    where_sql = ""
-
-    # None means the service layer authorized access to all tickets.
-    if customer_id is not None:
-        where_sql = "WHERE customer_id = %s"
-        params.append(customer_id)
-
+    filters = [
+        ("customer_id = %s", customer_id),
+        ("status = %s", status),
+        ("priority = %s", priority),
+        ("order_id = %s", order_id),
+    ]
+    predicates = [sql for sql, value in filters if value is not None]
+    where_sql = "WHERE " + " AND ".join(predicates) if predicates else ""
+    params = [value for _, value in filters if value is not None]
     await cursor.execute(
         f"""
-        SELECT count(*)
-        FROM public.tickets
-        {where_sql}
+        WITH filtered AS NOT MATERIALIZED (
+            SELECT {_TICKET_COLUMNS} FROM public.tickets {where_sql}
+        ), page AS (
+            SELECT * FROM filtered ORDER BY id LIMIT %s OFFSET %s
+        )
+        SELECT totals.total, page.*
+        FROM (SELECT count(*) AS total FROM filtered) totals
+        LEFT JOIN page ON true
+        ORDER BY page.id
         """,
-        params,
-    )
-
-    row = await cursor.fetchone()
-    total = row[0] if row else 0
-
-    await cursor.execute(
-        f"""
-        SELECT {_TICKET_COLUMNS}
-        FROM public.tickets
-        {where_sql}
-        ORDER BY id
-        LIMIT %s OFFSET %s
-        """,
-        params + [limit, offset],
+        [*params, limit, offset],
     )
 
     rows = await cursor.fetchall()
-    column_names = [column.name for column in cursor.description]
-
-    items = [
-        dict(zip(column_names, row, strict=True))
-        for row in rows
-    ]
-
-    return items, total
+    columns = [column.name for column in cursor.description[1:]]
+    return [dict(zip(columns, row[1:], strict=True)) for row in rows if row[1] is not None], rows[0][0]
 
 
 async def get_ticket(

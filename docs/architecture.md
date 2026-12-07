@@ -403,6 +403,53 @@ Do not modify historical migrations to implement new architectural changes.
 - `orders.total` is returned exactly as stored and is not recomputed from the items.
 - Ownership (or authorized admin access) is enforced before the item query, which uses the authorized order id; `shoppilot_api` has read-only `SELECT` on `order_items`.
 
+### Optional commerce read projections (Phase 18A)
+
+The order list can filter by exact order ID and order status; the ticket list
+can filter by exact related order ID, status and priority. Authorization
+establishes the population first. Filters combine with AND before pagination;
+each list returns its page and total from the same statement snapshot. The
+default response fields and ordering are unchanged.
+
+`include_item_summary=true` adds the order line count and the first current
+product name (up to 200 characters), using the same `(created_at, id)` line
+ordering as order detail. The statement summarizes only the bounded page and
+does not fetch order details per row.
+
+Opt-in customer labels on order and ticket reads require active administrator
+scope and are refused in `customer_view`. The application passes the verified
+administrator subject and up to 100 already-read order or ticket IDs to
+`shoppilot_ticket.admin_commerce_customer_labels`. The read-only,
+`postgres`-owned `SECURITY DEFINER` function rechecks the current role and
+active account and resolves labels via those resources. The API only attaches
+the label to the matching resource and customer identity. The HTTP projection
+contains only the nullable display name; the existing customer UUID remains
+the resource identity. Only `shoppilot_api` receives runtime execute
+permission, with no direct read privilege on `profiles.full_name` and no new
+tables or RLS policies.
+
+### Phase 18A web workspaces
+
+Customer and administrator pages share a presentational workspace shell.
+The sidebar switches between expanded and icon-only desktop modes and an
+accessible native dialog on smaller screens. Navigation and visual state do
+not authorize a request. Protected pages still verify the active account on
+the server, and the shell is keyed to that account so sign-out, account
+changes, and persisted browser history invalidate the old view.
+
+Public product details use the existing product read. Account Settings shows
+only the active caller's supported read-only information. Administrator order
+workspaces use the authorized commerce reads and link to tickets using the
+exact related-order filter. No checkout, account edits, or order mutations
+are available through these pages.
+
+The administrator Knowledge Assistant is a stateless Server Action. It
+reauthorizes the current administrator at submission and calls `/rag/query`
+with only the question and the verified account's bearer. FastAPI retains
+role-derived visibility and provider admission. Answers and validated source
+labels render as text. There is no administrator conversation store, customer
+conversation access, commerce tool dispatch, or action execution in this view.
+
 ### Knowledge
 
 - documents

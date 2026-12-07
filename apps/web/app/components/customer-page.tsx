@@ -3,15 +3,12 @@ import type { ReactNode } from "react";
 
 import type { Me } from "@/lib/api";
 import { AccountBoundary } from "./account-boundary";
-import { Navbar } from "./home/navbar";
+import { WorkspaceShell } from "./workspace-shell";
 
 export function CustomerPage({ me, children }: { me: Me; children: ReactNode }) {
   return (
     <AccountBoundary key={me.id} accountId={me.id}>
-      <div className="min-h-screen bg-[#f7f5f0] text-[#171717]">
-        <Navbar me={me} />
-        {children}
-      </div>
+      <WorkspaceShell me={me}>{children}</WorkspaceShell>
     </AccountBoundary>
   );
 }

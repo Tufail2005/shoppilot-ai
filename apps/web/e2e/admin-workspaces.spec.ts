@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { AUTH_COOKIE_NAME, createTestUser, deleteTestUser, disposableCommerceStack, PUBLIC_SUPABASE_URL, signIn } from "./support";
 
@@ -6,6 +6,10 @@ const fixture = JSON.parse(process.env.E2E_WORKSPACES_FIXTURE ?? "null") as {
   document: string;
   title: string;
 } | null;
+
+function documentRow(page: Page, title: string) {
+  return page.getByRole("row").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
+}
 
 test.skip(!fixture || !disposableCommerceStack(), "Requires the disposable workspaces browser fixture");
 
@@ -41,8 +45,9 @@ test("a late exact-ID reconciliation cannot replace a newer server snapshot", as
     await expect(snapshot).not.toHaveAttribute("datetime", previous!);
     delayed.resolve();
     await expect(page.getByText(/list changed while this action was being checked/)).toBeVisible();
-    await expect(page.getByText(/visibility: internal/)).toBeVisible();
-    await expect(page.getByText(/visibility: public/)).toHaveCount(0);
+    const row = documentRow(page, fixture!.title);
+    await expect(row.locator('[data-status="internal"]')).toBeVisible();
+    await expect(row.locator('[data-status="public"]')).toHaveCount(0);
   } finally {
     delayed.resolve();
     await deleteTestUser(admin);
@@ -63,11 +68,11 @@ test("refresh replaces lifecycle state on the same document ID", async ({ page }
   try {
     await page.goto("/login?redirectTo=/dashboard/knowledge-base");
     await signIn(page, admin);
-    const row = page.getByRole("listitem").filter({ has: page.getByRole("heading", { name: title }) });
-    await expect(row).toContainText("Status: ready");
+    const row = documentRow(page, title);
+    await expect(row.locator('[data-status="ready"]')).toBeVisible();
     setStatus("failed");
     await page.getByRole("button", { name: "Refresh", exact: true }).click();
-    await expect(row).toContainText("Status: failed");
+    await expect(row.locator('[data-status="failed"]')).toBeVisible();
     await expect(row).not.toContainText("private fixture failure");
   } finally {
     setStatus("ready");
@@ -174,11 +179,11 @@ test("lists, filters and reconciles document actions against observed state", as
     await makePublic.click();
     await publicDialog.getByRole("button", { name: "Make public" }).click();
     await expect(page.getByText("Observed: the document is now public.")).toBeVisible();
-    await expect(page.getByText(/visibility: public/)).toBeVisible();
+    await expect(documentRow(page, fixture!.title).locator('[data-status="public"]')).toBeVisible();
 
     await page.getByRole("button", { name: "Make internal" }).click();
     await expect(page.getByText("Observed: the document is now internal.")).toBeVisible();
-    await expect(page.getByText(/visibility: internal/)).toBeVisible();
+    await expect(documentRow(page, fixture!.title).locator('[data-status="internal"]')).toBeVisible();
 
     await page.getByRole("button", { name: "Delete" }).click();
     const deleteDialog = page.getByRole("dialog");
@@ -188,6 +193,8 @@ test("lists, filters and reconciles document actions against observed state", as
     await expect(page.getByText("This document is no longer in the list.")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
 
+    const openNavigation = () => page.getByRole("button", { name: "Open navigation" }).click();
+    await openNavigation();
     const nav = page.getByRole("navigation", { name: "Administrator workspace" });
     await nav.getByRole("link", { name: "AI operations" }).click();
     await expect(page.getByRole("heading", { name: "AI operations" })).toBeVisible();
@@ -197,7 +204,9 @@ test("lists, filters and reconciles document actions against observed state", as
     await expect(page.getByText(/Worker health: unknown/)).toBeVisible();
     await expect(page.getByRole("heading", { name: "Serving-process metrics" })).toBeVisible();
     await expect(page.getByText(/Process snapshot:/)).toBeVisible();
+    await openNavigation();
     await expect(nav.getByRole("link", { name: "AI operations" })).toHaveAttribute("aria-current", "page");
+    await page.keyboard.press("Escape");
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
   } finally {
     await deleteTestUser(admin);
@@ -215,8 +224,9 @@ test("uploads a real PDF to Ready and deletes its exact record", async ({ page }
     await page.locator('input[type="file"]').setInputFiles(pdf);
     await page.getByRole("button", { name: "Upload internal document" }).click();
     await expect(page.getByText(/Ingestion completed and the document is ready/)).toBeVisible();
-    const row = page.getByRole("listitem").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
-    await expect(row).toContainText("Status: ready; visibility: internal");
+    const row = documentRow(page, title);
+    await expect(row.locator('[data-status="ready"]')).toBeVisible();
+    await expect(row.locator('[data-status="internal"]')).toBeVisible();
     await row.getByRole("button", { name: "Delete", exact: true }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Delete document" }).click();
     await expect(page.getByText(/Deleted\. The database record and chunks are gone/)).toBeVisible();

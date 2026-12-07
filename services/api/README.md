@@ -795,3 +795,42 @@ Live evaluation remains explicit and unchanged: `RagEvalLive`,
 prerequisites. A live run without `PHASE15_LIVE=1`,
 `PHASE15_QUOTA_CONFIRMED=1` and `PHASE15_EVAL_GEMINI_KEY` is refused with exit
 `7`; no cooldown is reset and the offline baseline does not imply live quality.
+
+## Phase 18A commerce read options
+
+Existing default response fields, pagination and ordering are preserved.
+
+| Route | Optional parameters |
+| --- | --- |
+| `GET /orders` | `status` (`pending`, `confirmed`, `processing`, `shipped`, `delivered`, `cancelled`, `refunded`), `order_id` (UUID), `include_item_summary`, `include_customer_label` |
+| `GET /orders/{id}` | `include_customer_label` |
+| `GET /tickets` | `status` (`open`, `in_progress`, `waiting_customer`, `escalated`, `resolved`, `closed`), `priority` (`low`, `medium`, `high`, `urgent`), `order_id` (related order UUID), `include_customer_label` |
+| `GET /tickets/{id}` | `include_customer_label` |
+
+Filters combine with AND over the authorized population. An empty page still
+reports the filtered total. The order filter requires a hyphenated UUID.
+Invalid enum, UUID and boolean parameters return 422.
+`include_item_summary=true` adds `item_summary: {line_count,
+first_product_name}`. The count is order lines, the name is the current catalog
+label (up to 200 characters), and an empty order returns `0` and `null`.
+
+`include_customer_label=true` adds `customer_label: {display_name}` for
+active administrators in administrator scope; a missing name is `null`.
+Customer and `customer_view` requests for this option return 403. The existing
+`customer_id` is unchanged. Apply the forward-only migration
+`20261206120000_phase_18a_commerce_customer_labels.sql` before using the opt-in
+label on the updated API. Earlier API code can run with this migration present.
+No profile-column grants, new tables, mutation endpoints, or RLS changes are
+required.
+
+Run the focused checks against the disposable stack from the repository root:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 4921 -TestPath 'tests/test_phase18a_commerce_reads.py'
+```
+
+The migration is additive and is applied only by run-owned disposable stacks;
+it has not been applied to the normal development or cloud database. Do not
+apply it to those targets during checkpoint preparation. The Phase 18A manual
+acceptance launcher (`-Mode Phase13Manual -Offline`) applies it together with
+the controlled provider, so no Gemini key or budget is needed.

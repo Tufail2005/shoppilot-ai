@@ -1,8 +1,21 @@
 import uuid
 from datetime import datetime
 from decimal import Decimal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
+
+
+OrderStatus = Literal["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "refunded"]
+
+
+class CustomerLabelOut(BaseModel):
+    display_name: str | None
+
+
+class OrderItemSummaryOut(BaseModel):
+    line_count: int
+    first_product_name: str | None
 
 
 class OrderItemOut(BaseModel):
@@ -38,12 +51,18 @@ class OrderOut(BaseModel):
     created_at: datetime
 
 
+class OrderListItemOut(OrderOut):
+    item_summary: OrderItemSummaryOut | None = None
+    customer_label: CustomerLabelOut | None = None
+
+
 class OrderDetailOut(OrderOut):
     items: list[OrderItemOut]
+    customer_label: CustomerLabelOut | None = None
 
 
 class OrderListOut(BaseModel):
-    items: list[OrderOut]
+    items: list[OrderListItemOut]
     total: int
     limit: int
     offset: int
