@@ -188,8 +188,8 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ### Phase 20 (WS-1) — Immediate AI Performance Correction
 
-- [ ] **T-20.1 — Bypass `synthesize_business_response` LLM call for single-reply Path A outputs**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+- [x] **T-20.1 — Bypass `synthesize_business_response` LLM call for single-reply Path A outputs**
+  - **Priority:** P0 | **Status:** Completed (2026-12-09) | **Complexity:** Low
   - **Objective:** Return `deterministic_fallback()` directly when `len(verified_replies) == 1` (covering `OrderDetail`, `TicketDetail`, `TicketCreated`, `ReturnPolicy`, `RefundBasis`, multi-row `Product` lists), eliminating the wasted 10s-bounded Gemini call.
   - **Reason:** Resolves `F-002` and immediately reduces `F-005` latency/semaphore contention without waiting for planner restructuring.
   - **Findings:** `F-002`, `F-005`.
@@ -200,14 +200,17 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
   - **Out-of-Scope:** Planner/routing changes (`Phase 21`), multi-fact Path B synthesis (`Phase 28`).
   - **Security Requirements:** Zero relaxation of response validation or ownership checks.
   - **Test & Acceptance Criteria:** `0` provider calls recorded for single-reply `OrderDetail`/`TicketDetail`/`ReturnPolicy`/`RefundBasis` in `test_response_synthesis.py` and `test_b3_product_chat_integration.py`; exact reply text, SSE events, and DB persistence unchanged.
+  - **Verification Evidence (2026-12-09):** `services/api/app/services/chat_synthesis.py:synthesize_business_response()` short-circuits before provider lookup, `_sanitized_payload()`, admission, budget, and invocation when `len(replies) <= 1` and logs `stage="response_synthesis", outcome="deterministic_bypass"`. Offline unit suites (`test_response_synthesis.py`, `test_b3_ai_quality.py`, `test_ai_reliability_recovery.py`, `test_rag_prompt_units.py`: `207/207` passed) and disposable-stack shared-process integration run (`test_b3_product_chat_integration.py`, `test_phase_10_postgres.py`, `test_phase_11_postgres.py`: `82/82` passed after updating the two stale pre-INR price/currency assertions in `test_phase_11_postgres.py` to `₹21`, `USD 19.99`, `USD 1.23`, `USD 3.69`, and `₹5,000`/`₹4,980`/`₹4,960`).
 
-- [ ] **T-20.2 — Measure before/after provider-call counts and run chat synthesis regressions**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-20.2 — Measure before/after provider-call counts and run chat synthesis regressions**
+  - **Priority:** P1 | **Status:** Completed (2026-12-09) | **Complexity:** Low
   - **Objective:** Record provider-call counts per category before and after `T-20.1` and verify all chat/synthesis regressions pass.
   - **Findings:** `F-002`, `F-005`.
   - **Prerequisites:** `T-20.1`.
   - **Expected Source Areas:** `services/api/tests/test_response_synthesis.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/test_b3_product_chat_integration.py`.
   - **Test & Acceptance Criteria:** Verified reduction of 1 LLM call on every single-reply business read; all targeted suites pass.
+  - **Verification Evidence (2026-12-09):** Recorded in [shoppilot-ai-phase-20-synthesis-performance.md](audits/shoppilot-ai-phase-20-synthesis-performance.md). Measured via offline `chat_graph` + `synthesize_business_response` harness (`test_t20_2_provider_call_counts_across_scenarios`): `0` synthesis provider calls (down from `1` source-derived call at `b3a1cb8`) for single-reply `OrderDetail`, `TicketDetail`, `TicketCreated`, `ReturnPolicy`, `RefundBasis`, multi-row `Product` lists, general `Order` counts, and single-product general searches. Offline unit suites (`207/207` passed in `1.15s`) and shared-process disposable-stack integration (`82/82` passed in `44.44s` with full cleanup) passed.
+  - **Remaining Optimization Opportunities & Limitations:** Single-product price/stock/availability and non-count `list_orders` (plus status-filtered order counts) preserve 2-candidate provider synthesis where candidates differ primarily in phrasing (deferred beyond `T-20.2`). Live Gemini wall-clock/P95 latency remains unmeasured until `T-29.1`.
 
 ---
 
@@ -709,9 +712,9 @@ The longest sequential dependency chain to a complete, demonstrable AI customer 
 | **Gate 0 — Reliable Regression Infrastructure** | Phase 19 | Shared-process integration run (`236` tests across 8 Stage 0 modules) passes `100%` with `0` `PoolClosed`/`503` errors; existing cart/order & frontend tests pass (`116` Vitest). **Status (2026-12-09): Closed (Passed)** — `T-19.1` (`236/236`), `T-19.2` (`12/12`, `96/96`), `tsc --noEmit`, `116/116` Vitest, `101/101` backend commerce/security, T-19.3 AI currency & refund integrity targeted shared-process suite (`273/273` across 8 modules), local migration `20261209110000` (`34/34` applied on `127.0.0.1:54322` with backup and runtime checks), host Playwright (`26 passed, 13 expected skips, 0 failed`), `verify_ticket_browser` (`1/1`), and `verify_handoff_browser` (`2/2`) all passed; `PD-04`/`PD-09` approved; final owner acceptance for `MA-1`–`MA-5` completed. |
 | **Gate 1 — AI Read Architecture** | Phases 20–22 | `0` synthesis LLM calls on single-reply reads; `>= 95%` routing accuracy on paraphrase suite (including all 9 Stage 0 paraphrases); `0` uncorroborated IDs; multi-turn order/policy follow-ups & dual-conversation isolation pass `100%`. |
 | **Gate 2 — Commerce Lifecycle** | Phases 23–24 | `order_status` trigger enforces valid transitions; simulated payment (`succeeded`/`failed`/retry) works; 30-min pending expiry restores stock once; `0` duplicate payments; `0` overselling under concurrency. |
-| **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04`: currently `USD 50.00` inclusive; proposed `INR 500.00` pending owner approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. |
+| **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04` approved: `USD 50.00` inclusive for historical USD refunds; `INR 500.00` inclusive for future INR refunds; higher amounts require human approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. |
 | **Gate 4 — AI Business Actions** | Phase 26 | AI order creation (handoff to UI payment), cancellation, return initiation, ticket creation, and payment/refund status reads work; `pending_confirmations` (10-min TTL) cannot be replayed; unsupported actions blocked; outcomes match DB receipts. |
-| **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (once `PD-04` threshold is approved), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. |
+| **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (per approved `PD-04`: `<= ₹500.00` INR / `<= $50.00` USD inclusive), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. |
 | **Gate 6 — Final Product Acceptance** | Phases 28–30 | All 13 customer journeys pass E2E (backend + Playwright); `0` security/RLS/privilege failures; live Gemini P95/call-count targets measured under authorized run; `F-008` investigated; accepted limitations documented. |
 
 ---

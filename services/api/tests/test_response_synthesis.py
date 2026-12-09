@@ -415,7 +415,7 @@ def test_ticket_created_confirmation_synthesis_never_retries_mutation():
         response=response,
         deadline_at=9999999999.0,
     ))
-    assert len(calls) == 1
+    assert len(calls) == 0
     assert "has been created" in text
     assert "open" in text
 
@@ -607,3 +607,514 @@ def test_currency_validation_accepts_exact_denomination_and_rejects_mismatch(cur
             conversation_context={}, route="product", response=resp, deadline_at=9999999999.0,
         ))
         assert res == expected_fallback
+
+
+def test_single_verified_reply_types_bypass_provider_admission_and_budget(monkeypatch, caplog):
+    order_id = uuid4()
+    ticket_id = uuid4()
+    cases = [
+        (
+            "order_detail_inr",
+            "order",
+            "Show my latest order",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.GET_ORDER,
+                result=schema.Success[schema.OrderDetail](
+                    outcome="ok",
+                    payload=schema.OrderDetail(
+                        id=order_id,
+                        status="confirmed",
+                        total=Decimal("2370.00"),
+                        currency="INR",
+                        created_at=datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
+                        items=(
+                            schema.OrderItem(
+                                id=uuid4(),
+                                product_id=uuid4(),
+                                current_name="Classic Black T-Shirt",
+                                current_sku="SHP-BLK-001",
+                                quantity=2,
+                                unit_price_at_purchase=Decimal("1185.00"),
+                                line_total=Decimal("2370.00"),
+                            ),
+                        ),
+                        has_more_items=False,
+                    ),
+                ),
+                evidence=chat_tools.Evidence(orders=(order_id,)),
+            ),
+            ("₹2,370", "Classic Black T-Shirt", "confirmed"),
+        ),
+        (
+            "order_detail_usd",
+            "order",
+            "Show my latest order",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.GET_ORDER,
+                result=schema.Success[schema.OrderDetail](
+                    outcome="ok",
+                    payload=schema.OrderDetail(
+                        id=order_id,
+                        status="delivered",
+                        total=Decimal("79.96"),
+                        currency="USD",
+                        created_at=datetime(2026, 11, 15, 10, 0, tzinfo=UTC),
+                        items=(),
+                        has_more_items=False,
+                    ),
+                ),
+                evidence=chat_tools.Evidence(orders=(order_id,)),
+            ),
+            ("USD 79.96", "delivered"),
+        ),
+        (
+            "ticket_detail",
+            "ticket",
+            "What is the status of my latest ticket?",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.GET_TICKET,
+                result=schema.Success[schema.TicketDetail](
+                    outcome="ok",
+                    payload=schema.TicketDetail(
+                        id=ticket_id,
+                        subject="Damaged item received",
+                        status="in_progress",
+                        created_at=datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+                        updated_at=datetime(2026, 12, 3, 14, 0, tzinfo=UTC),
+                        messages=None,
+                        has_more_visible_messages=False,
+                    ),
+                ),
+                evidence=chat_tools.Evidence(tickets=(ticket_id,)),
+            ),
+            ("Damaged item received", "in progress"),
+        ),
+        (
+            "ticket_created",
+            "ticket",
+            "Create a ticket",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.CREATE_TICKET,
+                result=schema.Success[schema.TicketCreated](
+                    outcome="ok",
+                    payload=schema.TicketCreated(
+                        id=ticket_id,
+                        status="open",
+                        created_at=datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+                        disposition="created",
+                    ),
+                ),
+                evidence=chat_tools.Evidence(tickets=(ticket_id,)),
+            ),
+            ("has been created", "open"),
+        ),
+        (
+            "return_policy",
+            "refund",
+            "Can I return this order?",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.CHECK_RETURN_POLICY,
+                result=schema.Success[schema.ReturnPolicy](
+                    outcome="incomplete",
+                    payload=schema.ReturnPolicy(
+                        order_id=order_id,
+                        order_status="delivered",
+                        reasons=("missing_delivery_time",),
+                    ),
+                ),
+                evidence=chat_tools.Evidence(orders=(order_id,)),
+            ),
+            ("delivered", "cannot be determined automatically in chat"),
+        ),
+        (
+            "refund_basis_inr",
+            "refund",
+            "How much refund can I get?",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.CALCULATE_REFUND,
+                result=schema.Success[schema.RefundBasis](
+                    outcome="incomplete",
+                    payload=schema.RefundBasis(
+                        order_id=order_id,
+                        order_status="delivered",
+                        recorded_order_total=Decimal("599.70"),
+                        historical_merchandise_subtotal=Decimal("500.00"),
+                        currency="INR",
+                        reasons=("missing_financial_data",),
+                    ),
+                ),
+                evidence=chat_tools.Evidence(orders=(order_id,)),
+            ),
+            ("₹599.70", "₹500", "cannot be determined in chat"),
+        ),
+        (
+            "refund_basis_usd",
+            "refund",
+            "How much refund can I get?",
+            chat_tools.BusinessResponse(
+                tool=chat_tools.Tool.CALCULATE_REFUND,
+                result=schema.Success[schema.RefundBasis](
+                    outcome="incomplete",
+                    payload=schema.RefundBasis(
+                        order_id=order_id,
+                        order_status="delivered",
+                        recorded_order_total=Decimal("50.00"),
+                        historical_merchandise_subtotal=Decimal("45.00"),
+                        currency="USD",
+                        reasons=("missing_financial_data",),
+                    ),
+                ),
+                evidence=chat_tools.Evidence(orders=(order_id,)),
+            ),
+            ("USD 50.00", "USD 45.00", "cannot be determined in chat"),
+        ),
+        (
+            "multi_row_products",
+            "product",
+            "Show me products",
+            _product_response(
+                _product(name="Classic Black T-Shirt", price="199.90", stock=98, currency="INR"),
+                _product(name="Wireless Headphones", price="14990.00", stock=12, currency="INR"),
+            ),
+            ("Classic Black T-Shirt (₹199.90, 98 in stock)", "Wireless Headphones (₹14,990, 12 in stock)"),
+        ),
+    ]
+
+    def _forbid_run_bounded(*args, **kwargs):
+        raise AssertionError("run_bounded must not be called for single-reply synthesis bypass")
+
+    def _forbid_sanitized_payload(*args, **kwargs):
+        raise AssertionError("_sanitized_payload must not be called for single-reply synthesis bypass")
+
+    class _ForbidProviderLookup:
+        @property
+        def synthesize_response(self):
+            raise AssertionError("provider.synthesize_response must not be looked up for single-reply bypass")
+
+    monkeypatch.setattr(chat_synthesis, "run_bounded", _forbid_run_bounded)
+    monkeypatch.setattr(chat_synthesis, "_sanitized_payload", _forbid_sanitized_payload)
+    provider = _ForbidProviderLookup()
+    calls = []
+    before_metrics = provider_metrics.snapshot()
+
+    with caplog.at_level(logging.INFO, logger=chat_synthesis.logger.name):
+        for label, route, question, resp, expected_substrings in cases:
+            text = asyncio.run(chat_synthesis.synthesize_business_response(
+                provider,
+                object(),
+                question=question,
+                conversation_context={},
+                route=route,
+                response=resp,
+                deadline_at=0.0,
+            ))
+            assert text == chat_synthesis.deterministic_fallback(resp, question), label
+            for sub in expected_substrings:
+                assert sub in text, f"{label}: missing {sub!r}"
+
+    assert calls == []
+    after_metrics = provider_metrics.snapshot()
+    assert after_metrics == before_metrics
+    bypass_records = [
+        rec for rec in caplog.records
+        if getattr(rec, "obs", {}).get("outcome") == "deterministic_bypass"
+    ]
+    assert len(bypass_records) == len(cases)
+
+
+def test_zero_verified_replies_preserve_safe_fallback(monkeypatch):
+    resp = _product_response(_product(name="Classic Black T-Shirt", price="199.90", stock=10, currency="INR"))
+    monkeypatch.setattr(chat_synthesis, "_verified_replies", lambda *args, **kwargs: ())
+    provider, calls = _synth_provider("Unvalidated response")
+
+    text = asyncio.run(chat_synthesis.synthesize_business_response(
+        provider,
+        None,
+        question="What is its price?",
+        conversation_context={},
+        route="product",
+        response=resp,
+        deadline_at=9999999999.0,
+    ))
+    assert calls == []
+    assert text == chat_synthesis.deterministic_fallback(resp, "What is its price?")
+
+
+def test_multi_reply_list_orders_preserves_provider_synthesis():
+    orders = (
+        schema.Order(
+            id=uuid4(), status="confirmed", total=Decimal("2370.00"), currency="INR",
+            created_at=datetime(2026, 12, 9, 10, 0, tzinfo=UTC),
+        ),
+        schema.Order(
+            id=uuid4(), status="delivered", total=Decimal("79.96"), currency="USD",
+            created_at=datetime(2026, 11, 15, 10, 0, tzinfo=UTC),
+        ),
+    )
+    resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.LIST_ORDERS,
+        result=schema.Success[schema.Records[schema.Order]](
+            outcome="ok",
+            payload=schema.Records[schema.Order](rows=orders, limit=5, offset=0, has_more=False),
+        ),
+        evidence=chat_tools.Evidence(orders=tuple(o.id for o in orders)),
+    )
+    expected = (
+        "Order 1, placed on 2026-12-09, is confirmed and totals ₹2,370. "
+        "Order 2, placed on 2026-11-15, is delivered and totals USD 79.96."
+    )
+    provider, calls = _synth_provider(expected)
+
+    text = asyncio.run(chat_synthesis.synthesize_business_response(
+        provider, None,
+        question="Show my orders",
+        conversation_context={},
+        route="order",
+        response=resp,
+        deadline_at=9999999999.0,
+    ))
+    assert len(calls) == 1
+    assert text == expected
+
+
+def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
+    """Measure per-category offline provider calls across all 18 T-20.2 scenarios."""
+
+    order_id = uuid4()
+    order_item_id = uuid4()
+    older_order_id = uuid4()
+    ticket_id = uuid4()
+    product_id = uuid4()
+    doc_id = uuid4()
+    chunk_id = uuid4()
+    now = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+
+    prod_1 = schema.Product(
+        id=product_id, sku="SHP-BLK-001", name="Classic Black T-Shirt",
+        category="Apparel", price=Decimal("199.90"), currency="INR", stock=14,
+    )
+    prod_2 = schema.Product(
+        id=uuid4(), sku="SHP-WHT-002", name="Classic White T-Shirt",
+        category="Apparel", price=Decimal("249.00"), currency="INR", stock=5,
+    )
+    ord_1 = schema.Order(id=order_id, status="delivered", total=Decimal("2370.00"), currency="INR", created_at=now)
+    ord_2 = schema.Order(id=older_order_id, status="shipped", total=Decimal("79.96"), currency="USD", created_at=now)
+    ord_detail = schema.OrderDetail(
+        id=order_id, status="delivered", total=Decimal("2370.00"), currency="INR", created_at=now,
+        items=(schema.OrderItem(
+            id=order_item_id, product_id=product_id, current_name="Classic Black T-Shirt",
+            current_sku="SHP-BLK-001", quantity=2, unit_price_at_purchase=Decimal("1185.00"),
+            line_total=Decimal("2370.00"),
+        ),),
+        has_more_items=False,
+    )
+    tkt_1 = schema.Ticket(id=ticket_id, subject="Damaged item", status="open", created_at=now, updated_at=now)
+    tkt_detail = schema.TicketDetail(
+        id=ticket_id, subject="Damaged item", status="open", created_at=now, updated_at=now,
+        messages=None, has_more_visible_messages=False,
+    )
+    ret_policy = schema.ReturnPolicy(
+        order_id=order_id, order_status="delivered",
+        reasons=("missing_delivery_time",),
+    )
+    ref_basis = schema.RefundBasis(
+        order_id=order_id, order_status="delivered", recorded_order_total=Decimal("79.96"),
+        historical_merchandise_subtotal=Decimal("74.96"), currency="USD", reasons=("missing_financial_data",),
+    )
+    tkt_created = schema.TicketCreated(
+        id=ticket_id, status="open", created_at=now, disposition="created",
+    )
+
+    class _CountingProvider:
+        def __init__(self):
+            self.counts = {
+                "intent_classification": 0,
+                "operation_selection": 0,
+                "context_reformulation": 0,
+                "embedding": 0,
+                "rag_generation": 0,
+                "response_synthesis": 0,
+            }
+            self.next_intent = '{"intent":"knowledge"}'
+
+        def classify_intent(self, *_args, **_kwargs):
+            self.counts["intent_classification"] += 1
+            return self.next_intent
+
+        def generate_memory(self, _instruction, _payload, _format, _tokens, operation="memory", **_kwargs):
+            if operation == "business_selection":
+                self.counts["operation_selection"] += 1
+                return '{"tool":null}'
+            self.counts["context_reformulation"] += 1
+            return json.dumps({"candidate_index": 0, "topic": "return policy"})
+
+        def embed_query(self, texts, **_kwargs):
+            self.counts["embedding"] += 1
+            return [[1.0] + [0.0] * 767 for _ in texts]
+
+        def generate(self, _prompt, **_kwargs):
+            self.counts["rag_generation"] += 1
+            return json.dumps({
+                "outcome": "answer",
+                "claims": [{"text": "The return window is 30 days.", "support": [{"source_number": 1, "quote": "The return window is 30 days."}]}],
+            })
+
+        def synthesize_response(self, _instruction, payload, *_args, **_kwargs):
+            self.counts["response_synthesis"] += 1
+            data = json.loads(payload)
+            return json.dumps({"answer": data["verified_replies"][0]})
+
+    provider = _CountingProvider()
+    auth = SimpleNamespace(
+        actor_type="customer",
+        require_capability=lambda _cap: None,
+    )
+
+    async def _fake_answer_query(_pool, embedding_provider, gen_provider, *, query, **_kwargs):
+        embedding_provider.embed_query([query])
+        gen_provider.generate(SimpleNamespace(question=query))
+        return generation.RagAnswer(
+            answer="The return window is 30 days. [1]",
+            citations=(generation.Citation(
+                number=1, chunk_id=chunk_id, document_id=doc_id,
+                document_title="Return Policy", chunk_index=0,
+            ),),
+        )
+
+    monkeypatch.setattr(rag, "answer_query", _fake_answer_query)
+
+    async def _run_graph_case(*, question, intent_json, tool_response=None, selected_product=False,
+                              ref_kind=None, ref_count=0, recent_turns=()):
+        from app.core.provider_concurrency import ProviderLimiters
+
+        provider.counts = {k: 0 for k in provider.counts}
+        provider.next_intent = intent_json
+        if tool_response is not None:
+            monkeypatch.setattr(chat_tools, "execute_read", AsyncMock(return_value=tool_response))
+        limiters = ProviderLimiters(
+            embedding_limit=4, generation_limit=2, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
+        )
+        work = MemoryWork(
+            cutoff=(now, uuid4()), question=question, deadline_at=9999999999.0,
+            limiters=limiters, provider=provider, recent=list(recent_turns),
+            product_id=product_id if selected_product else None,
+        )
+        execution = chat_graph.Execution(
+            pool=None, embedding_provider=provider, scope={}, message_id=uuid4(), work=work,
+            authorization=auth, fast_social=chat_intent.social_reply(question),
+            attempt_id=uuid4(), selected_product_id=product_id if selected_product else None,
+            reference_kind=ref_kind, reference_count=ref_count,
+        )
+        runtime = SimpleNamespace(context=execution)
+        await chat_graph.classify_intent({}, runtime)
+        handler = chat_graph._HANDLERS[execution.route]
+        await handler({}, runtime)
+        await chat_graph.synthesize_response({}, runtime)
+        await chat_graph.validate_response({}, runtime)
+        verified_count = (
+            len(chat_synthesis._verified_replies(execution.response, question, ""))
+            if isinstance(execution.response, chat_tools.BusinessResponse)
+            and not isinstance(execution.response.result, schema.NoData)
+            else 0
+        )
+        counts = dict(provider.counts)
+        counts["total"] = sum(counts.values())
+        return verified_count, counts, execution.answer.answer
+
+    scenarios = [
+        ("Greeting", "Hello!", '{"intent":"chitchat"}', None, False, None, 0, (),
+         (0, 0, 0, 0, 0, 0, 0, 0)),
+        ("Product search (single)", "Find Classic Black T-Shirt",
+         json.dumps({"intent": "product", "product_scope": "catalog", "tool": "search_products", "arguments": {"query": "Classic Black T-Shirt"}}),
+         _product_response(prod_1), False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Multi-product results", "Find Classic",
+         json.dumps({"intent": "product", "product_scope": "catalog", "tool": "search_products", "arguments": {"query": "Classic"}}),
+         _product_response(prod_1, prod_2, has_more=True), False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Product price", "What is its price?", '{"intent":"product"}',
+         _product_response(prod_1), True, None, 0, (),
+         (2, 0, 0, 0, 0, 0, 1, 1)),
+        ("Product stock", "How many units are left in stock?", '{"intent":"product"}',
+         _product_response(prod_1), True, None, 0, (),
+         (2, 0, 0, 0, 0, 0, 1, 1)),
+        ("Product availability", "Is this product available?", '{"intent":"product"}',
+         _product_response(prod_1), True, None, 0, (),
+         (2, 0, 0, 0, 0, 0, 1, 1)),
+        ("Latest order", "Show my latest order", '{"intent":"order"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Order details", f"Show order {order_id}", '{"intent":"order"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Order list", "List my orders", '{"intent":"order"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id))),
+         False, None, 0, (),
+         (2, 1, 0, 0, 0, 0, 1, 2)),
+        ("Order count", "How many orders do I have?", '{"intent":"order"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id)), total_count=2),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Ticket list", "List my open tickets", '{"intent":"ticket"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_TICKETS, result=schema.Success[schema.Records[schema.Ticket]](outcome="ok", payload=schema.Records[schema.Ticket](rows=(tkt_1,), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Ticket details", "Show my latest ticket", '{"intent":"ticket"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_TICKET, result=schema.Success[schema.TicketDetail](outcome="ok", payload=tkt_detail), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Return policy (order-specific)", "Can I return my latest order?", '{"intent":"refund"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.CHECK_RETURN_POLICY, result=schema.Success[schema.ReturnPolicy](outcome="incomplete", payload=ret_policy), evidence=chat_tools.Evidence(orders=(order_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Refund basis", "How much could I get back for my latest order?", '{"intent":"refund"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.CALCULATE_REFUND, result=schema.Success[schema.RefundBasis](outcome="incomplete", payload=ref_basis), evidence=chat_tools.Evidence(orders=(order_id,))),
+         False, None, 0, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Unsupported business operation", "Cancel my order", '{"intent":"order"}',
+         None, False, None, 0, (),
+         (0, 1, 0, 0, 0, 0, 0, 1)),
+        ("Context-dependent follow-up (business)", "How much could I get back for it?", '{"intent":"refund"}',
+         chat_tools.BusinessResponse(tool=chat_tools.Tool.CALCULATE_REFUND, result=schema.Success[schema.RefundBasis](outcome="incomplete", payload=ref_basis), evidence=chat_tools.Evidence(orders=(order_id,))),
+         False, "order", 1, (),
+         (1, 1, 0, 0, 0, 0, 0, 1)),
+        ("Context-dependent follow-up (RAG)", "What if it has been 35 days?", '{"intent":"knowledge"}',
+         None, False, None, 0, (SimpleNamespace(question="What is the return policy?", key=(now, uuid4()), question_key=(now, uuid4())),),
+         (0, 1, 0, 1, 1, 1, 0, 4)),
+        ("Standard RAG question", "What is the return policy?", '{"intent":"knowledge"}',
+         None, False, None, 0, (),
+         (0, 1, 0, 0, 1, 1, 0, 3)),
+    ]
+
+    for (label, q, intent_json, resp, sel_prod, ref_kind, ref_count, recent, expected) in scenarios:
+        verified_count, counts, answer_text = asyncio.run(_run_graph_case(
+            question=q, intent_json=intent_json, tool_response=resp, selected_product=sel_prod,
+            ref_kind=ref_kind, ref_count=ref_count, recent_turns=recent,
+        ))
+        observed = (
+            verified_count,
+            counts["intent_classification"],
+            counts["operation_selection"],
+            counts["context_reformulation"],
+            counts["embedding"],
+            counts["rag_generation"],
+            counts["response_synthesis"],
+            counts["total"],
+        )
+        assert observed == expected, f"{label}: expected {expected}, got {observed}"
+        assert answer_text
+
+    # Ticket creation confirmation (direct synthesize_business_response path)
+    provider.counts = {k: 0 for k in provider.counts}
+    tkt_resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.CREATE_TICKET,
+        result=schema.Success[schema.TicketCreated](outcome="ok", payload=tkt_created),
+    )
+    tkt_text = asyncio.run(chat_synthesis.synthesize_business_response(
+        provider, None, question="Create a support ticket", conversation_context={},
+        route="ticket", response=tkt_resp, deadline_at=9999999999.0,
+    ))
+    assert provider.counts["response_synthesis"] == 0
+    assert "has been created" in tkt_text

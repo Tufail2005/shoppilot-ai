@@ -114,22 +114,22 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
     catalog = ask(f"Find {nonce} %_ under 22", "product", "search_products", {
         "query": nonce + " %_", "max_price": {"amount": "22", "comparison": "lt"},
     })
-    assert catalog == f"{nonce} %_ (SKU: {nonce}) is priced at 21.00 with 4 in stock."
+    assert catalog == f"{nonce} %_ (SKU: {nonce}) is priced at ₹21 with 4 in stock."
     assert str(product) not in catalog and str(equal_price) not in catalog
     orders = ask("List my orders", "order", "list_orders", {})
-    assert orders.index("delivered order placed 2026-11-25 (total: 19.99)") < orders.index(
-        "shipped order placed 2026-11-24 (total: 19.99)"
+    assert orders.index("delivered order placed 2026-11-25 (total: USD 19.99)") < orders.index(
+        "shipped order placed 2026-11-24 (total: USD 19.99)"
     )
     assert str(foreign) not in orders and "confirmed" not in orders
     key = uuid4()
     detail = ask("Show me the second one", "order", "get_order",
                  {"selector": {"by": "reference", "position": 2}}, key=key)
-    assert str(older) not in detail and "shipped" in detail and "1.23 each (3.69 for the line)" in detail
+    assert str(older) not in detail and "shipped" in detail and "USD 1.23 each (USD 3.69 for the line)" in detail
     counts = len(calls)
     assert success(send(client, owner, conversation, "Show me the second one", key=key))["assistant_message"]["content"] == detail
     assert len(calls) == counts
     refund = ask("How much could I get back for it?", "refund", "calculate_refund", {"selector": {"by": "reference"}})
-    assert "19.99" in refund and "historical merchandise subtotal is 3.69" in refund
+    assert "USD 19.99" in refund and "historical merchandise subtotal is USD 3.69" in refund
     assert "final refundable amount cannot be determined" in refund
     policy = ask("Can I return my latest order?", "refund", "check_return_policy", {"selector": {"by": "latest"}})
     assert str(newer) not in policy and "delivered" in policy and "Return eligibility cannot be determined" in policy
@@ -374,7 +374,7 @@ def test_product_search_bounded_on_populated_catalog(client, customers, fake_pro
         text = success(send(client, owner, uuid4(), f"Find {nonce} target limit 3"))["assistant_message"]["content"]
         elapsed = time.monotonic() - started
         assert text.count(f"{nonce} target (") == 3 and "More products are available" in text
-        assert all(f"{price:.2f}, 1 in stock" in text for price in (5000, 4980, 4960))
+        assert all(f"{price}, 1 in stock" in text for price in ("₹5,000", "₹4,980", "₹4,960"))
         assert elapsed < 4, f"Populated catalog chat lookup took {elapsed:.3f}s"
         print(f"5,000-row catalog chat lookup: {elapsed:.3f}s")
     finally:

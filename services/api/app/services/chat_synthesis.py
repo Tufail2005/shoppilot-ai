@@ -435,11 +435,21 @@ async def synthesize_business_response(
     if isinstance(response.result, schema.NoData):
         return fallback
 
+    replies = _verified_replies(response, question, fallback)
+    if len(replies) <= 1:
+        log_stage_event(
+            logger,
+            stage="response_synthesis",
+            operation="response_synthesis",
+            outcome="deterministic_bypass",
+            kind="single_verified_reply" if replies else "no_verified_replies",
+        )
+        return fallback
+
     synth_fn = getattr(provider, "synthesize_response", None) if provider is not None else None
     if not callable(synth_fn):
         return fallback
 
-    replies = _verified_replies(response, question, fallback)
     data = _sanitized_payload(
         question=question, context=conversation_context, route=route, response=response,
         unavailable_order_facts=unavailable_order_facts,
