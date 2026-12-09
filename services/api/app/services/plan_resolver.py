@@ -1,0 +1,864 @@
+"""Deterministic plan validation and parameter/entity grounding (T-21.3).
+
+Converts an untrusted, schema-validated ``RequestPlan`` into a typed
+execution-ready result or an explicit non-execution outcome (clarification,
+unsupported operation, resource unavailable, invalid/ungrounded parameters,
+denied, or unavailable) using authoritative server context and database checks.
+
+Never calls an LLM provider, never executes business mutations, and never
+trusts planner-supplied identity, role, prices, or approvals.
+"""
+
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+import re
+from typing import Any, Literal
+from uuid import UUID
+
+from fastapi import HTTPException
+from psycopg import AsyncCursor, Error
+from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
+
+from app.repositories import conversation_memory, products
+from app.repositories import orders as order_rows
+from app.repositories import tickets as ticket_rows
+from app.schemas import chat_tools as schema
+from app.schemas.rag import validate_rag_query
+from app.schemas.request_plan import (
+    AmbiguityReason,
+    EXECUTABLE_CHAT_OPERATIONS,
+    EntityType,
+    MissingField,
+    OPERATION_CONTRACTS,
+    PlanOperation,
+    RequestPlan,
+    RequestedField,
+    TicketLookupParams,
+    UnsupportedReason,
+)
+from app.services import chat_selection, chat_tools, ownership, tickets
+from app.services.ai_context import AICapability, AIContext, AIExecutionMode
+from app.services.chat_intent import social_reply
+from app.services.conversation_memory import MemoryKey
+
+
+type ResolutionStatus = Literal[
+    "resolved",
+    "clarify",
+    "unsupported",
+    "resource_unavailable",
+    "invalid_parameters",
+    "denied",
+    "unavailable",
+]
+
+type ToolArguments = (
+    schema.ProductSearch
+    | schema.OrderList
+    | schema.OrderLookup
+    | schema.TicketList
+    | schema.TicketLookup
+)
+
+_DB_ERRORS = (Error, PoolClosed, PoolTimeout, TooManyRequests, TimeoutError)
+_CURRENCY_PREFIX = r"(?:[₹$€£¥]\s*|rs\.?\s*|inr\s+|usd\s+|eur\s+|gbp\s+)"
+_CURRENCY_SUFFIX = r"(?:\s*(?:rs\.?|inr|usd|eur|gbp|rupees?|dollars?|euros?|pounds?))"
+_AMOUNT_BODY = r"([0-9]{1,3}(?:,[0-9]{2,3})+|[0-9]{1,10})(?:\.([0-9]{1,2}))?"
+_PRICE_VALUE = rf"(?:{_CURRENCY_PREFIX}?{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?)"
+_CURRENCY_ATTACHED_NUMBER = re.compile(
+    rf"(?:{_CURRENCY_PREFIX}{_AMOUNT_BODY})|(?:(?<!\w){_AMOUNT_BODY}{_CURRENCY_SUFFIX})"
+)
+_NEGATED_PRICE_CUE = re.compile(
+    r"\b(?:not|n't|never|no|without|except|excluding|exclude)\s+"
+    r"(?:under|below|less than|lower than|at most|up to|upto|over|above|more than|greater than|at least|between)\b"
+)
+_AMBIGUOUS_PRICE_CUE = re.compile(
+    rf"(?<!\w)(?:around|about|approx(?:imately)?|roughly|nearly|near|close to)\s+{_CURRENCY_PREFIX}{_AMOUNT_BODY}"
+    rf"|(?<!\w)(?:price|priced|cost)\s+(?:around|about|near)\s+{_AMOUNT_BODY}"
+)
+_PRICE_RANGE_PATTERNS = (
+    re.compile(rf"\bbetween\s+{_PRICE_VALUE}\s+and\s+{_PRICE_VALUE}"),
+    re.compile(rf"\bfrom\s+{_PRICE_VALUE}\s+to\s+{_PRICE_VALUE}"),
+    re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:-|–|—|to)\s*{_PRICE_VALUE}"),
+    re.compile(rf"(?<!\w){_AMOUNT_BODY}{_CURRENCY_SUFFIX}\s*(?:-|–|—|to)\s*{_PRICE_VALUE}"),
+)
+_LOWER_PRICE_PATTERNS = (
+    re.compile(
+        rf"(?<!\w)(?:over|more than|greater than|above|higher than|at least|minimum|min|starting (?:at|from)|>=|>)\s*{_PRICE_VALUE}"
+    ),
+    re.compile(rf"(?<!\w)from\s+{_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?"),
+    re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:\+|and above|or more|and up|or higher)\b"),
+)
+_UPPER_PRICE_PATTERNS = (
+    re.compile(
+        rf"(?<!\w)(?:under|less than|lower than|below|cheaper than|at most|maximum|max|up to|upto|within|<=|<)\s*{_PRICE_VALUE}"
+    ),
+    re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:or less|and below|or under|or lower)\b"),
+)
+_STATUS_NEGATION_PREFIX = re.compile(
+    r"(?:(?:\bnot|\b[a-z]+n't|\bnever|\bno|\bnon|\bwithout|\bexcept|\bexcluding|\bexclude|\bother than|\bapart from)"
+    r"(?:\s+(?:the|a|an|in|with|status|been|are|is|were|to|be))*|non-)\s*$"
+)
+_WORD_NUMBERS: dict[str, int] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+_STATUS_ALIASES: dict[str, tuple[str, ...]] = {
+    "cancelled": ("cancelled", "canceled"),
+    "in_progress": ("in progress", "in_progress", "ongoing"),
+    "waiting_customer": ("waiting customer", "waiting_customer", "awaiting customer", "waiting for customer"),
+}
+_MESSAGE_REQUEST_CUES = (
+    "message",
+    "messages",
+    "reply",
+    "replies",
+    "conversation",
+    "thread",
+    "comment",
+    "comments",
+)
+_CATEGORY_STOPWORDS = frozenset({"the", "and", "for", "with", "category", "items", "products"})
+
+
+@dataclass(frozen=True, slots=True)
+class ProductSearchFlags:
+    """Authoritative search hints derived from grounded context, never raw planner claims."""
+
+    product_id: UUID | None = None
+    exact_sku: bool = False
+    prefer_sku: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedToolExecution:
+    """Execution-ready, strictly typed arguments for ``chat_tools``."""
+
+    tool: chat_tools.Tool
+    arguments: ToolArguments
+    capability: AICapability
+    resolved_entity_id: UUID | None = None
+    search_flags: ProductSearchFlags | None = None
+    requested_fields: tuple[RequestedField, ...] = ()
+    kind: Literal["tool"] = "tool"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedRagExecution:
+    """Execution-ready parameters for public knowledge / product RAG."""
+
+    query: str
+    capability: AICapability = AICapability.READ_PUBLIC_KNOWLEDGE
+    product_id: UUID | None = None
+    requested_fields: tuple[RequestedField, ...] = ()
+    kind: Literal["rag"] = "rag"
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedChitchatExecution:
+    """Execution-ready social reply disposition."""
+
+    reply_kind: Literal["greeting", "thanks", "chitchat"]
+    kind: Literal["chitchat"] = "chitchat"
+
+
+type ResolvedExecution = ResolvedToolExecution | ResolvedRagExecution | ResolvedChitchatExecution
+
+
+@dataclass(frozen=True, slots=True)
+class PlanResolutionContext:
+    """Authoritative, server-side context supplied alongside ``AIContext``."""
+
+    question: str
+    cutoff: MemoryKey | None = None
+    selected_product_id: UUID | None = None
+    active_product_id: UUID | None = None
+    active_order_id: UUID | None = None
+    active_ticket_id: UUID | None = None
+    previous_reference: tuple[str, tuple[UUID, ...]] | None = None
+    verified_product_ids: frozenset[UUID] = frozenset()
+    verified_order_ids: frozenset[UUID] = frozenset()
+    verified_ticket_ids: frozenset[UUID] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class PlanResolutionResult:
+    """Typed outcome of deterministic plan validation and resolution."""
+
+    status: ResolutionStatus
+    operation: PlanOperation
+    execution: ResolvedExecution | None = None
+    clarification_reason: AmbiguityReason | None = None
+    missing_fields: tuple[MissingField, ...] = ()
+    unsupported_reason: UnsupportedReason | None = None
+    message: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status == "resolved" and self.execution is None:
+            raise ValueError("Resolved outcome requires execution payload")
+        if self.status != "resolved" and self.execution is not None:
+            raise ValueError("Non-resolved outcome cannot carry execution payload")
+
+
+def _missing_field_for(entity_type: EntityType) -> MissingField:
+    return {
+        "product": "product_target",
+        "order": "order_id",
+        "ticket": "ticket_id",
+    }.get(entity_type, "order_id")
+
+
+def _ambiguity_for(entity_type: EntityType) -> AmbiguityReason:
+    return {
+        "product": "multiple_products",
+        "order": "multiple_orders",
+        "ticket": "multiple_tickets",
+    }.get(entity_type, "unclear_reference")
+
+
+def _clarify(
+    operation: PlanOperation,
+    *,
+    reason: AmbiguityReason | None = None,
+    missing: tuple[MissingField, ...] = (),
+    message: str | None = None,
+) -> PlanResolutionResult:
+    return PlanResolutionResult(
+        status="clarify",
+        operation=operation,
+        clarification_reason=reason,
+        missing_fields=missing,
+        message=message,
+    )
+
+
+def _unsupported(
+    operation: PlanOperation,
+    *,
+    reason: UnsupportedReason = "mutation_not_enabled",
+    message: str | None = None,
+) -> PlanResolutionResult:
+    return PlanResolutionResult(
+        status="unsupported",
+        operation=operation,
+        unsupported_reason=reason,
+        message=message or chat_tools._FAILURE_TEXT["unsupported"],
+    )
+
+
+def _invalid(operation: PlanOperation, message: str | None = None) -> PlanResolutionResult:
+    return PlanResolutionResult(
+        status="invalid_parameters",
+        operation=operation,
+        message=message or chat_tools._FAILURE_TEXT["invalid_input"],
+    )
+
+
+def _unavailable_resource(operation: PlanOperation, message: str | None = None) -> PlanResolutionResult:
+    return PlanResolutionResult(
+        status="resource_unavailable",
+        operation=operation,
+        message=message or chat_tools.RESOURCE_UNAVAILABLE,
+    )
+
+
+def _denied(operation: PlanOperation) -> PlanResolutionResult:
+    return PlanResolutionResult(
+        status="denied",
+        operation=operation,
+        message=chat_tools.RESOURCE_UNAVAILABLE,
+    )
+
+
+def _parse_decimal(whole: str | None, frac: str | None) -> Decimal | None:
+    if not whole:
+        return None
+    text = f"{whole.replace(',', '')}.{frac}" if frac is not None else whole.replace(",", "")
+    try:
+        return Decimal(text)
+    except InvalidOperation:
+        return None
+
+
+def _extract_price_bounds(text_norm: str) -> tuple[set[Decimal], set[Decimal], bool]:
+    if _NEGATED_PRICE_CUE.search(text_norm) or _AMBIGUOUS_PRICE_CUE.search(text_norm):
+        return set(), set(), True
+
+    lower_bounds: set[Decimal] = set()
+    upper_bounds: set[Decimal] = set()
+    unrepresentable = False
+    remaining = text_norm
+
+    for pattern in _PRICE_RANGE_PATTERNS:
+        spans: list[tuple[int, int]] = []
+        for match in pattern.finditer(remaining):
+            low = _parse_decimal(match.group(1), match.group(2))
+            high = _parse_decimal(match.group(3), match.group(4))
+            if low is not None and high is not None:
+                if low > high:
+                    unrepresentable = True
+                else:
+                    lower_bounds.add(low)
+                    upper_bounds.add(high)
+                spans.append(match.span())
+        for start, end in reversed(spans):
+            remaining = remaining[:start] + (" " * (end - start)) + remaining[end:]
+
+    for pattern in _LOWER_PRICE_PATTERNS:
+        for match in pattern.finditer(remaining):
+            val = _parse_decimal(match.group(1), match.group(2))
+            if val is not None:
+                lower_bounds.add(val)
+
+    for pattern in _UPPER_PRICE_PATTERNS:
+        for match in pattern.finditer(remaining):
+            val = _parse_decimal(match.group(1), match.group(2))
+            if val is not None:
+                upper_bounds.add(val)
+
+    return lower_bounds, upper_bounds, unrepresentable
+
+
+def _has_integer_cue(text_norm: str, value: int) -> bool:
+    non_currency = _CURRENCY_ATTACHED_NUMBER.sub(" ", text_norm)
+    if re.search(rf"(?<!\w){value}(?!\w)", non_currency):
+        return True
+    return any(word == name and num == value for name, num in _WORD_NUMBERS.items() for word in non_currency.split())
+
+
+def _token_grounded(token: str, text_norm: str) -> bool:
+    clean = token.casefold().strip(".,;:!?\"'()[]{}")
+    if not clean:
+        return True
+    if clean in text_norm:
+        return True
+    # Allow simple singular/plural or hyphen/space normalization.
+    variants = {clean.replace("-", " "), clean.replace("-", "")}
+    if clean.endswith("s") and len(clean) > 3:
+        variants.add(clean[:-1])
+    else:
+        variants.add(f"{clean}s")
+    if clean.endswith("es") and len(clean) > 4:
+        variants.add(clean[:-2])
+    return any(v in text_norm or v in text_norm.replace("-", " ") for v in variants)
+
+
+def _validate_page_grounding(params: schema.Page, text_norm: str, *, allow_single_target_limit: bool) -> bool:
+    defaults = schema.Page()
+    if "limit" in params.model_fields_set and params.limit != defaults.limit:
+        if not (allow_single_target_limit and params.limit == 1) and not _has_integer_cue(text_norm, params.limit):
+            return False
+    if "offset" in params.model_fields_set and params.offset != defaults.offset:
+        if not _has_integer_cue(text_norm, params.offset):
+            return False
+    return True
+
+
+def _status_mentions(text_norm: str, statuses: tuple[str, ...]) -> tuple[set[str], set[str]]:
+    positive: set[str] = set()
+    negated: set[str] = set()
+    for status in statuses:
+        candidates = _STATUS_ALIASES.get(status, (status.replace("_", " "), status))
+        for candidate in candidates:
+            for match in re.finditer(rf"(?<!\w){re.escape(candidate)}(?!\w)", text_norm):
+                prefix = text_norm[max(0, match.start() - 40):match.start()]
+                if _STATUS_NEGATION_PREFIX.search(prefix):
+                    negated.add(status)
+                else:
+                    positive.add(status)
+    return positive, negated
+
+
+def _validate_status_grounding(
+    status: str | None,
+    text_norm: str,
+    *,
+    allowed_statuses: tuple[str, ...],
+) -> bool:
+    positive, negated = _status_mentions(text_norm, allowed_statuses)
+    if negated:
+        return False
+    if status is None:
+        return len(positive) <= 1
+    return status in positive
+
+
+def _validate_product_search_grounding(
+    params: schema.ProductSearch,
+    *,
+    question: str,
+    text_norm: str,
+    targeted_product: bool,
+) -> tuple[bool, ProductSearchFlags]:
+    if not _validate_page_grounding(params, text_norm, allow_single_target_limit=targeted_product):
+        return False, ProductSearchFlags()
+
+    lower_bounds, upper_bounds, unrepresentable = _extract_price_bounds(text_norm)
+    if unrepresentable:
+        return False, ProductSearchFlags()
+    if params.min_price is not None:
+        if Decimal(params.min_price.amount) not in lower_bounds:
+            return False, ProductSearchFlags()
+    if params.max_price is not None:
+        if Decimal(params.max_price.amount) not in upper_bounds:
+            return False, ProductSearchFlags()
+
+    if params.category is not None:
+        cat_tokens = [t for t in re.split(r"[\s/_-]+", params.category.casefold()) if t and t not in _CATEGORY_STOPWORDS]
+        if not cat_tokens or not any(_token_grounded(tok, text_norm) for tok in cat_tokens):
+            return False, ProductSearchFlags()
+
+    explicit_sku = chat_selection.explicit_product_sku(text_norm)
+    exact_sku = False
+    if params.query is not None:
+        if explicit_sku is not None and params.query.casefold() == explicit_sku:
+            exact_sku = True
+        else:
+            query_tokens = [t for t in params.query.split() if len(t) >= 2]
+            if not query_tokens or not all(_token_grounded(tok, text_norm) for tok in query_tokens):
+                return False, ProductSearchFlags()
+
+    prefer_sku = bool(
+        chat_selection.PRODUCT_ATTRIBUTE.search(text_norm)
+        and not chat_selection.PRODUCT_POLICY_SUBJECT.search(text_norm)
+    )
+    return True, ProductSearchFlags(exact_sku=exact_sku, prefer_sku=prefer_sku)
+
+
+async def _load_previous_reference(
+    cursor: AsyncCursor | None,
+    context: AIContext,
+    res_ctx: PlanResolutionContext,
+) -> tuple[str, tuple[UUID, ...]] | None:
+    if res_ctx.previous_reference is not None:
+        kind, ids = res_ctx.previous_reference
+        return kind, tuple(ids)
+    if cursor is None or context.conversation_id is None or res_ctx.cutoff is None:
+        return None
+    scope = {"customer": context.customer_id, "conversation": context.conversation_id}
+    row = await conversation_memory.previous_business_reference(cursor, scope, res_ctx.cutoff)
+    if row is None or not row[0] or not row[1]:
+        return None
+    return row[0], tuple(row[1])
+
+
+def _is_id_grounded(
+    entity_type: EntityType,
+    entity_id: UUID,
+    res_ctx: PlanResolutionContext,
+    prev_ref: tuple[str, tuple[UUID, ...]] | None,
+) -> bool:
+    if schema.contains_uuid(res_ctx.question, str(entity_id)):
+        return True
+    if entity_type == "product":
+        if entity_id in (res_ctx.selected_product_id, res_ctx.active_product_id) or entity_id in res_ctx.verified_product_ids:
+            return True
+        return prev_ref is not None and prev_ref[0] in ("product", "product_list") and entity_id in prev_ref[1]
+    if entity_type == "order":
+        if entity_id == res_ctx.active_order_id or entity_id in res_ctx.verified_order_ids:
+            return True
+        return prev_ref is not None and prev_ref[0] in ("order", "order_list") and entity_id in prev_ref[1]
+    if entity_type == "ticket":
+        if entity_id == res_ctx.active_ticket_id or entity_id in res_ctx.verified_ticket_ids:
+            return True
+        return prev_ref is not None and prev_ref[0] in ("ticket", "ticket_list") and entity_id in prev_ref[1]
+    return False
+
+
+async def _verify_entity_access(
+    cursor: AsyncCursor,
+    *,
+    context: AIContext,
+    entity_type: EntityType,
+    entity_id: UUID,
+    operation: PlanOperation,
+) -> PlanResolutionResult | None:
+    """Re-verify DB existence and customer ownership; returns failure result or None on success."""
+    if entity_type == "product":
+        row = await products.get_product_by_id(cursor, product_id=entity_id)
+        return None if row is not None else _unavailable_resource(operation)
+    if entity_type == "order":
+        await ownership.assert_can_access_order(
+            cursor, user_id=context.customer_id, order_id=entity_id, customer_view=True,
+        )
+        return None
+    if entity_type == "ticket":
+        await tickets.get_ticket(
+            cursor, user_id=context.customer_id, ticket_id=entity_id, customer_view=True, summary_only=True,
+        )
+        return None
+    return _invalid(operation)
+
+
+async def _resolve_entity_target(
+    cursor: AsyncCursor,
+    *,
+    context: AIContext,
+    plan: RequestPlan,
+    res_ctx: PlanResolutionContext,
+    prev_ref: tuple[str, tuple[UUID, ...]] | None,
+) -> tuple[UUID | None, PlanResolutionResult | None]:
+    """Resolve non-'none' entity selector into a verified, owned UUID or failure result."""
+    entity = plan.entity
+    op = plan.operation
+
+    if entity.selector == "id":
+        assert entity.id is not None
+        entity_uuid = UUID(entity.id)
+        if not _is_id_grounded(entity.type, entity_uuid, res_ctx, prev_ref):
+            return None, _invalid(op)
+        err = await _verify_entity_access(
+            cursor, context=context, entity_type=entity.type, entity_id=entity_uuid, operation=op,
+        )
+        return (None, err) if err is not None else (entity_uuid, None)
+
+    if entity.selector == "latest":
+        await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+        if entity.type == "order":
+            rows = await order_rows.list_customer_page(
+                cursor, customer_id=context.customer_id, status=None, limit=1, offset=0,
+            )
+        elif entity.type == "ticket":
+            rows = await ticket_rows.list_customer_page(
+                cursor, customer_id=context.customer_id, status=None, limit=1, offset=0,
+            )
+        else:
+            return None, _invalid(op)
+        if not rows:
+            return None, _unavailable_resource(op, chat_tools._FAILURE_TEXT["empty"])
+        return rows[0]["id"], None
+
+    if entity.selector == "sole_open":
+        await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+        rows = await ticket_rows.list_customer_page(
+            cursor, customer_id=context.customer_id, status="open", limit=2, offset=0,
+        )
+        if not rows:
+            return None, _unavailable_resource(op, chat_tools._FAILURE_TEXT["empty"])
+        if len(rows) > 1:
+            return None, _clarify(
+                op,
+                reason="multiple_tickets",
+                missing=("ticket_id",),
+                message=chat_tools._FAILURE_TEXT["ambiguous"],
+            )
+        return rows[0]["id"], None
+
+    if entity.selector == "active":
+        target_id: UUID | None = None
+        if entity.type == "product":
+            target_id = res_ctx.active_product_id or res_ctx.selected_product_id
+            if target_id is None and prev_ref is not None and prev_ref[0] in ("product", "product_list"):
+                if len(prev_ref[1]) == 1:
+                    target_id = prev_ref[1][0]
+                elif len(prev_ref[1]) > 1:
+                    return None, _clarify(op, reason="multiple_products", missing=("product_target",))
+        elif entity.type == "order":
+            target_id = res_ctx.active_order_id
+            if target_id is None and prev_ref is not None and prev_ref[0] in ("order", "order_list"):
+                if len(prev_ref[1]) == 1:
+                    target_id = prev_ref[1][0]
+                elif len(prev_ref[1]) > 1:
+                    return None, _clarify(op, reason="multiple_orders", missing=("order_id",))
+        elif entity.type == "ticket":
+            target_id = res_ctx.active_ticket_id
+            if target_id is None and prev_ref is not None and prev_ref[0] in ("ticket", "ticket_list"):
+                if len(prev_ref[1]) == 1:
+                    target_id = prev_ref[1][0]
+                elif len(prev_ref[1]) > 1:
+                    return None, _clarify(op, reason="multiple_tickets", missing=("ticket_id",))
+        if target_id is None:
+            msg = chat_selection.PRODUCT_CLARIFICATION if entity.type == "product" else None
+            return None, _clarify(op, missing=(_missing_field_for(entity.type),), message=msg)
+        err = await _verify_entity_access(
+            cursor, context=context, entity_type=entity.type, entity_id=target_id, operation=op,
+        )
+        return (None, err) if err is not None else (target_id, None)
+
+    if entity.selector == "reference":
+        expected_kinds = {
+            "product": ("product", "product_list"),
+            "order": ("order", "order_list"),
+            "ticket": ("ticket", "ticket_list"),
+        }.get(entity.type, ())
+        target_id = None
+        if prev_ref is not None and prev_ref[0] in expected_kinds and prev_ref[1]:
+            ids = prev_ref[1]
+            if entity.position is not None:
+                if not 1 <= entity.position <= len(ids):
+                    return None, _clarify(
+                        op,
+                        reason="unclear_reference",
+                        missing=(_missing_field_for(entity.type),),
+                        message=chat_tools._FAILURE_TEXT["ambiguous"],
+                    )
+                target_id = ids[entity.position - 1]
+            elif len(ids) == 1:
+                target_id = ids[0]
+            else:
+                return None, _clarify(
+                    op,
+                    reason=_ambiguity_for(entity.type),
+                    missing=(_missing_field_for(entity.type),),
+                    message=chat_tools._FAILURE_TEXT["ambiguous"],
+                )
+        elif prev_ref is None and entity.type == "product" and entity.position is None and res_ctx.selected_product_id is not None:
+            target_id = res_ctx.selected_product_id
+        else:
+            return None, _clarify(
+                op,
+                reason="unclear_reference",
+                missing=(_missing_field_for(entity.type),),
+                message=chat_tools._FAILURE_TEXT["ambiguous"],
+            )
+        err = await _verify_entity_access(
+            cursor, context=context, entity_type=entity.type, entity_id=target_id, operation=op,
+        )
+        return (None, err) if err is not None else (target_id, None)
+
+    return None, _invalid(op)
+
+
+async def validate_and_resolve(
+    cursor: AsyncCursor,
+    *,
+    plan: RequestPlan,
+    context: AIContext,
+    resolution_context: PlanResolutionContext,
+) -> PlanResolutionResult:
+    """Deterministically validate ``plan`` against capabilities, grounding, and DB ownership."""
+    if type(plan) is not RequestPlan:
+        raise TypeError("Expected RequestPlan")
+    if type(context) is not AIContext or context.mode is not AIExecutionMode.CUSTOMER_REQUEST:
+        return _denied(plan.operation)
+
+    op = plan.operation
+    if op == "clarify":
+        return _clarify(
+            op,
+            reason=plan.ambiguity_reason,
+            missing=tuple(plan.missing_fields),
+            message=chat_selection.PRODUCT_CLARIFICATION if "product_target" in plan.missing_fields else None,
+        )
+    if op == "unsupported":
+        return _unsupported(op, reason=plan.unsupported_reason or "out_of_scope")
+    if op not in EXECUTABLE_CHAT_OPERATIONS:
+        return _unsupported(op, reason="mutation_not_enabled")
+
+    contract = OPERATION_CONTRACTS[op]
+    if type(plan.parameters) is not contract.parameter_model:
+        return _invalid(op)
+
+    text_norm = chat_selection.normalized_request(resolution_context.question)
+    if chat_selection.conflicting_request(text_norm, plan.intent):
+        return _clarify(op, reason="multiple_requests")
+
+    # Non-tool operations
+    if op == "chitchat":
+        social = social_reply(resolution_context.question)
+        return PlanResolutionResult(
+            status="resolved",
+            operation=op,
+            execution=ResolvedChitchatExecution(reply_kind=social or "chitchat"),
+        )
+
+    if op == "rag_query":
+        if not context.has_capability(AICapability.READ_PUBLIC_KNOWLEDGE):
+            return _denied(op)
+        if (
+            chat_selection.PRODUCT_ATTRIBUTE.search(text_norm)
+            and not chat_selection.PRODUCT_POLICY_SUBJECT.search(text_norm)
+            and resolution_context.selected_product_id is None
+            and plan.entity.selector == "none"
+        ):
+            return _clarify(
+                "clarify",
+                reason="unclear_reference",
+                missing=("product_target",),
+                message=chat_selection.PRODUCT_CLARIFICATION,
+            )
+        try:
+            validated_query = validate_rag_query(resolution_context.question)
+        except (TypeError, ValueError):
+            return _invalid(op)
+        try:
+            product_id: UUID | None = None
+            if plan.entity.type == "product" and plan.entity.selector != "none":
+                prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+                product_id, err = await _resolve_entity_target(
+                    cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+                )
+                if err is not None:
+                    return err
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedRagExecution(
+                    query=validated_query,
+                    product_id=product_id,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                return _denied(op)
+            if exc.status_code == 404:
+                return _unavailable_resource(op)
+            return _clarify(op, reason="unclear_reference")
+        except _DB_ERRORS:
+            return PlanResolutionResult(
+                status="unavailable",
+                operation=op,
+                message=chat_tools._FAILURE_TEXT["unavailable"],
+            )
+
+    # Tool operations from chat_tools.REGISTRY
+    tool = chat_tools.Tool(op)
+    definition = chat_tools.REGISTRY[tool]
+    if definition.entry != "chat" or definition.intent != plan.intent:
+        return _invalid(op)
+    if not context.has_capability(definition.capability):
+        return _denied(op)
+
+    try:
+        prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+        resolved_id: UUID | None = None
+        if plan.entity.selector != "none":
+            resolved_id, err = await _resolve_entity_target(
+                cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+            )
+            if err is not None:
+                return err
+
+        if tool is chat_tools.Tool.SEARCH_PRODUCTS:
+            assert isinstance(plan.parameters, schema.ProductSearch)
+            targeted = resolved_id is not None
+            ok, flags = _validate_product_search_grounding(
+                plan.parameters,
+                question=resolution_context.question,
+                text_norm=text_norm,
+                targeted_product=targeted,
+            )
+            if not ok:
+                return _invalid(op)
+            args = schema.ProductSearch(limit=1) if targeted and plan.parameters == schema.ProductSearch(limit=1) else plan.parameters
+            search_flags = ProductSearchFlags(
+                product_id=resolved_id,
+                exact_sku=flags.exact_sku,
+                prefer_sku=flags.prefer_sku,
+            )
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedToolExecution(
+                    tool=tool,
+                    arguments=args,
+                    capability=definition.capability,
+                    resolved_entity_id=resolved_id,
+                    search_flags=search_flags,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+
+        if tool is chat_tools.Tool.LIST_ORDERS:
+            assert isinstance(plan.parameters, schema.OrderList)
+            await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+            if not _validate_page_grounding(plan.parameters, text_norm, allow_single_target_limit=False):
+                return _invalid(op)
+            if not _validate_status_grounding(
+                plan.parameters.status, text_norm, allowed_statuses=schema.OrderStatus.__args__,
+            ):
+                return _invalid(op)
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedToolExecution(
+                    tool=tool,
+                    arguments=plan.parameters,
+                    capability=definition.capability,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+
+        if tool is chat_tools.Tool.LIST_TICKETS:
+            assert isinstance(plan.parameters, schema.TicketList)
+            await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+            if not _validate_page_grounding(plan.parameters, text_norm, allow_single_target_limit=False):
+                return _invalid(op)
+            if not _validate_status_grounding(
+                plan.parameters.status, text_norm, allowed_statuses=schema.TicketStatus.__args__,
+            ):
+                return _invalid(op)
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedToolExecution(
+                    tool=tool,
+                    arguments=plan.parameters,
+                    capability=definition.capability,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+
+        if tool in (
+            chat_tools.Tool.GET_ORDER,
+            chat_tools.Tool.CHECK_RETURN_POLICY,
+            chat_tools.Tool.CALCULATE_REFUND,
+        ):
+            assert resolved_id is not None
+            args = schema.OrderLookup(selector=schema.ByID(by="id", id=str(resolved_id)))
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedToolExecution(
+                    tool=tool,
+                    arguments=args,
+                    capability=definition.capability,
+                    resolved_entity_id=resolved_id,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+
+        if tool is chat_tools.Tool.GET_TICKET:
+            assert resolved_id is not None
+            assert isinstance(plan.parameters, TicketLookupParams)
+            if plan.parameters.include_messages and not any(
+                re.search(rf"\b{re.escape(cue)}\b", text_norm) for cue in _MESSAGE_REQUEST_CUES
+            ):
+                return _invalid(op)
+            args = schema.TicketLookup(
+                selector=schema.ByID(by="id", id=str(resolved_id)),
+                include_messages=plan.parameters.include_messages,
+            )
+            return PlanResolutionResult(
+                status="resolved",
+                operation=op,
+                execution=ResolvedToolExecution(
+                    tool=tool,
+                    arguments=args,
+                    capability=definition.capability,
+                    resolved_entity_id=resolved_id,
+                    requested_fields=tuple(plan.requested_fields),
+                ),
+            )
+
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return _denied(op)
+        if exc.status_code == 404:
+            return _unavailable_resource(op)
+        if exc.status_code == 409:
+            return _clarify(op, reason="unclear_reference", message=chat_tools._FAILURE_TEXT["ambiguous"])
+        return PlanResolutionResult(status="unavailable", operation=op, message=chat_tools._FAILURE_TEXT["unavailable"])
+    except _DB_ERRORS:
+        return PlanResolutionResult(status="unavailable", operation=op, message=chat_tools._FAILURE_TEXT["unavailable"])
+
+    return _invalid(op)

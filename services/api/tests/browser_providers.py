@@ -21,6 +21,29 @@ class BrowserProvider:
             "Show me my orders.", "Show me the first one.",
         } else "knowledge"})
 
+    def plan_request(self, _instruction, payload, *_args, **_kwargs):
+        question = json.loads(payload)["question"]
+        if question == "Show me my orders.":
+            return json.dumps({
+                "intent": "order",
+                "operation": "list_orders",
+                "entity": {"type": "order", "selector": "none"},
+                "parameters": {},
+            })
+        if question == "Show me the first one.":
+            return json.dumps({
+                "intent": "order",
+                "operation": "get_order",
+                "entity": {"type": "order", "selector": "reference", "position": 1},
+                "parameters": {},
+            })
+        return json.dumps({
+            "intent": "knowledge",
+            "operation": "rag_query",
+            "entity": {"type": "none", "selector": "none"},
+            "parameters": {},
+        })
+
     def generate_memory(self, _instruction, payload, _schema, _tokens, operation, **_):
         if operation == "memory_summary":
             return '{"topics":["return policy"]}'

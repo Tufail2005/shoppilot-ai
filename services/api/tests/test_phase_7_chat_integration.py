@@ -48,6 +48,9 @@ class _NoGeneration:
     def classify_intent(self, *args, **kwargs):
         return '{"intent":"knowledge"}'
 
+    def plan_request(self, *args, **kwargs):
+        return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
+
     def generate(self, *args, **kwargs):  # pragma: no cover - must not run
         raise AssertionError("generation must not be called on an empty corpus")
 

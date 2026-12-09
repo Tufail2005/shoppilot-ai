@@ -113,34 +113,27 @@ def test_deterministic_intent_fallback_on_provider_failure():
             def classify_intent(self, *args, **kwargs):
                 raise GenerationError("timeout", stage="generation_timeout")
 
+        from app.services import ai_context, plan_resolver
+        from app.services.ai_context import AIContext, AIExecutionMode
+
         limiters = _limiters()
         product_id = uuid.uuid4()
-
-        # 1. Order listing falls back deterministically
-        exec_orders = chat_graph.Execution(
-            pool=None,
-            embedding_provider=None,
-            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
-            message_id=uuid.uuid4(),
-            work=_memory_work("Show me my orders.", provider=FailingProvider(), limiters=limiters),
+        order_id = uuid.uuid4()
+        auth = AIContext(
+            mode=AIExecutionMode.CUSTOMER_REQUEST,
+            customer_id=uuid.uuid4(),
+            ticket_id=None,
+            conversation_id=uuid.uuid4(),
+            capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+            correlation_id="test-rel-1",
         )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_orders))
-        assert res == {"stage": "classified"}
-        assert exec_orders.route == "order"
 
-        # 2. Ticket listing falls back deterministically
-        exec_tickets = chat_graph.Execution(
-            pool=None,
-            embedding_provider=None,
-            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
-            message_id=uuid.uuid4(),
-            work=_memory_work("Show my tickets", provider=FailingProvider(), limiters=limiters),
-        )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_tickets))
-        assert res == {"stage": "classified"}
-        assert exec_tickets.route == "ticket"
+        class TimeoutProvider:
+            def plan_request(self, *args, **kwargs):
+                raise GenerationError("timed out", stage="generation_timeout")
 
-        # 3. Selected product detail routes via fast path without calling Gemini
+        import unittest.mock as mock
+        # 1. Selected product detail routes via fast path without calling Gemini
         exec_product = chat_graph.Execution(
             pool=None,
             embedding_provider=None,
@@ -152,43 +145,57 @@ def test_deterministic_intent_fallback_on_provider_failure():
                 limiters=limiters,
                 product_id=product_id,
             ),
+            authorization=auth,
             selected_product_id=product_id,
         )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_product))
+        with mock.patch.object(plan_resolver.products, "get_product_by_id", new=mock.AsyncMock(return_value={"id": product_id})):
+            res = await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_product))
         assert res == {"stage": "classified"}
         assert exec_product.route == "product"
-        assert isinstance(exec_product.decision, chat_intent.CatalogOperation)
-        assert exec_product.decision.arguments == tool_schema.ProductSearch(limit=1)
+        assert exec_product.planner_result.source == "fast_path"
+        assert exec_product.planner_result.logical_calls == 0
+        assert isinstance(exec_product.resolution.execution, plan_resolver.ResolvedToolExecution)
+        assert exec_product.resolution.execution.arguments == tool_schema.ProductSearch(limit=1)
 
-        # A standalone return-policy question does not inherit the order topic.
+        # 2. Greeting routes via fast path without calling Gemini
+        exec_greeting = chat_graph.Execution(
+            pool=None,
+            embedding_provider=None,
+            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
+            message_id=uuid.uuid4(),
+            work=_memory_work("Hello!", provider=FailingProvider(), limiters=limiters),
+            authorization=auth,
+        )
+        res = await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_greeting))
+        assert res == {"stage": "classified"}
+        assert exec_greeting.route == "chitchat"
+        assert exec_greeting.planner_result.logical_calls == 0
+
+        # 3. Non-fast-path provider failure preserves 503/504 API contract (no hidden legacy fallback)
+        exec_orders = chat_graph.Execution(
+            pool=None,
+            embedding_provider=None,
+            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
+            message_id=uuid.uuid4(),
+            work=_memory_work("Show me my orders.", provider=TimeoutProvider(), limiters=limiters),
+            authorization=auth,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_orders))
+        assert exc_info.value.status_code == 504
+
         exec_policy = chat_graph.Execution(
             pool=None,
             embedding_provider=None,
             scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
             message_id=uuid.uuid4(),
-            work=_memory_work("What is the return policy?", provider=FailingProvider(), limiters=limiters),
+            work=_memory_work("What is the policy?", provider=FailingProvider(), limiters=limiters),
+            authorization=auth,
             reference_kind="order_list",
         )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_policy))
-        assert res == {"stage": "classified"}
-        assert exec_policy.route == "knowledge"
-
-        exec_policy.work.question = "What is the policy?"
         with pytest.raises(HTTPException) as exc_info:
-            await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_policy))
-        assert exc_info.value.status_code == 504
-
-        # 5. Unsupported mutating request stays blocked (never executes mutation)
-        exec_cancel = chat_graph.Execution(
-            pool=None,
-            embedding_provider=None,
-            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
-            message_id=uuid.uuid4(),
-            work=_memory_work("Cancel my order", provider=FailingProvider(), limiters=limiters),
-        )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_cancel))
-        assert res == {"stage": "classified"}
-        assert exec_cancel.route == "order"
+            await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_policy))
+        assert exc_info.value.status_code == 503
 
     asyncio.run(run())
 
@@ -523,14 +530,38 @@ def test_context_aware_return_policy_followup_and_boundaries():
                 question="What is the return policy?",
             )
         ]
+        from app.services import ai_context, plan_resolver
+        from app.services.ai_context import AIContext, AIExecutionMode
+
+        auth = AIContext(
+            mode=AIExecutionMode.CUSTOMER_REQUEST,
+            customer_id=uuid.uuid4(),
+            ticket_id=None,
+            conversation_id=uuid.uuid4(),
+            capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+            correlation_id="test-rel-2",
+        )
+
+        class KnowledgeProvider:
+            def plan_request(self, *args, **kwargs):
+                return json.dumps({
+                    "intent": "knowledge",
+                    "operation": "rag_query",
+                    "entity": {"type": "none", "selector": "none"},
+                    "parameters": {},
+                    "follow_up_to_previous": True,
+                })
+
+        work.provider = KnowledgeProvider()
         exec_followup = chat_graph.Execution(
             pool=None,
             embedding_provider=None,
             scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
             message_id=uuid.uuid4(),
             work=work,
+            authorization=auth,
         )
-        res = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_followup))
+        res = await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_followup))
         assert res == {"stage": "classified"}
         assert exec_followup.route == "knowledge"
 
@@ -561,8 +592,14 @@ def test_context_aware_return_policy_followup_and_boundaries():
 
         # 3. Genuinely ambiguous follow-up ("can i return it?") without elapsed days or order stays clarify
         class NullProvider:
-            def classify_intent(self, *args, **kwargs):
-                return '{"intent":null}'
+            def plan_request(self, *args, **kwargs):
+                return json.dumps({
+                    "intent": "clarify",
+                    "operation": "clarify",
+                    "entity": {"type": "none", "selector": "none"},
+                    "parameters": {},
+                    "ambiguity_reason": "unclear_reference",
+                })
 
         work_ambiguous = _memory_work("can i return it?", provider=NullProvider(), limiters=_limiters())
         exec_ambiguous = chat_graph.Execution(
@@ -571,28 +608,37 @@ def test_context_aware_return_policy_followup_and_boundaries():
             scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
             message_id=uuid.uuid4(),
             work=work_ambiguous,
+            authorization=auth,
         )
-        res_amb = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_ambiguous))
+        res_amb = await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_ambiguous))
         assert res_amb == {"stage": "classified"}
         assert exec_ambiguous.route == "clarify"
 
         # 4. Explicit topic change ("Show me my orders.") overrides prior return-policy history
         class OrderProvider:
-            def classify_intent(self, *args, **kwargs):
-                return '{"intent":"order"}'
+            def plan_request(self, *args, **kwargs):
+                return json.dumps({
+                    "intent": "order",
+                    "operation": "list_orders",
+                    "entity": {"type": "order", "selector": "none"},
+                    "parameters": {},
+                })
 
-        work_switch = _memory_work("Show me my orders.", provider=OrderProvider(), limiters=_limiters())
-        work_switch.recent = list(work.recent)
-        exec_switch = chat_graph.Execution(
-            pool=None,
-            embedding_provider=None,
-            scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
-            message_id=uuid.uuid4(),
-            work=work_switch,
-        )
-        res_sw = await chat_graph.classify_intent({"stage": "prepared"}, SimpleNamespace(context=exec_switch))
-        assert res_sw == {"stage": "classified"}
-        assert exec_switch.route == "order"
+        import unittest.mock as mock
+        with mock.patch.object(plan_resolver.ownership, "commerce_owner", new=mock.AsyncMock(return_value=None)):
+            work_switch = _memory_work("Show me my orders.", provider=OrderProvider(), limiters=_limiters())
+            work_switch.recent = list(work.recent)
+            exec_switch = chat_graph.Execution(
+                pool=None,
+                embedding_provider=None,
+                scope={"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
+                message_id=uuid.uuid4(),
+                work=work_switch,
+                authorization=auth,
+            )
+            res_sw = await chat_graph.plan_and_resolve({"stage": "prepared"}, SimpleNamespace(context=exec_switch))
+            assert res_sw == {"stage": "classified"}
+            assert exec_switch.route == "order"
 
     asyncio.run(run())
 
@@ -778,22 +824,6 @@ def test_latest_failed_requests_and_informal_variations():
     assert not chat_selection.is_return_policy_followup("what was my last order", has_return_history=True)
     assert not chat_selection.is_return_policy_followup("How do I cancel an order?", has_return_history=True)
     assert not conversation_memory.is_referential("what was my last order")
-
-    # 4. Deterministic fallback on 503/504 for both failed requests
-    work = conversation_memory.MemoryWork(
-        cutoff=(0, 0),
-        question="what was my last order",
-        deadline_at=100.0,
-        limiters=None,
-        provider=object(),
-    )
-    exec_order = chat_graph.Execution(
-        pool=None, embedding_provider=None, scope={}, message_id=uuid.uuid4(), work=work,
-    )
-    fb_order = chat_graph._deterministic_intent_fallback(
-        exec_order, chat_selection.normalized_request("what was my last order"), None,
-    )
-    assert fb_order is not None and fb_order[0] == "order"
 
 
 def test_elapsed_followup_provider_timeout_fallback():

@@ -30,7 +30,7 @@ from app.services.chat_selection import (
     explicit_read_variant, generic_product_question, list_request, normalized_request,
     selected_product_detail_question, unsupported_action,
 )
-from app.services.ai_context import AICapability, AIContextError, build_customer_request_context
+from app.services.ai_context import AICapability, AIContext, AIContextError, build_customer_request_context
 
 
 class Tool(StrEnum):
@@ -547,7 +547,9 @@ def render(response: BusinessResponse, intent: str):
 
 
 async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, attempt_id,
-                       cutoff, question, deadline_at, selected_product_id=None) -> BusinessResponse:
+                       cutoff, question, deadline_at, selected_product_id=None,
+                       context: AIContext | None = None, pre_resolved: bool = False,
+                       search_flags=None) -> BusinessResponse:
     loop = asyncio.get_running_loop()
     started = loop.time()
     if type(tool) is not Tool:
@@ -569,10 +571,12 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
             and not conflicting_request(text_norm)
             and not unsupported_action(text_norm)
         )
-        if type(args) is not definition.input or (not selected_product_match and not corroborates(args, question)):
+        if type(args) is not definition.input or (
+            not pre_resolved and not selected_product_match and not corroborates(args, question)
+        ):
             _metric("chat_tool_selection_total", {"outcome": "invalid"})
             response = failure(tool, "invalid_input")
-        elif intent == "refund" and re.search(
+        elif not pre_resolved and intent == "refund" and re.search(
             r"^\s*(?:please\s+)?(?:refund|return)\s+(?:it\b|(?:my|this|that|the)\s+)"
             r"|\b(?:issue|process|approve|initiate|start)\s+(?:a |my |the )?(?:refund|return)\b"
             r"|\b(?:status of (?:my |the )?refund|refund status)\b",
@@ -589,20 +593,28 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
                     await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     ms = max(1, min(1000, int((limit - loop.time()) * 1000)))
                     await cursor.execute("SELECT set_config('statement_timeout', %s, true)", (f"{ms}ms",))
-                    async with asyncio.timeout(.5):
-                        context = await build_customer_request_context(
-                            cursor, user_id=scope["customer"], conversation_id=scope["conversation"],
-                        )
-                        context.require_capability(definition.capability)
+                    if context is None:
+                        async with asyncio.timeout(.5):
+                            context = await build_customer_request_context(
+                                cursor, user_id=scope["customer"], conversation_id=scope["conversation"],
+                            )
+                    context.require_capability(definition.capability)
                     arguments = {}
                     if tool is Tool.SEARCH_PRODUCTS:
-                        arguments = {
-                            "product_id": selected_product_id if selected_product_match else None,
-                            "exact_sku": explicit_product_sku(text_norm) is not None,
-                            "prefer_sku": bool(
-                                PRODUCT_ATTRIBUTE.search(text_norm) and not PRODUCT_POLICY_SUBJECT.search(text_norm)
-                            ),
-                        }
+                        if search_flags is not None:
+                            arguments = {
+                                "product_id": search_flags.product_id,
+                                "exact_sku": search_flags.exact_sku,
+                                "prefer_sku": search_flags.prefer_sku,
+                            }
+                        else:
+                            arguments = {
+                                "product_id": selected_product_id if selected_product_match else None,
+                                "exact_sku": explicit_product_sku(text_norm) is not None,
+                                "prefer_sku": bool(
+                                    PRODUCT_ATTRIBUTE.search(text_norm) and not PRODUCT_POLICY_SUBJECT.search(text_norm)
+                                ),
+                            }
                     value, evidence, truncated = await definition.adapter(
                         cursor, context.customer_id, args, scope, cutoff, **arguments,
                     )

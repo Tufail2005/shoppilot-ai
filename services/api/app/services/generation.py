@@ -219,6 +219,17 @@ class GeminiGenerationProvider:
             cancel_event=cancel_event, deadline_at=deadline_at,
         )
 
+    def plan_request(
+        self, instruction: str, payload: str, response_format: dict,
+        max_tokens: int, *, cancel_event=None, deadline_at: float | None = None,
+    ) -> str:
+        return self._generate_structured(
+            [TextContent(text=payload)],
+            instruction, response_format, max_tokens,
+            operation="intent_classification", policy=self._retry_policy,
+            cancel_event=cancel_event, deadline_at=deadline_at,
+        )
+
     def synthesize_response(
         self, instruction: str, payload: str, response_format: dict,
         max_tokens: int, *, cancel_event=None, deadline_at: float | None = None,

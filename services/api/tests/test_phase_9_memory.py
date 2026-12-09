@@ -105,6 +105,11 @@ class Providers:
         self.classified.append((question, json.loads(history)))
         return '{"intent":"knowledge"}'
 
+    def plan_request(self, _instruction, payload, *_args, **_kwargs):
+        data = json.loads(payload)
+        self.classified.append((data["question"], data["context"]))
+        return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
+
     def embed_query(self, texts, **_):
         self.embedded.extend(texts)
         return [VECTOR]

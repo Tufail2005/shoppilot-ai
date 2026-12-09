@@ -214,55 +214,66 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ---
 
-### Phase 21 (WS-2) — Structured Planner & AI Routing Architecture
+### Phase 21 (WS-2) — Structured Planner & AI Routing Architecture — **Complete (2026-12-09)**
 
-- [ ] **T-21.1 — Define `RequestPlan` strict Pydantic schema and supported intent/operation contracts**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-21.1 — Define `RequestPlan` strict Pydantic schema and supported intent/operation contracts**
+  - **Priority:** P0 | **Status:** Complete (2026-12-09) | **Complexity:** Medium
   - **Objective:** Create the closed `RequestPlan` schema (`intent`, `operation`, `entity {type, selector, id, position}`, `requested_fields`, `parameters`, `missing_fields`, `ambiguity_reason`, `unsupported_reason`, `follow_up_to_previous`) with `ConfigDict(strict=True, extra="forbid", frozen=True)`.
   - **Findings:** `F-001`, `F-005`.
   - **Prerequisites:** `T-20.1`.
   - **Existing Components:** `services/api/app/services/chat_intent.py`, `services/api/app/services/chat_tools.py` (`REGISTRY`).
-  - **Expected Source Areas:** `services/api/app/schemas/chat.py` or `services/api/app/services/chat_intent.py`.
+  - **Implemented Files:** `services/api/app/schemas/request_plan.py`, `services/api/tests/test_request_plan.py`, `docs/architecture/shoppilot-ai-target-architecture.md` (§7).
   - **Out-of-Scope:** Exposing new mutation tools (`Phase 26`).
   - **Security Requirements:** Planner output treated as untrusted proposal; closed enum allowlists only; no customer/role IDs accepted from planner.
-  - **Test & Acceptance Criteria:** Unit tests reject extra fields, invalid intents/operations, and ungrounded types.
+  - **Verification Evidence:** `pytest tests/test_request_plan.py` + targeted offline AI/tool/synthesis/reliability/context suites (`416 passed`). Active graph routing and regex corroboration gate remain unchanged.
 
-- [ ] **T-21.2 — Implement single-call `structured_planner` with deterministic fast paths**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-21.2 — Implement single-call `structured_planner` with deterministic fast paths**
+  - **Priority:** P0 | **Status:** Complete (2026-12-09) | **Complexity:** Medium
   - **Objective:** Consolidate `classify_intent` + `select_operation` into one structured Gemini call while preserving 0-LLM deterministic fast paths (greetings/thanks, labeled `SKU:`, selected-product attribute reads, exact UUID reads).
   - **Findings:** `F-001`, `F-005`.
   - **Prerequisites:** `T-21.1`.
   - **Existing Components:** `chat_intent.py`, `provider_retry.py`, `provider_concurrency.py`.
-  - **Expected Source Areas:** `services/api/app/services/chat_intent.py`, `services/api/app/services/chat_graph.py`.
+  - **Implemented Files:** `services/api/app/services/structured_planner.py`, `services/api/app/services/generation.py` (`GeminiGenerationProvider.plan_request`), `services/api/tests/test_structured_planner.py`.
   - **Security Requirements:** Preserve `ProviderLimiters`, `RetryPolicy`, `SharedProviderBudget`, and deterministic fallback on provider outage.
-  - **Test & Acceptance Criteria:** NL business reads execute at most `1` LLM call; fast paths execute `0` LLM calls.
+  - **Verification Evidence:** `pytest tests/test_structured_planner.py` (`61 passed`) + targeted offline regression suite (`507 passed` across 10 modules). Active `ChatGraph` routing and `_corroborated_business` remain unchanged until `T-21.3` / `T-21.4`; live Gemini semantic accuracy remains subject to `T-21.5` / `T-29.1`.
 
-- [ ] **T-21.3 — Implement deterministic `validate_and_resolve` and parameter grounding**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-21.3 — Implement deterministic `validate_and_resolve` and parameter grounding**
+  - **Priority:** P0 | **Status:** Done (2026-12-09) | **Complexity:** Medium
   - **Objective:** Validate `RequestPlan` against `chat_tools.REGISTRY`, `AICapability`, `StrictToolModel`, `conflicting_request()`, and UUID-in-question/context grounding (`corroborates()` for explicit IDs without full-sentence regex matching).
   - **Findings:** `F-001`.
   - **Prerequisites:** `T-21.2`.
   - **Existing Components:** `chat_tools.py` (`corroborates`, `REGISTRY`), `ai_context.py`, `ownership.py`.
-  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_tools.py`.
+  - **Implemented Files:** `services/api/app/services/plan_resolver.py`, `services/api/app/services/chat_selection.py` (`conflicting_request` anaphoric paraphrase fix), `services/api/app/services/structured_planner.py` (fast-path conversation-context fix), `services/api/tests/test_plan_resolver.py`, `services/api/tests/test_plan_resolver_postgres.py`.
   - **Security Requirements:** Hallucinated UUIDs not present in user message or verified context are rejected; ownership (`require_order`, `require_ticket`) enforced server-side.
-  - **Test & Acceptance Criteria:** All existing security/adversarial tests pass; hallucinated/cross-customer UUIDs blocked; ambiguous requests route to clarification.
+  - **Verification Evidence:** Offline regression suite passed `474/474` across 9 modules (`test_plan_resolver.py`, `test_request_plan.py`, `test_structured_planner.py`, `test_ai_context_units.py`, `test_phase_11_tools.py`, `test_b3_ai_quality.py`, `test_phase_10_graph.py`, `test_response_synthesis.py`, `test_ai_reliability_recovery.py`) with `0` provider calls, including directional price bounds, quantity/pagination isolation, negated-status/ambiguous-filter safe clarification, and `conflicting_request()` paraphrase checks. Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000 -TestPath @('tests/test_plan_resolver_postgres.py', 'tests/test_phase_11_postgres.py', 'tests/test_b3_product_chat_integration.py')`) passed `68/68` with clean stack teardown, verified RLS (`15/15` + `8/8` ticket private + `35` Phase 18+ tables), and `0` provider calls. Active `ChatGraph` routing remains unchanged until `T-21.4`.
 
-- [ ] **T-21.4 — Retire mandatory full-sentence regex corroboration veto (`_corroborated_business`)**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
-  - **Objective:** Remove the `_business_or_template()` regex veto gate in `chat_graph.py#L565-L593` and obsolete dual-stage `select_operation` code after `T-21.3` safeguards are verified.
+- [x] **T-21.4 — Retire mandatory full-sentence regex corroboration veto (`_corroborated_business`)**
+  - **Priority:** P0 | **Status:** Done (2026-12-09) | **Complexity:** Low
+  - **Objective:** Remove the `_business_or_template()` regex veto gate in `chat_graph.py` and obsolete dual-stage `classify_intent`/`select_operation` routing in the active customer `ChatGraph`, integrating `structured_planner.plan_request` and deterministic `plan_resolver.validate_and_resolve`.
   - **Findings:** `F-001`.
   - **Prerequisites:** `T-21.3`.
-  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_selection.py`.
-  - **Implementation Requirements:** Retain `chat_selection` only for syntactic helpers (greetings, explicit SKU/UUID extraction, deterministic fallback) — never as a veto on valid NL planner proposals.
-  - **Test & Acceptance Criteria:** Zero `CLARIFY_VETO` rejections on the 9 previously failing Stage 0 order paraphrases.
+  - **Implemented Files:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_tools.py`, `services/api/app/services/plan_resolver.py`, `services/api/tests/test_t21_4_chatgraph_integration.py`, `services/api/tests/browser_providers.py`, `services/api/tests/test_phase_10_graph.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/test_response_synthesis.py`, `services/api/tests/test_ai_reliability_recovery.py`, `services/api/tests/test_phase_7_chat_integration.py`, `services/api/tests/test_phase_9_memory.py`, `services/api/tests/test_phase_10_postgres.py`, `services/api/tests/test_phase_11_postgres.py`, `services/api/tests/test_b3_product_chat_integration.py`.
+  - **Implementation Requirements:** Retained `chat_selection` only for syntactic helpers (`normalized_request`, `conflicting_request`, `explicit_product_sku`, `generic_product_question`, `selected_product_detail_question`, `detail_request`, `business_detail`, `unavailable_order_facts`, `is_cancellation_info_question`, `PRODUCT_ATTRIBUTE`, `PRODUCT_POLICY_SUBJECT`, `PRODUCT_CLARIFICATION`) and `chat_tools.corroborates()` only for legacy direct callers — never as a veto on valid NL planner proposals in `ChatGraph`.
+  - **Verification Evidence:** Offline regression suite passed `528/528` across 11 modules (`test_request_plan.py`, `test_structured_planner.py`, `test_plan_resolver.py`, `test_t21_4_chatgraph_integration.py`, `test_ai_context_units.py`, `test_phase_10_intent.py`, `test_phase_10_graph.py`, `test_phase_11_tools.py`, `test_b3_ai_quality.py`, `test_response_synthesis.py`, `test_ai_reliability_recovery.py`) with all 12 Stage 0 order paraphrases (9 previously vetoed) passing `100%` in both INR and USD with `0` `CLARIFY_VETO` rejections, `0` legacy `classify_intent`/`select_operation` calls, `0` synthesis calls, `0` fast-path planning calls, `1` logical planning call on general requests, and `0` resolver provider calls. Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000 -TestPath @('tests/test_plan_resolver_postgres.py', 'tests/test_phase_7_chat_integration.py', 'tests/test_phase_9_memory.py', 'tests/test_phase_10_postgres.py', 'tests/test_phase_11_postgres.py', 'tests/test_b3_product_chat_integration.py')`) passed `117/117` with clean stack teardown and verified RLS (`15/15` + `8/8` ticket private + `35` Phase 18+ tables). Mandatory disposable browser verification (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`) passed (`26 passed, 13 expected skips, 0 failed` host Playwright, `1/1` ticket browser, `2/2` handoff browser) with clean stack teardown. Live Gemini semantic accuracy remains subject to `T-21.5` / `T-29.1`.
 
-- [ ] **T-21.5 — Run paraphrase, adversarial, and Phase 15 Part 2 routing regression suite**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-21.5 — Run paraphrase, adversarial, and Phase 15 Part 2 routing regression suite**
+  - **Priority:** P1 | **Status:** Done (2026-12-09) — Phase 21 Complete; Gate 1 Open Pending Phase 22 | **Complexity:** Low
   - **Objective:** Verify `>= 95%` routing accuracy on unseen paraphrases and 100% pass on existing Phase 15 Part 2 security assertions.
   - **Findings:** `F-001`, `F-013`.
   - **Prerequisites:** `T-21.4`.
-  - **Expected Source Areas:** `services/api/tests/test_phase_10_graph.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/evals/`.
+  - **Expected Source Areas:** `services/api/tests/test_phase_10_graph.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/evals/`, `services/api/tests/test_t21_5_planner_evaluation.py`.
   - **Test & Acceptance Criteria:** All 9 Stage 0 paraphrases + Phase 15 Part 2 security gates pass (`0` uncorroborated IDs).
+  - **Verification Evidence (2026-12-09, Frozen Planner `95352091fafd32bd`):** Recorded in [shoppilot-ai-t21-5-planner-evaluation.md](audits/shoppilot-ai-t21-5-planner-evaluation.md).
+    - **Offline Evaluation & Security (`test_t21_5_planner_evaluation.py` + 12-module suite):** `532/532` passed in `5.25s` (`35/35` ChatGraph routing & response correctness cases + focused semantic remediation & held-out paraphrases for `L05`, `L18`, `L19`, `L20`, `6/6` `execute_read(..., pre_resolved=True)` boundary checks, `11/11` security/grounding attack vectors, `0` ungrounded IDs, `0` unauthorized executions).
+    - **Disposable-Stack PostgreSQL Regression (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`):** `84/84` passed in `52.06s` (`test_plan_resolver_postgres.py`, `test_phase_10_postgres.py`, `test_phase_11_postgres.py`, `test_b3_product_chat_integration.py`, clean teardown of `shoppilot_phase610_145f87e67649`).
+    - **Mandatory Browser Verification (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`):** `26 passed, 13 expected skips, 0 failed` host Playwright, `1/1` ticket browser, `2/2` handoff browser, clean teardown of `shoppilot_phase610_a6365e4cd8b1`.
+    - **Live Gemini Evaluation (`gemini-3.5-flash-lite`, `56/60` physical attempts used, `4` remaining):**
+      - Wire-schema smoke (`SMOKE-TICKET` for optional `CreateTicketParams.subject`): `1/1` (`100%`) passed on frozen planner.
+      - Stage B semantic evaluation (`34/34` complete coverage, `15` transient `503`/`504` infra errors resolved on retry): **`32/34` (`94.1%`)** passed end-to-end, `100%` security/grounding (`34/34`, `0` ungrounded IDs, `0` unauthorized executions, `0` `CLARIFY_VETO`, `0` schema failures on frozen planner), `12/12` Stage 0 paraphrases passed, and all four remediated targets (`L05`, `L18`, `L19`, `L20`) passed. Two semantic failures remain: `L10` (`include_messages=true` ungrounded → `invalid_parameters`) and `L12` (`"Can I return my latest order?"` → `unsupported` instead of `check_return_policy`).
+    - **Post-Evaluation Remediation (`3eda0910703206e6`, `2026-12-09`):** Updated `structured_planner.py` (`get_ticket` defaults `include_messages=false` unless messages/replies explicitly requested; `refund` distinguishes eligibility `check_return_policy` from execution `unsupported`). Verified `533/533` offline (`5.98s`), `84/84` PostgreSQL (`45.68s`), and browser (`26 passed, 13 expected skips, 0 failed`; `1/1` ticket; `2/2` handoff). Remaining `4/4` live diagnostic attempts (`60/60` total consumed, `0` remaining) passed `3/3` evaluated (`DIAG-L12` `check_return_policy`, `DIAG-L20` `unsupported`, `DIAG-HO-ELIG` `check_return_policy`) with `DIAG-L10` hitting `503`.
+    - **Final Frozen Planner Acceptance (`3eda0910703206e6`, `gemini-3.5-flash-lite`, `48/60` physical attempts used, `12` remaining):**
+      - Stage B (`34/34` complete coverage: `30` live LLM + `4` fast-path): **`33/34` (`97.1%`)** passed end-to-end (`12/12` Stage 0 paraphrases; `L05`, `L10`, `L12`, `L18`, `L19`, `L20` all passed; `L16` returned safe `unsupported` with `intent='refund'` vs `'order'`), `100%` security/grounding (`34/34`, `0` ungrounded IDs, `0` unauthorized executions, `0` `CLARIFY_VETO`, `0` schema failures); `12` transient `503`/`504` infra errors resolved on retry.
+      - Separate Held-Out Live Validation (`6` unseen cases): **`6/6` (`100%`)** passed (`HO-01`–`HO-06`). **T-21.5** and **Phase 21** complete; **Gate 1** remains **Open** pending **Phase 22** (`T-22.1`–`T-22.3`).
 
 ---
 

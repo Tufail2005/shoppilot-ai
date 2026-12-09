@@ -88,21 +88,38 @@ def test_product_attribute_synthesis_is_question_aware_and_hides_uuids(question,
 
 
 def test_explicitly_named_product_overrides_selected_product_context(monkeypatch):
+    from app.services import plan_resolver
+    from app.services import ai_context
+    from app.services.ai_context import AIContext, AIExecutionMode
+
     selected_id = uuid4()
-    explicit_op = chat_intent.CatalogOperation(
-        intent="product",
-        product_scope="catalog",
-        tool="search_products",
-        arguments=schema.ProductSearch(query="Classic White T-Shirt", limit=5),
+    plan_json = json.dumps({
+        "intent": "product",
+        "operation": "search_products",
+        "entity": {"type": "product", "selector": "none"},
+        "requested_fields": ["stock", "availability"],
+        "parameters": {"query": "Classic White T-Shirt", "limit": 5},
+    })
+    provider = SimpleNamespace(plan_request=lambda *_a, **_kw: plan_json)
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=uuid4(),
+        ticket_id=None,
+        conversation_id=uuid4(),
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-1",
     )
-    monkeypatch.setattr(chat_intent, "classify", AsyncMock(return_value=explicit_op))
+    from app.core.provider_concurrency import ProviderLimiters
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
+    )
 
     work = MemoryWork(
         cutoff=(datetime.now(UTC), uuid4()),
         question="How many Classic White T-Shirts are left in stock?",
         deadline_at=9999999999.0,
-        limiters=None,
-        provider=None,
+        limiters=limiters,
+        provider=provider,
         product_id=selected_id,
     )
     execution = chat_graph.Execution(
@@ -111,11 +128,13 @@ def test_explicitly_named_product_overrides_selected_product_context(monkeypatch
         scope={},
         message_id=uuid4(),
         work=work,
+        authorization=auth,
         selected_product_id=selected_id,
     )
-    asyncio.run(chat_graph.classify_intent({}, SimpleNamespace(context=execution)))
+    asyncio.run(chat_graph.plan_and_resolve({}, SimpleNamespace(context=execution)))
     assert execution.route == "product"
-    assert execution.decision == explicit_op
+    assert isinstance(execution.resolution.execution, plan_resolver.ResolvedToolExecution)
+    assert execution.resolution.execution.arguments == schema.ProductSearch(query="Classic White T-Shirt", limit=5)
 
 
 def test_order_count_uses_total_count_not_paginated_page_len():
@@ -421,6 +440,8 @@ def test_ticket_created_confirmation_synthesis_never_retries_mutation():
 
 
 def test_rag_citations_are_preserved_without_redundant_synthesis(monkeypatch):
+    from app.services import plan_resolver
+
     cited_answer = generation.RagAnswer(
         answer="Returns are accepted within 21 calendar days of delivery. [1]",
         citations=(
@@ -446,6 +467,11 @@ def test_rag_citations_are_preserved_without_redundant_synthesis(monkeypatch):
             provider=SimpleNamespace(synthesize_response=lambda *a, **kw: pytest.fail("Must not synthesize RAG")),
         ),
         route="knowledge",
+        resolution=plan_resolver.PlanResolutionResult(
+            status="resolved",
+            operation="rag_query",
+            execution=plan_resolver.ResolvedRagExecution(query="What is the return policy?"),
+        ),
         response=chat_graph.Grounded(cited_answer),
     )
     runtime = SimpleNamespace(context=execution)
@@ -458,16 +484,34 @@ def test_rag_citations_are_preserved_without_redundant_synthesis(monkeypatch):
 
 
 def test_informational_cancellation_question_routes_to_knowledge_and_abstains_clearly(monkeypatch):
-    monkeypatch.setattr(
-        chat_intent, "classify",
-        AsyncMock(return_value=chat_intent.SupportDecision(intent="order")),
+    from app.core.provider_concurrency import ProviderLimiters
+    from app.services import ai_context
+    from app.services.ai_context import AIContext, AIExecutionMode
+
+    plan_json = json.dumps({
+        "intent": "knowledge",
+        "operation": "rag_query",
+        "entity": {"type": "none", "selector": "none"},
+        "parameters": {},
+    })
+    provider = SimpleNamespace(plan_request=lambda *_a, **_kw: plan_json)
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=uuid4(),
+        ticket_id=None,
+        conversation_id=uuid4(),
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-1",
+    )
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
     )
     work = MemoryWork(
         cutoff=(datetime.now(UTC), uuid4()),
         question="How do I cancel an order?",
         deadline_at=9999999999.0,
-        limiters=None,
-        provider=None,
+        limiters=limiters,
+        provider=provider,
     )
     execution = chat_graph.Execution(
         pool=None,
@@ -475,8 +519,9 @@ def test_informational_cancellation_question_routes_to_knowledge_and_abstains_cl
         scope={},
         message_id=uuid4(),
         work=work,
+        authorization=auth,
     )
-    asyncio.run(chat_graph.classify_intent({}, SimpleNamespace(context=execution)))
+    asyncio.run(chat_graph.plan_and_resolve({}, SimpleNamespace(context=execution)))
     assert execution.route == "knowledge"
 
     execution.response = chat_graph.Abstention()
@@ -935,16 +980,18 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
                 "rag_generation": 0,
                 "response_synthesis": 0,
             }
-            self.next_intent = '{"intent":"knowledge"}'
+            self.next_plan = '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
+
+        def plan_request(self, *_args, **_kwargs):
+            self.counts["intent_classification"] += 1
+            return self.next_plan
 
         def classify_intent(self, *_args, **_kwargs):
-            self.counts["intent_classification"] += 1
-            return self.next_intent
+            raise AssertionError("Legacy classify_intent must not be called")
 
         def generate_memory(self, _instruction, _payload, _format, _tokens, operation="memory", **_kwargs):
             if operation == "business_selection":
-                self.counts["operation_selection"] += 1
-                return '{"tool":null}'
+                raise AssertionError("Legacy select_operation must not be called")
             self.counts["context_reformulation"] += 1
             return json.dumps({"candidate_index": 0, "topic": "return policy"})
 
@@ -964,11 +1011,27 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
             data = json.loads(payload)
             return json.dumps({"answer": data["verified_replies"][0]})
 
+    from app.services import plan_resolver
+    from app.services import ai_context
+    from app.services.ai_context import AIContext, AIExecutionMode
+
     provider = _CountingProvider()
-    auth = SimpleNamespace(
-        actor_type="customer",
-        require_capability=lambda _cap: None,
+    customer_id = uuid4()
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=customer_id,
+        ticket_id=None,
+        conversation_id=uuid4(),
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-2",
     )
+
+    monkeypatch.setattr(plan_resolver.ownership, "commerce_owner", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan_resolver.ownership, "assert_can_access_order", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan_resolver.products, "get_product_by_id", AsyncMock(return_value={"id": product_id}))
+    monkeypatch.setattr(plan_resolver.order_rows, "list_customer_page", AsyncMock(return_value=[{"id": order_id}]))
+    monkeypatch.setattr(plan_resolver.ticket_rows, "list_customer_page", AsyncMock(return_value=[{"id": ticket_id}]))
+    monkeypatch.setattr(plan_resolver.tickets, "get_ticket", AsyncMock(return_value={"id": ticket_id}))
 
     async def _fake_answer_query(_pool, embedding_provider, gen_provider, *, query, **_kwargs):
         embedding_provider.embed_query([query])
@@ -983,12 +1046,12 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
 
     monkeypatch.setattr(rag, "answer_query", _fake_answer_query)
 
-    async def _run_graph_case(*, question, intent_json, tool_response=None, selected_product=False,
+    async def _run_graph_case(*, question, plan_json, tool_response=None, selected_product=False,
                               ref_kind=None, ref_count=0, recent_turns=()):
         from app.core.provider_concurrency import ProviderLimiters
 
         provider.counts = {k: 0 for k in provider.counts}
-        provider.next_intent = intent_json
+        provider.next_plan = plan_json
         if tool_response is not None:
             monkeypatch.setattr(chat_tools, "execute_read", AsyncMock(return_value=tool_response))
         limiters = ProviderLimiters(
@@ -999,14 +1062,15 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
             limiters=limiters, provider=provider, recent=list(recent_turns),
             product_id=product_id if selected_product else None,
         )
+        prev_ref = (ref_kind, (order_id,)) if ref_kind == "order" else None
         execution = chat_graph.Execution(
             pool=None, embedding_provider=provider, scope={}, message_id=uuid4(), work=work,
             authorization=auth, fast_social=chat_intent.social_reply(question),
             attempt_id=uuid4(), selected_product_id=product_id if selected_product else None,
-            reference_kind=ref_kind, reference_count=ref_count,
+            reference_kind=ref_kind, reference_count=ref_count, previous_reference=prev_ref,
         )
         runtime = SimpleNamespace(context=execution)
-        await chat_graph.classify_intent({}, runtime)
+        await chat_graph.plan_and_resolve({}, runtime)
         handler = chat_graph._HANDLERS[execution.route]
         await handler({}, runtime)
         await chat_graph.synthesize_response({}, runtime)
@@ -1022,75 +1086,75 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
         return verified_count, counts, execution.answer.answer
 
     scenarios = [
-        ("Greeting", "Hello!", '{"intent":"chitchat"}', None, False, None, 0, (),
+        ("Greeting", "Hello!", '{"intent":"chitchat","operation":"chitchat","entity":{"type":"none","selector":"none"},"parameters":{}}', None, False, None, 0, (),
          (0, 0, 0, 0, 0, 0, 0, 0)),
         ("Product search (single)", "Find Classic Black T-Shirt",
-         json.dumps({"intent": "product", "product_scope": "catalog", "tool": "search_products", "arguments": {"query": "Classic Black T-Shirt"}}),
+         json.dumps({"intent": "product", "operation": "search_products", "entity": {"type": "product", "selector": "none"}, "parameters": {"query": "Classic Black T-Shirt"}}),
          _product_response(prod_1), False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
         ("Multi-product results", "Find Classic",
-         json.dumps({"intent": "product", "product_scope": "catalog", "tool": "search_products", "arguments": {"query": "Classic"}}),
+         json.dumps({"intent": "product", "operation": "search_products", "entity": {"type": "product", "selector": "none"}, "parameters": {"query": "Classic"}}),
          _product_response(prod_1, prod_2, has_more=True), False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Product price", "What is its price?", '{"intent":"product"}',
+        ("Product price", "What is its price?", '{"intent":"product","operation":"search_products","entity":{"type":"product","selector":"active"},"parameters":{"limit":1}}',
          _product_response(prod_1), True, None, 0, (),
          (2, 0, 0, 0, 0, 0, 1, 1)),
-        ("Product stock", "How many units are left in stock?", '{"intent":"product"}',
+        ("Product stock", "How many units are left in stock?", '{"intent":"product","operation":"search_products","entity":{"type":"product","selector":"active"},"parameters":{"limit":1}}',
          _product_response(prod_1), True, None, 0, (),
          (2, 0, 0, 0, 0, 0, 1, 1)),
-        ("Product availability", "Is this product available?", '{"intent":"product"}',
+        ("Product availability", "Is this product available?", '{"intent":"product","operation":"search_products","entity":{"type":"product","selector":"active"},"parameters":{"limit":1}}',
          _product_response(prod_1), True, None, 0, (),
          (2, 0, 0, 0, 0, 0, 1, 1)),
-        ("Latest order", "Show my latest order", '{"intent":"order"}',
+        ("Latest order", "Show my latest order", '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Order details", f"Show order {order_id}", '{"intent":"order"}',
+        ("Order details", f"Show order {order_id}", json.dumps({"intent":"order","operation":"get_order","entity":{"type":"order","selector":"id","id":str(order_id)},"parameters":{}}),
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
          False, None, 0, (),
-         (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Order list", "List my orders", '{"intent":"order"}',
+         (1, 0, 0, 0, 0, 0, 0, 0)),
+        ("Order list", "List my orders", '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id))),
          False, None, 0, (),
          (2, 1, 0, 0, 0, 0, 1, 2)),
-        ("Order count", "How many orders do I have?", '{"intent":"order"}',
+        ("Order count", "How many orders do I have?", '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id)), total_count=2),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Ticket list", "List my open tickets", '{"intent":"ticket"}',
+        ("Ticket list", "List my open tickets", '{"intent":"ticket","operation":"list_tickets","entity":{"type":"ticket","selector":"none"},"parameters":{"status":"open"}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_TICKETS, result=schema.Success[schema.Records[schema.Ticket]](outcome="ok", payload=schema.Records[schema.Ticket](rows=(tkt_1,), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Ticket details", "Show my latest ticket", '{"intent":"ticket"}',
+        ("Ticket details", "Show my latest ticket", '{"intent":"ticket","operation":"get_ticket","entity":{"type":"ticket","selector":"latest"},"parameters":{"include_messages":false}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_TICKET, result=schema.Success[schema.TicketDetail](outcome="ok", payload=tkt_detail), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Return policy (order-specific)", "Can I return my latest order?", '{"intent":"refund"}',
+        ("Return policy (order-specific)", "Can I return my latest order?", '{"intent":"refund","operation":"check_return_policy","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.CHECK_RETURN_POLICY, result=schema.Success[schema.ReturnPolicy](outcome="incomplete", payload=ret_policy), evidence=chat_tools.Evidence(orders=(order_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Refund basis", "How much could I get back for my latest order?", '{"intent":"refund"}',
+        ("Refund basis", "How much could I get back for my latest order?", '{"intent":"refund","operation":"calculate_refund","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.CALCULATE_REFUND, result=schema.Success[schema.RefundBasis](outcome="incomplete", payload=ref_basis), evidence=chat_tools.Evidence(orders=(order_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Unsupported business operation", "Cancel my order", '{"intent":"order"}',
+        ("Unsupported business operation", "Cancel my order", '{"intent":"order","operation":"cancel_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          None, False, None, 0, (),
          (0, 1, 0, 0, 0, 0, 0, 1)),
-        ("Context-dependent follow-up (business)", "How much could I get back for it?", '{"intent":"refund"}',
+        ("Context-dependent follow-up (business)", "How much could I get back for it?", '{"intent":"refund","operation":"calculate_refund","entity":{"type":"order","selector":"reference"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.CALCULATE_REFUND, result=schema.Success[schema.RefundBasis](outcome="incomplete", payload=ref_basis), evidence=chat_tools.Evidence(orders=(order_id,))),
          False, "order", 1, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Context-dependent follow-up (RAG)", "What if it has been 35 days?", '{"intent":"knowledge"}',
+        ("Context-dependent follow-up (RAG)", "What if it has been 35 days?", '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}',
          None, False, None, 0, (SimpleNamespace(question="What is the return policy?", key=(now, uuid4()), question_key=(now, uuid4())),),
          (0, 1, 0, 1, 1, 1, 0, 4)),
-        ("Standard RAG question", "What is the return policy?", '{"intent":"knowledge"}',
+        ("Standard RAG question", "What is the return policy?", '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}',
          None, False, None, 0, (),
          (0, 1, 0, 0, 1, 1, 0, 3)),
     ]
 
-    for (label, q, intent_json, resp, sel_prod, ref_kind, ref_count, recent, expected) in scenarios:
+    for (label, q, plan_json, resp, sel_prod, ref_kind, ref_count, recent, expected) in scenarios:
         verified_count, counts, answer_text = asyncio.run(_run_graph_case(
-            question=q, intent_json=intent_json, tool_response=resp, selected_product=sel_prod,
+            question=q, plan_json=plan_json, tool_response=resp, selected_product=sel_prod,
             ref_kind=ref_kind, ref_count=ref_count, recent_turns=recent,
         ))
         observed = (

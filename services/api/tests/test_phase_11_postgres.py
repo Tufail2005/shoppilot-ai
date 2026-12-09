@@ -60,9 +60,22 @@ def commerce(customers):
 
 
 def operation(intent, tool, arguments):
-    if intent == "product":
-        return dict(intent=intent, tool=tool, arguments=arguments, product_scope="catalog")
-    return {"intent": intent}
+    if tool == "search_products":
+        return {"intent": "product", "operation": "search_products", "entity": {"type": "product", "selector": "none"}, "parameters": arguments}
+    if tool in {"list_orders", "list_tickets"}:
+        entity_type = "order" if tool == "list_orders" else "ticket"
+        return {"intent": intent, "operation": tool, "entity": {"type": entity_type, "selector": "none"}, "parameters": arguments}
+    if tool in {"get_order", "check_return_policy", "calculate_refund", "get_ticket"}:
+        entity_type = "ticket" if tool == "get_ticket" else "order"
+        selector = dict(arguments.get("selector", {"by": "latest"}))
+        entity = {"type": entity_type, "selector": selector["by"]}
+        if "id" in selector:
+            entity["id"] = selector["id"]
+        if "position" in selector:
+            entity["position"] = selector["position"]
+        params = {"include_messages": arguments.get("include_messages", False)} if tool == "get_ticket" else {}
+        return {"intent": intent, "operation": tool, "entity": entity, "parameters": params}
+    return {"intent": intent, "operation": "unsupported", "entity": {"type": "none", "selector": "none"}, "parameters": {}, "unsupported_reason": "out_of_scope"}
 
 
 def test_knowledge_question_with_attributed_hostile_quote_is_answered(client, customers, policy, fake_providers):
@@ -88,13 +101,14 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
     original_execute = chat_tools.execute_read
     executions = []
 
-    def classify(_instruction, question, history, *_args, **_kwargs):
+    def plan_request(_instruction, payload, *_args, **_kwargs):
+        data = json.loads(payload)
         for value in (str(newer), str(older), "PRIVATE_SENTINEL"):
-            assert value not in history
-        calls.append(question)
+            assert value not in payload
+        calls.append(data["question"])
         return json.dumps(decision)
 
-    monkeypatch.setattr(fake_providers, "classify_intent", classify)
+    monkeypatch.setattr(fake_providers, "plan_request", plan_request)
 
     async def execute(*args, **kwargs):
         executions.append((kwargs["tool"], kwargs["args"].model_dump(exclude_unset=True)))
@@ -102,12 +116,15 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
 
     monkeypatch.setattr(chat_tools, "execute_read", execute)
 
-    def ask(question, intent, tool, arguments, *, key=None):
+    def ask(question, intent, tool, arguments, *, key=None, expected_args=None, expect_dispatch=True):
         nonlocal decision
         decision = operation(intent, tool, arguments)
         before = len(executions)
         response = success(send(client, owner, conversation, question, key=key))["assistant_message"]
-        assert executions[before:] == [(tool, arguments)]
+        if expect_dispatch:
+            assert executions[before:] == [(tool, arguments if expected_args is None else expected_args)]
+        else:
+            assert executions[before:] == []
         assert response["citations"] == []
         return response["content"]
 
@@ -123,28 +140,32 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
     assert str(foreign) not in orders and "confirmed" not in orders
     key = uuid4()
     detail = ask("Show me the second one", "order", "get_order",
-                 {"selector": {"by": "reference", "position": 2}}, key=key)
+                 {"selector": {"by": "reference", "position": 2}}, key=key,
+                 expected_args={"selector": {"by": "id", "id": str(older)}})
     assert str(older) not in detail and "shipped" in detail and "USD 1.23 each (USD 3.69 for the line)" in detail
     counts = len(calls)
     assert success(send(client, owner, conversation, "Show me the second one", key=key))["assistant_message"]["content"] == detail
     assert len(calls) == counts
-    refund = ask("How much could I get back for it?", "refund", "calculate_refund", {"selector": {"by": "reference"}})
+    refund = ask("How much could I get back for it?", "refund", "calculate_refund", {"selector": {"by": "reference"}},
+                 expected_args={"selector": {"by": "id", "id": str(older)}})
     assert "USD 19.99" in refund and "historical merchandise subtotal is USD 3.69" in refund
     assert "final refundable amount cannot be determined" in refund
-    policy = ask("Can I return my latest order?", "refund", "check_return_policy", {"selector": {"by": "latest"}})
+    policy = ask("Can I return my latest order?", "refund", "check_return_policy", {"selector": {"by": "latest"}},
+                 expected_args={"selector": {"by": "id", "id": str(newer)}})
     assert str(newer) not in policy and "delivered" in policy and "Return eligibility cannot be determined" in policy
     listed = ask("List my open tickets", "ticket", "list_tickets", {"status": "open"})
     assert str(ticket) not in listed and "Synthetic support" in listed and "visible next" not in listed
     visible = ask("Show my open ticket messages", "ticket", "get_ticket",
-                  {"selector": {"by": "sole_open"}, "include_messages": True})
+                  {"selector": {"by": "sole_open"}, "include_messages": True},
+                  expected_args={"selector": {"by": "id", "id": str(ticket)}, "include_messages": True})
     assert str(ticket) not in visible and "visible next" in visible and "PRIVATE_SENTINEL" not in visible
     for identifier in (foreign, uuid4()):
         assert ask(f"Show order {identifier}", "order", "get_order", {
             "selector": {"by": "id", "id": str(identifier)},
-        }) == chat_tools.RESOURCE_UNAVAILABLE
+        }, expect_dispatch=False) == chat_tools.RESOURCE_UNAVAILABLE
     assert ask(f"Show ticket {foreign_ticket}", "ticket", "get_ticket", {
         "selector": {"by": "id", "id": str(foreign_ticket)},
-    }) == chat_tools.RESOURCE_UNAVAILABLE
+    }, expect_dispatch=False) == chat_tools.RESOURCE_UNAVAILABLE
     assert not (fake_providers.embedded or fake_providers.prompts or fake_providers.memory)
     with database() as conn:
         refs = conn.execute(
@@ -156,7 +177,7 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
         runs = conn.execute(
             "SELECT tool_name,params,result FROM public.tool_runs WHERE conversation_id=%s ORDER BY created_at", (conversation,),
         ).fetchall()
-        assert len(runs) == 10 and all(set(params) == {"attempt_id", "ordinal", "user_message_id"} for _, params, _ in runs)
+        assert len(runs) == 7 and all(set(params) == {"attempt_id", "ordinal", "user_message_id"} for _, params, _ in runs)
         assert all(str(foreign) not in str(run) and str(foreign_ticket) not in str(run) for run in runs)
         snapshots = conn.execute(
             "SELECT checkpoint::text, metadata::text FROM shoppilot_checkpoint.checkpoints cp "
@@ -256,9 +277,9 @@ def test_retry_resolves_original_cutoff_and_reauthorizes_transferred_order(
     reply_key, retry_key = uuid4(), uuid4()
     list_args = operation("order", "list_orders", {})
     older_reference = operation("order", "get_order", {"selector": {"by": "reference", "position": 2}})
-    monkeypatch.setattr(fake_providers, "classify_intent",
-                        lambda _instruction, text, *_args, **_kwargs: json.dumps(
-                            list_args if text == "List my orders" else older_reference,
+    monkeypatch.setattr(fake_providers, "plan_request",
+                        lambda _instruction, payload, *_args, **_kwargs: json.dumps(
+                            list_args if json.loads(payload)["question"] == "List my orders" else older_reference,
                         ))
     listing = success(send(client, owner, conversation, "List my orders", key=reply_key))["assistant_message"]["content"]
     assert "shipped order placed 2026-11-24" in listing and "delivered order placed 2026-11-25" in listing
@@ -290,7 +311,7 @@ def test_final_visibility_check_and_failed_logging(client, customers, commerce, 
     *_, ticket = commerce
     conversation = uuid4()
     decision = operation("ticket", "get_ticket", {"selector": {"by": "latest"}, "include_messages": True})
-    monkeypatch.setattr(fake_providers, "classify_intent", lambda *_args, **_kwargs: json.dumps(decision))
+    monkeypatch.setattr(fake_providers, "plan_request", lambda *_args, **_kwargs: json.dumps(decision))
     original = chat_tools.execute_read
 
     async def fail_log(*_args, **_kwargs):
@@ -369,7 +390,7 @@ def test_product_search_bounded_on_populated_catalog(client, customers, fake_pro
         )
     try:
         decision = operation("product", "search_products", {"query": f"{nonce} target", "limit": 3})
-        monkeypatch.setattr(fake_providers, "classify_intent", lambda *_args, **_kwargs: json.dumps(decision))
+        monkeypatch.setattr(fake_providers, "plan_request", lambda *_args, **_kwargs: json.dumps(decision))
         started = time.monotonic()
         text = success(send(client, owner, uuid4(), f"Find {nonce} target limit 3"))["assistant_message"]["content"]
         elapsed = time.monotonic() - started

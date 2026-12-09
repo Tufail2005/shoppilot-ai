@@ -51,22 +51,23 @@ def test_same_send_summary_and_explicit_intent_change(
         seed_pairs(conn, owner.id, conversation, 11)
     calls = []
 
-    def classify(_instruction, question, raw_history, *_args, **_kwargs):
-        history = json.loads(raw_history)
-        assert "99 YEARS" not in raw_history
+    def plan_request(_instruction, payload, *_args, **_kwargs):
+        data = json.loads(payload)
+        question, history = data["question"], data["context"]
+        assert "99 YEARS" not in payload
         calls.append((question, history))
         if question == "Show me my orders.":
             assert history["stored_topics"] == ["return policy"]
-            return '{"intent":"order"}'
+            return '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}'
         if len(calls) == 1:
             assert "What is the return policy?" in history["older_questions"]
         else:
             assert "Show me my orders." in history["recent_questions"]
             assert history["stored_topics"] == ["return policy"]
-        return '{"intent":"knowledge"}'
+        return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
 
     fake_providers.quote = "30 calendar days"
-    monkeypatch.setattr(fake_providers, "classify_intent", classify)
+    monkeypatch.setattr(fake_providers, "plan_request", plan_request)
     first = success(send(client, owner, conversation, "What if it has been 35 days?"))
     assert first["assistant_message"]["citations"][0]["document_id"] == str(title_topic_policy[0])
     assert [operation for operation, _ in fake_providers.memory] == ["memory_summary", "memory_rewrite"]

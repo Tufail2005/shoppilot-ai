@@ -152,8 +152,8 @@ structured_planner (1 LLM call -> RequestPlan, 8s cap, 1 attempt)
 
 ## 7. Unified Structured Request Planner
 
-### Planner Output Contract (`RequestPlan`)
-The planner outputs strict JSON (`ConfigDict(strict=True, extra="forbid", frozen=True)`) validated by Pydantic:
+### Planner Output Contract (`RequestPlan` — `services/api/app/schemas/request_plan.py`)
+The planner outputs strict JSON (`StrictToolModel`: `ConfigDict(strict=True, extra="forbid", frozen=True, allow_inf_nan=False)`) validated by `RequestPlan`:
 
 ```json
 {
@@ -174,9 +174,25 @@ The planner outputs strict JSON (`ConfigDict(strict=True, extra="forbid", frozen
 }
 ```
 
-- **Supported `intent` values:** `"knowledge" | "product" | "order" | "ticket" | "refund" | "payment" | "purchase" | "chitchat" | "clarify" | "unsupported"`.
-- **Supported `operation` values:** Closed enum matching `chat_tools.Tool` plus `"rag_query"`, `"chitchat"`, `"clarify"`, `"unsupported"`.
-- **`entity.selector`:** `"id" | "latest" | "sole_open" | "active" | "reference" | "none"`.
+- **Fields & Types:**
+  - `intent: PlanIntent` (`"knowledge" | "product" | "order" | "ticket" | "refund" | "payment" | "purchase" | "chitchat" | "clarify" | "unsupported"`)
+  - `operation: PlanOperation` (closed allowlist: executable reads `search_products`, `list_orders`, `get_order`, `list_tickets`, `get_ticket`, `check_return_policy`, `calculate_refund`; control/RAG `rag_query`, `chitchat`, `clarify`, `unsupported`; inactive/future `create_ticket`, `get_refund_status`, `cancel_order`, `initiate_return`, `simulate_payment`, `prepare_order`)
+  - `entity: EntityTarget` (`type: EntityType`, `selector: EntitySelector`, `id: CanonicalUUID | None`, `position: Position | None`)
+  - `requested_fields: list[RequestedField]` (max 10 closed attribute names)
+  - `parameters: PlanParameters` (strict per-operation model: `ProductSearch`, `OrderList`, `TicketList`, `TicketLookupParams`, `CreateTicketParams`, `CancelOrderParams`, `InitiateReturnParams`, `PrepareOrderParams`, or `EmptyParameters`)
+  - `missing_fields: list[MissingField]` (max 5), `ambiguity_reason: AmbiguityReason | None`, `unsupported_reason: UnsupportedReason | None`, `follow_up_to_previous: bool`
+- **Intent / Operation Matrix (`OPERATION_CONTRACTS`):**
+  - `product` → `search_products` (`ProductSearch`), `rag_query` (`EmptyParameters`)
+  - `knowledge` → `rag_query` (`EmptyParameters`, `entity.type="none"`)
+  - `order` → `list_orders` (`OrderList`), `get_order` (`EmptyParameters`), inactive `cancel_order` (`CancelOrderParams`)
+  - `ticket` → `list_tickets` (`TicketList`), `get_ticket` (`TicketLookupParams`), inactive `create_ticket` (`CreateTicketParams`)
+  - `refund` → `check_return_policy` (`EmptyParameters`), `calculate_refund` (`EmptyParameters`), inactive `get_refund_status` / `initiate_return` (`InitiateReturnParams`)
+  - `payment` → inactive `simulate_payment`; `purchase` → inactive `prepare_order` (`PrepareOrderParams`)
+  - `chitchat` → `chitchat`; `clarify` (or domain intent with `missing_fields`/`ambiguity_reason`) → `clarify`; `unsupported` (or domain intent with `unsupported_reason`) → `unsupported`
+- **Entity Selector Semantics (`EntityTarget`):** `id` requires `type != "none"`, `CanonicalUUID`, `position=None`; `reference` requires `type != "none"`, `id=None`, optional `position (1..10)`; `sole_open` requires `type == "ticket"`, `id=None`, `position=None`; `latest`/`active` require `type != "none"`, `id=None`, `position=None`; `none` forbids `id`/`position` (and `type="none"` requires `selector="none"`).
+- **Clarification & Unsupported:** `clarify` requires `missing_fields` or `ambiguity_reason` (and forbids `unsupported_reason`); `unsupported` requires `unsupported_reason` (and forbids `missing_fields`/`ambiguity_reason`); all other operations forbid all three.
+- **Reused Contracts:** `StrictToolModel`, `CanonicalUUID`, `Position`, `ProductSearch`, `OrderList`, `TicketList`, `OrderLookup`, `TicketLookup`, `ByID`, `Latest`, `SoleOpen`, `Reference`, `search_term` (`chat_tools.py`), and `validate_ticket_text` (`tickets.py`).
+- **Trust Boundaries & Next Steps (`T-21.2` / `T-21.3`):** `RequestPlan` is untrusted; it carries no `customer_id`, `role`, prices, totals, or approvals, and `EXECUTABLE_CHAT_OPERATIONS` keeps all future mutations inactive. `T-21.2` will wire `RequestPlan` into the single-call `structured_planner`; `T-21.3` will validate `EXECUTABLE_CHAT_OPERATIONS`, `chat_tools.REGISTRY`, `AICapability`, UUID grounding, and DB ownership (`require_order`, `require_ticket`).
 - **Multi-part requests:** Bounded to at most 2 compatible read/info sub-plans (or explicit clarification if mixing mutation + unrelated query) so execution stays bounded and deterministic.
 
 ### Why Removing the Regex Veto Preserves Security (No F-001 Recreation)

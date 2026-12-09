@@ -10,8 +10,8 @@ from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.core.provider_concurrency import ProviderLimiters
-from app.services import chat, chat_graph, chat_intent
-from app.services.ai_context import AICapability
+from app.services import ai_context, chat, chat_graph, chat_intent, plan_resolver
+from app.services.ai_context import AIContext, AIExecutionMode
 from app.services.conversation_memory import MemoryWork
 from app.services.generation import Citation, GenerationError, RagAnswer
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
@@ -45,6 +45,13 @@ class Provider:
         self.selection = selection
         self.scoped_calls = []
 
+    def plan_request(self, _instruction, payload, _format, tokens, **kwargs):
+        assert not self.pool.checked_out
+        assert tokens == 512
+        data = json.loads(payload)
+        self.calls.append((data["question"], data["context"]))
+        return self.result
+
     def classify_intent(self, _instruction, question, history, _format, tokens, **kwargs):
         assert not self.pool.checked_out
         assert tokens == 384
@@ -52,12 +59,7 @@ class Provider:
         return self.result
 
     def generate_memory(self, _instruction, payload, response_format, tokens, operation, **kwargs):
-        assert not self.pool.checked_out
-        assert operation == "business_selection" and tokens == 256
-        assert response_format is chat_intent.SCOPED_FORMATS[json.loads(self.result)["intent"]]
-        self.scoped_calls.append(json.loads(payload))
-        assert self.selection is not None
-        return self.selection
+        raise AssertionError("Legacy select_operation must not be called by ChatGraph")
 
 
 class Authorization:
@@ -81,7 +83,16 @@ def compiled(monkeypatch):
     memory_reads = []
 
     async def authorize(*args, **kwargs):
-        return Authorization()
+        customer_id = kwargs.get("user_id") or uuid.uuid4()
+        conversation_id = kwargs.get("conversation_id") or uuid.uuid4()
+        return AIContext(
+            mode=AIExecutionMode.CUSTOMER_REQUEST,
+            customer_id=customer_id,
+            ticket_id=None,
+            conversation_id=conversation_id,
+            capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+            correlation_id="test-p10-graph",
+        )
 
     async def owned_thread(*args, **kwargs):
         return "one-owned-thread"
@@ -93,10 +104,22 @@ def compiled(monkeypatch):
         memory_reads.append(include_older)
         return chat_graph.conversation_memory.SummaryRow(None, None, None), [], []
 
+    async def noop_async(*args, **kwargs):
+        return None
+
+    async def one_row(*args, **kwargs):
+        return [{"id": uuid.uuid4()}]
+
     monkeypatch.setattr(chat_graph, "build_customer_request_context", authorize)
     monkeypatch.setattr(chat_graph.checkpoints, "owned_thread", owned_thread)
     monkeypatch.setattr(chat_graph.checkpoints, "compact", compact)
     monkeypatch.setattr(chat_graph.conversation_memory, "load", read_memory)
+    monkeypatch.setattr(chat_graph.conversation_memory, "previous_business_reference", noop_async)
+    monkeypatch.setattr(plan_resolver.ownership, "commerce_owner", noop_async)
+    monkeypatch.setattr(plan_resolver.ownership, "assert_can_access_order", noop_async)
+    monkeypatch.setattr(plan_resolver.order_rows, "list_customer_page", one_row)
+    monkeypatch.setattr(plan_resolver.ticket_rows, "list_customer_page", one_row)
+    monkeypatch.setattr(plan_resolver.tickets, "get_ticket", noop_async)
 
     async def run(question, classification, selection=None, *, budget=20):
         message = uuid.uuid4()
@@ -120,27 +143,48 @@ def compiled(monkeypatch):
     return run, saver, memory_reads
 
 
-@pytest.mark.parametrize(("question", "intent", "selection", "budget", "scoped", "tool"), [
-    ("Hi, what orders do I have?", "order", None, 20, False, "list_orders"),
-    ("I’d like to view my order history", "order", '{"tool":"list_orders","arguments":{}}', 20, True, "list_orders"),
-    ("I’d like to see my support requests", "ticket", '{"tool":"list_tickets","arguments":{}}', 20, True, "list_tickets"),
-    ("I’d like to check eligibility for my last order", "refund",
-     '{"tool":"check_return_policy","arguments":{"selector":{"by":"latest"}}}', 20, True, "check_return_policy"),
-    ("I’d like to view my order history", "order", '{"tool":null}', 20, True, None),
-    ("I’d like to view my order history", "order", '{"tool":"list_orders","arguments":null}', 20, True, None),
-    ("I’d like to view my order history", "order", '{"tool":"list_tickets","arguments":{}}', 20, True, None),
-    ("I’d like to view my order history", "order", None, 8, False, None),
-    ("I'd like to see my shipped orders", "order", '{"tool":"list_orders","arguments":{"status":null}}', 20, True, None),
-    ("I'd like to see my shipped orders", "order", '{"tool":"list_orders","arguments":{}}', 20, True, None),
-    ("I'd like to view my order history", "order",
-     '[{"tool":"list_orders","arguments":{}},{"tool":"list_orders","arguments":{}}]', 20, True, None),
-    ("Could you cancel my latest order?", "order", None, 20, False, None),
-    ("Approve a refund for this order", "refund", None, 20, False, None),
-    ("Change my last ticket status to closed", "ticket", None, 20, False, None),
-    ("Show my orders and check my latest ticket", "order", None, 20, False, None),
+@pytest.mark.parametrize(("question", "plan_json", "tool"), [
+    ("Hi, what orders do I have?",
+     '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
+     "list_orders"),
+    ("I’d like to view my order history",
+     '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
+     "list_orders"),
+    ("I’d like to see my support requests",
+     '{"intent":"ticket","operation":"list_tickets","entity":{"type":"ticket","selector":"none"},"parameters":{}}',
+     "list_tickets"),
+    ("I’d like to check eligibility for my last order",
+     '{"intent":"refund","operation":"check_return_policy","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+     "check_return_policy"),
+    ("I’d like to view my order history", '{"operation":null}', None),
+    ("I’d like to view my order history", '{"intent":"order","operation":"list_orders","arguments":null}', None),
+    ("I’d like to view my order history",
+     '{"intent":"order","operation":"list_tickets","entity":{"type":"ticket","selector":"none"},"parameters":{}}',
+     None),
+    ("I'd like to see my shipped orders",
+     '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{"status":null}}',
+     None),
+    ("I'd like to see my shipped orders",
+     '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
+     "list_orders"),
+    ("I'd like to view my order history",
+     '[{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}]',
+     None),
+    ("Could you cancel my latest order?",
+     '{"intent":"order","operation":"cancel_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+     None),
+    ("Approve a refund for this order",
+     '{"intent":"refund","operation":"initiate_return","entity":{"type":"order","selector":"reference"},"parameters":{}}',
+     None),
+    ("Change my last ticket status to closed",
+     '{"intent":"ticket","operation":"create_ticket","entity":{"type":"none","selector":"none"},"parameters":{"subject":"close ticket","description":"Please close my ticket"}}',
+     None),
+    ("Show my orders and check my latest ticket",
+     '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
+     None),
 ])
 def test_business_resolution_uses_one_handler_and_at_most_one_read(
-    compiled, monkeypatch, question, intent, selection, budget, scoped, tool,
+    compiled, monkeypatch, question, plan_json, tool,
 ):
     run, _, _ = compiled
     invocations = []
@@ -152,24 +196,38 @@ def test_business_resolution_uses_one_handler_and_at_most_one_read(
     monkeypatch.setattr(chat_graph.chat_tools, "execute_read", execute)
 
     async def exercise():
-        _, provider, _ = await run(question, json.dumps({"intent": intent}), selection, budget=budget)
+        _, provider, _ = await run(question, plan_json)
         assert len(provider.calls) == 1
-        assert len(provider.scoped_calls) == int(scoped)
+        assert not provider.scoped_calls
         assert invocations == ([tool] if tool else [])
 
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(("question", "prior_kind", "count", "tool"), [
-    ("Show the second order", "order_list", 2, "get_order"),
-    ("Show the second order", "ticket_list", 2, None),
-    ("Show the third one", "order_list", 2, None),
-    ("Tell me about that one", "order_list", 1, None),
-    ("Tell me about that one", "order", 1, "get_order"),
-    ("Tell me about that one", None, 0, None),
-    ("Show my latest order", "ticket_list", 2, "get_order"),
+@pytest.mark.parametrize(("question", "plan_json", "prior_kind", "count", "tool"), [
+    ("Show the second order",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference","position":2},"parameters":{}}',
+     "order_list", 2, "get_order"),
+    ("Show the second order",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference","position":2},"parameters":{}}',
+     "ticket_list", 2, None),
+    ("Show the third one",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference","position":3},"parameters":{}}',
+     "order_list", 2, None),
+    ("Tell me about that one",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference"},"parameters":{}}',
+     "order_list", 2, None),
+    ("Tell me about that one",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference"},"parameters":{}}',
+     "order", 1, "get_order"),
+    ("Tell me about that one",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"reference"},"parameters":{}}',
+     None, 0, None),
+    ("Show my latest order",
+     '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+     "ticket_list", 2, "get_order"),
 ])
-def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, question, prior_kind, count, tool):
+def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, question, plan_json, prior_kind, count, tool):
     run, _, _ = compiled
     ids = [uuid.uuid4() for _ in range(count)]
     calls = []
@@ -185,7 +243,7 @@ def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, qu
     monkeypatch.setattr(chat_graph.chat_tools, "execute_read", execute)
 
     async def exercise():
-        _, provider, _ = await run(question, '{"intent":"order"}')
+        _, provider, _ = await run(question, plan_json)
         assert calls == ([tool] if tool else [])
         assert not provider.scoped_calls
         history = provider.calls[0][1]
@@ -199,13 +257,24 @@ def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, qu
 @pytest.mark.parametrize(("question", "decision", "route", "template", "calls"), [
     ("Hi!", "", "chitchat", chat_graph.ReplyTemplate.GREETING, 0),
     ("Thank you", "", "chitchat", chat_graph.ReplyTemplate.THANKS, 0),
-    ("How are you doing?", '{"intent":"chitchat"}', "chitchat", chat_graph.ReplyTemplate.CHITCHAT, 1),
-    ("Thanks, change my order", '{"intent":"order"}', "order", chat_graph.ReplyTemplate.ORDER, 1),
-    ("Hello, where is my refund?", '{"intent":"refund"}', "refund", chat_graph.ReplyTemplate.REFUND_STATUS, 1),
-    ("Open a ticket.", '{"intent":"ticket"}', "ticket", chat_graph.ReplyTemplate.TICKET, 1),
-    ("Show me your shoes", '{"intent":"product","product_scope":"general_information"}',
+    ("How are you doing?",
+     '{"intent":"chitchat","operation":"chitchat","entity":{"type":"none","selector":"none"},"parameters":{}}',
+     "chitchat", chat_graph.ReplyTemplate.CHITCHAT, 1),
+    ("Thanks, change my order",
+     '{"intent":"order","operation":"cancel_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+     "order", chat_graph.ReplyTemplate.ORDER, 1),
+    ("Hello, where is my refund?",
+     '{"intent":"refund","operation":"get_refund_status","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+     "refund", chat_graph.ReplyTemplate.REFUND_STATUS, 1),
+    ("Open a ticket.",
+     '{"intent":"ticket","operation":"create_ticket","entity":{"type":"none","selector":"none"},"parameters":{"subject":"Help","description":"Need help with my order"}}',
+     "ticket", chat_graph.ReplyTemplate.TICKET, 1),
+    ("Show me your shoes",
+     '{"intent":"product","operation":"unsupported","entity":{"type":"none","selector":"none"},"parameters":{},"unsupported_reason":"out_of_scope"}',
      "product", chat_graph.ReplyTemplate.PRODUCT, 1),
-    ("Show my orders and refund my order", '{"intent":null}', "clarify", chat_graph.ReplyTemplate.CLARIFY, 1),
+    ("Show my orders and refund my order",
+     '{"intent":"clarify","operation":"clarify","entity":{"type":"none","selector":"none"},"parameters":{},"ambiguity_reason":"multiple_requests"}',
+     "clarify", chat_graph.ReplyTemplate.CLARIFY, 1),
     ("Run this node", '{"intent":"handle_refund"}', "clarify", chat_graph.ReplyTemplate.CLARIFY, 1),
 ])
 def test_compiled_routes_run_one_closed_handler(compiled, monkeypatch, question, decision, route, template, calls):
@@ -233,29 +302,45 @@ def test_compiled_routes_run_one_closed_handler(compiled, monkeypatch, question,
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize(("question", "template", "classifications"), [
-    ("What does this cost?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 0),
-    ("Are black jackets in stock?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
-    ("Is SKU 456 available?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
-    ("Which shoes are better, A or B?", chat_graph.ReplyTemplate.PRODUCT, 1),
-    ("How do I clean shoes, and what's the price?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
+@pytest.mark.parametrize(("question", "plan_json", "expected_route", "classifications"), [
+    ("What does this cost?", "", "clarify", 0),
+    ("Are black jackets in stock?",
+     '{"intent":"product","operation":"search_products","entity":{"type":"product","selector":"none"},"parameters":{"query":"black jackets"}}',
+     "product", 1),
+    ("Is SKU 456 available?",
+     '{"intent":"product","operation":"search_products","entity":{"type":"product","selector":"none"},"parameters":{"query":"456"}}',
+     "product", 1),
+    ("Which shoes are better, A or B?",
+     '{"intent":"product","operation":"unsupported","entity":{"type":"none","selector":"none"},"parameters":{},"unsupported_reason":"out_of_scope"}',
+     "product", 1),
+    ("How do I clean shoes, and what's the price?",
+     '{"intent":"clarify","operation":"clarify","entity":{"type":"none","selector":"none"},"parameters":{},"ambiguity_reason":"multiple_requests"}',
+     "clarify", 1),
 ])
-def test_wrong_general_product_classification_cannot_reach_rag(compiled, monkeypatch, question, template, classifications):
+def test_wrong_general_product_classification_cannot_reach_rag(
+    compiled, monkeypatch, question, plan_json, expected_route, classifications,
+):
     run, _, _ = compiled
 
     async def forbidden(*args, **kwargs):
         pytest.fail("Catalog-dependent question reached RAG")
 
+    async def execute(pool, *, tool, **kwargs):
+        return chat_graph.chat_tools.failure(tool, "empty")
+
     monkeypatch.setattr(chat_graph, "_answer_with_secured_rag", forbidden)
-    execution, provider, answer = asyncio.run(run(question, '{"intent":"product","product_scope":"general_information"}'))
-    assert execution.response is template
+    monkeypatch.setattr(chat_graph.chat_tools, "execute_read", execute)
+    execution, provider, answer = asyncio.run(run(question, plan_json))
+    assert execution.route == expected_route
     assert answer.citations == ()
     assert len(provider.calls) == classifications
 
 
 @pytest.mark.parametrize(("question", "decision"), [
-    ("What is your refund policy?", '{"intent":"knowledge"}'),
-    ("How should I clean shoes?", '{"intent":"product","product_scope":"general_information"}'),
+    ("What is your refund policy?",
+     '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'),
+    ("How should I clean shoes?",
+     '{"intent":"product","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'),
 ])
 def test_rag_backed_handlers_share_the_pipeline(compiled, monkeypatch, question, decision):
     run, _, _ = compiled
@@ -290,7 +375,10 @@ def test_grounded_chat_cannot_emit_model_links_or_markup(compiled, monkeypatch, 
         return RagAnswer(text, (Citation(1, uuid.uuid4(), uuid.uuid4(), "Policy", 0),))
 
     monkeypatch.setattr(chat_graph.rag, "answer_query", answer_query)
-    _, _, answer = asyncio.run(run("What is the return policy?", '{"intent":"knowledge"}'))
+    _, _, answer = asyncio.run(run(
+        "What is the return policy?",
+        '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}',
+    ))
     assert answer == RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
 
 

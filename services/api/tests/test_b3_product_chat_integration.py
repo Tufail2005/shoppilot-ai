@@ -52,18 +52,26 @@ class _AdversarialKnowledgeClassifierProvider:
         self.generations: list[str] = []
         self.syntheses: list[dict] = []
 
-    def classify_intent(self, _instruction, question, history, _format, _tokens, **kwargs):
-        self.classifications.append((question, json.loads(history)))
+    def plan_request(self, _instruction, payload, _format, _tokens, **kwargs):
+        data = json.loads(payload)
+        question, history = data["question"], data["context"]
+        self.classifications.append((question, history))
         if "return policy" in question.casefold():
-            return '{"intent":"knowledge"}'
+            return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
         if question == "Show me my orders.":
-            return '{"intent":"order"}'
+            return '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}'
         if question.startswith("What is the price of "):
             return json.dumps({
-                "intent": "product", "product_scope": "catalog", "tool": "search_products",
-                "arguments": {"query": question.removeprefix("What is the price of ").rstrip("?")},
+                "intent": "product",
+                "operation": "search_products",
+                "entity": {"type": "product", "selector": "none"},
+                "parameters": {"query": question.removeprefix("What is the price of ").rstrip("?")},
             })
-        return json.dumps({"intent": self.classifier_intent})
+        if self.classifier_intent is None:
+            return '{"intent":"clarify","operation":"clarify","entity":{"type":"none","selector":"none"},"parameters":{},"ambiguity_reason":"unclear_intent"}'
+        if self.classifier_intent == "knowledge":
+            return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
+        return json.dumps({"intent": self.classifier_intent, "operation": "unsupported", "entity": {"type": "none", "selector": "none"}, "parameters": {}, "unsupported_reason": "out_of_scope"})
 
     def synthesize_response(self, _instruction, payload, *_args, **_kwargs):
         data = json.loads(payload)
@@ -258,14 +266,18 @@ def test_catalog_targets_and_order_context_through_sse(disposable_chat_env, clie
     assert reply["content"] == PRODUCT_CLARIFICATION
     reply = _send(client, headers, conv_id, "What is its price?", explicit["id"])
     assert reply["content"] == f"The price of {explicit['name']} is ₹29.95."
-    original = provider.classify_intent
-    provider.classify_intent = lambda instruction, question, *args, **kwargs: original(
-        instruction, f"What is the price of {selected['name']}?", *args, **kwargs,
+    original = provider.plan_request
+    provider.plan_request = lambda instruction, payload, *args, **kwargs: original(
+        instruction,
+        json.dumps({"question": f"What is the price of {selected['name']}?", "context": json.loads(payload)["context"]}),
+        *args,
+        **kwargs,
     )
+    from app.services import chat_tools
     reply = _send(client, headers, conv_id, "Is the unknown model in stock?", explicit["id"])
-    assert reply["content"] == PRODUCT_CLARIFICATION
+    assert reply["content"] == chat_tools._FAILURE_TEXT["invalid_input"]
 
     assert _tool_runs_for_conversation(conv_id) == [
-        ("list_orders", "empty"), *[("search_products", "ok")] * 5, ("search_products", "invalid_input"),
+        ("list_orders", "empty"), *[("search_products", "ok")] * 5,
     ]
     assert len(provider.syntheses) == 5

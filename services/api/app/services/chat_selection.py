@@ -14,8 +14,10 @@ _POLITE = r"(?:(?:can|could|would|will) (?:you|i) )?(?:please )?"
 _INDIRECT = r"(?:(?:i'd like to|i would like to|i need to|help me) )?"
 _UUID = schema.UUID_PATTERN
 _MIXED = re.compile(
-    r"\b(?:and|then|also|or)\s+(?:(?:then|also|please)\s+)*(?:show|list|view|find|check|tell|calculate|"
+    r"\b(?:and|then|also|or)\s+(?:(?:then|also|please)\s+)*(?:list|find|calculate|"
     r"open|create|cancel|return|refund|close|update|track)\b"
+    r"|\b(?:then|also|or)\s+(?:(?:then|also|please)\s+)*(?:show|view|check|tell)\b"
+    r"|\band\s+(?:show|view|check|tell)\b(?!\s+(?:me\s+)?(?:(?:its|their)\b|the\s+(?:status|price|prices|total|amount|details?|messages?|replies|stock|availability)\b|(?:if|whether)\s+it\b|what\s+(?:it|they)\b))"
     r"|\b(?:orders?|tickets?|purchases|support requests?)\s+(?:and|or)\s+(?:my |the )?(?:orders?|tickets?|refunds?)\b"
     r"|\?\s+\S"
 )

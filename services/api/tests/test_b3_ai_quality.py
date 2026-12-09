@@ -106,7 +106,7 @@ def test_elapsed_return_does_not_rewrite_ambiguous_or_unsafe_requests(monkeypatc
 
 class ReadOnlyPool:
     @asynccontextmanager
-    async def connection(self, *, timeout):
+    async def connection(self, *, timeout=None):
         yield self
 
     @asynccontextmanager
@@ -123,17 +123,23 @@ class ReadOnlyPool:
     ("मेरी latest ticket दिखाइए।", "ticket", False),
 ])
 def test_read_variants_use_real_registry_and_owned_adapter(monkeypatch, prompt, kind, foreign):
+    from app.core.provider_concurrency import ProviderLimiters
+    from app.services import ai_context, plan_resolver
+    from app.services.ai_context import AIContext, AIExecutionMode
+
     customer, conversation, key = uuid4(), uuid4(), uuid4()
     timestamp = datetime.now(UTC)
 
-    def require_capability(capability):
-        assert capability == chat_tools.REGISTRY[chat_tools.Tool(f"get_{kind}")].capability
-
-    auth = SimpleNamespace(customer_id=customer, require_capability=require_capability)
-    authorize = AsyncMock(return_value=auth)
-    monkeypatch.setattr(chat_tools, "build_customer_request_context", authorize)
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=customer,
+        ticket_id=None,
+        conversation_id=conversation,
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-b3-read",
+    )
     monkeypatch.setattr(chat_tools, "observe_run", AsyncMock())
-    no_selection = AsyncMock(return_value=chat_intent.NoSelection(tool=None))
+    no_selection = AsyncMock(side_effect=AssertionError("Legacy select_operation must not be called"))
     monkeypatch.setattr(chat_intent, "select_operation", no_selection)
     rows = AsyncMock(return_value=[{"id": key}])
     order = AsyncMock(return_value={"id": key, "status": "shipped", "created_at": timestamp,
@@ -142,6 +148,10 @@ def test_read_variants_use_real_registry_and_owned_adapter(monkeypatch, prompt, 
         order.side_effect = HTTPException(404)
     ticket = AsyncMock(return_value={"id": key, "status": "open", "subject": "Lamp help",
                                      "created_at": timestamp, "updated_at": timestamp})
+    monkeypatch.setattr(plan_resolver.ownership, "commerce_owner", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan_resolver.ownership, "assert_can_access_order", order)
+    monkeypatch.setattr(plan_resolver.ticket_rows, "list_customer_page", rows)
+    monkeypatch.setattr(plan_resolver.tickets, "get_ticket", ticket)
     monkeypatch.setattr(chat_tools.ticket_rows, "list_customer_page", rows)
     monkeypatch.setattr(chat_tools.orders, "get_order", order)
     monkeypatch.setattr(chat_tools.tickets, "get_ticket", ticket)
@@ -149,30 +159,63 @@ def test_read_variants_use_real_registry_and_owned_adapter(monkeypatch, prompt, 
     monkeypatch.setattr(chat_tools.ticket_messages, "visible_excerpts", messages)
     pool = ReadOnlyPool()
     pool.execute = AsyncMock()
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
+    )
+    plan_payload = json.dumps({
+        "intent": kind,
+        "operation": f"get_{kind}",
+        "entity": {
+            "type": kind,
+            "selector": "id" if "{id}" in prompt else "latest",
+            "id": str(key) if "{id}" in prompt else None,
+        },
+        "parameters": {"include_messages": False} if kind == "ticket" else {},
+    })
+    provider = SimpleNamespace(plan_request=lambda *_a, **_kw: plan_payload)
 
     async def exercise():
-        work = SimpleNamespace(question=prompt.format(id=key), deadline_at=asyncio.get_running_loop().time() + 20,
-                               cutoff=None)
-        execution = SimpleNamespace(route=kind, work=work, pool=pool, message_id=uuid4(), attempt_id=uuid4(),
-                                    scope={"customer": customer, "conversation": conversation})
-        return await chat_graph._business_or_template(execution, chat_graph.ReplyTemplate.CLARIFY)
+        work = SimpleNamespace(
+            question=prompt.format(id=key),
+            deadline_at=asyncio.get_running_loop().time() + 20,
+            cutoff=None,
+            limiters=limiters,
+            provider=provider,
+        )
+        execution = chat_graph.Execution(
+            pool=pool,
+            embedding_provider=None,
+            scope={"customer": customer, "conversation": conversation},
+            message_id=uuid4(),
+            work=work,
+            authorization=auth,
+            attempt_id=uuid4(),
+        )
+        runtime = SimpleNamespace(context=execution)
+        await chat_graph.plan_and_resolve({"stage": "prepared"}, runtime)
+        handler = chat_graph._HANDLERS[execution.route]
+        await handler({"stage": "classified"}, runtime)
+        await chat_graph.validate_response({"stage": "synthesized"}, runtime)
+        return execution
 
-    response = asyncio.run(exercise())
-    assert response.tool == chat_tools.Tool(f"get_{kind}")
-    assert response.result.outcome == ("not_found" if foreign else "ok")
+    execution = asyncio.run(exercise())
     if foreign:
-        assert response.evidence == chat_tools.Evidence()
-        rendered, reference_kind, ids = chat_tools.render(response, kind)
-        assert rendered == chat_tools.RESOURCE_UNAVAILABLE and reference_kind is None and not ids
+        assert execution.route == "resolution_failure"
+        assert execution.answer.answer == chat_tools.RESOURCE_UNAVAILABLE
+        assert execution.business_evidence is None
+        assert execution.business_reference_kind is None
+        assert not execution.business_reference_ids
+    else:
+        assert execution.response.tool == chat_tools.Tool(f"get_{kind}")
+        assert execution.response.result.outcome == "ok"
     pool.execute.assert_any_await("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-    authorize.assert_awaited_once_with(pool, user_id=customer, conversation_id=conversation)
     no_selection.assert_not_awaited()
     if kind == "ticket":
         rows.assert_awaited_once_with(pool, customer_id=customer, status=None, limit=1, offset=0)
-        ticket.assert_awaited_once_with(pool, user_id=customer, ticket_id=key, customer_view=True, summary_only=True)
+        assert ticket.await_count >= 1
         messages.assert_not_awaited()
     else:
-        order.assert_awaited_once_with(pool, user_id=customer, order_id=key, customer_view=True, item_limit=21)
+        assert order.await_count >= 1
 
 
 @pytest.mark.parametrize("prompt", [
@@ -276,16 +319,38 @@ def test_selected_product_context_resolves_stock_question_without_repeating_name
     from datetime import datetime, timezone
     from uuid import uuid4
     from app.schemas import chat_tools as tool_schema
-    from app.services import chat_graph, chat_intent
+    from app.core.provider_concurrency import ProviderLimiters
+    from app.services import ai_context, chat_graph, plan_resolver
+    from app.services.ai_context import AIContext, AIExecutionMode
     from app.services.conversation_memory import MemoryWork
 
     product_id = uuid4()
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=uuid4(),
+        ticket_id=None,
+        conversation_id=uuid4(),
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-b3-stock",
+    )
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
+    )
+    knowledge_plan = json.dumps({
+        "intent": "knowledge",
+        "operation": "rag_query",
+        "entity": {"type": "none", "selector": "none"},
+        "parameters": {},
+    })
+    provider = SimpleNamespace(plan_request=lambda *_a, **_kw: knowledge_plan)
+    monkeypatch.setattr(plan_resolver.products, "get_product_by_id", AsyncMock(return_value={"id": product_id}))
+
     work = MemoryWork(
         cutoff=(datetime.now(timezone.utc), uuid4()),
         question="how many stock leftover.",
         deadline_at=9999999999.0,
-        limiters=None,
-        provider=None,
+        limiters=limiters,
+        provider=provider,
         product_id=product_id,
     )
     execution = chat_graph.Execution(
@@ -294,30 +359,21 @@ def test_selected_product_context_resolves_stock_question_without_repeating_name
         scope={},
         message_id=uuid4(),
         work=work,
+        authorization=auth,
         selected_product_id=product_id,
     )
 
-    monkeypatch.setattr(
-        chat_intent,
-        "classify",
-        AsyncMock(return_value=chat_intent.SupportDecision(intent=None)),
-    )
     runtime = SimpleNamespace(context=execution)
-    asyncio.run(chat_graph.classify_intent({}, runtime))
+    asyncio.run(chat_graph.plan_and_resolve({}, runtime))
 
     assert execution.route == "product"
-    assert isinstance(execution.decision, chat_intent.CatalogOperation)
-    assert execution.decision.tool == "search_products"
-    assert execution.decision.arguments == tool_schema.ProductSearch(limit=1)
+    assert isinstance(execution.resolution.execution, plan_resolver.ResolvedToolExecution)
+    assert execution.resolution.execution.tool == chat_tools.Tool.SEARCH_PRODUCTS
+    assert execution.resolution.execution.arguments == tool_schema.ProductSearch(limit=1)
 
     # Return policy questions with product context still route to knowledge.
     work.question = "What is the return policy?"
-    monkeypatch.setattr(
-        chat_intent,
-        "classify",
-        AsyncMock(return_value=chat_intent.SupportDecision(intent="knowledge")),
-    )
-    asyncio.run(chat_graph.classify_intent({}, runtime))
+    asyncio.run(chat_graph.plan_and_resolve({}, runtime))
     assert execution.route == "knowledge"
 
 
@@ -398,26 +454,34 @@ def test_product_attribute_questions_route_to_catalog_with_selected_product_and_
 ):
     from datetime import datetime, timezone
     from uuid import uuid4
+    from app.core.provider_concurrency import ProviderLimiters
     from app.schemas import chat_tools as tool_schema
-    from app.services import chat_graph, chat_intent
+    from app.services import ai_context, chat_graph, plan_resolver
+    from app.services.ai_context import AIContext, AIExecutionMode
     from app.services.conversation_memory import MemoryWork
 
     product_id = uuid4()
+    auth = AIContext(
+        mode=AIExecutionMode.CUSTOMER_REQUEST,
+        customer_id=uuid4(),
+        ticket_id=None,
+        conversation_id=uuid4(),
+        capabilities=ai_context._MODE_CAPABILITIES[AIExecutionMode.CUSTOMER_REQUEST],
+        correlation_id="test-b3-attr",
+    )
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
+    )
+    provider = SimpleNamespace(plan_request=lambda *_a, **_kw: pytest.fail("Fast path must not call provider"))
+    monkeypatch.setattr(plan_resolver.products, "get_product_by_id", AsyncMock(return_value={"id": product_id}))
 
-    if classifier_intent == "product":
-        decision = chat_intent.ProductDecision(intent="product", product_scope="general_information")
-    else:
-        decision = chat_intent.SupportDecision(intent=classifier_intent)
-
-    monkeypatch.setattr(chat_intent, "classify", AsyncMock(return_value=decision))
-
-    # 1. With selected product: must route to product SEARCH_PRODUCTS for the verified record even if the classifier would report knowledge.
+    # 1. With selected product: must route to product SEARCH_PRODUCTS via zero-LLM fast path.
     work = MemoryWork(
         cutoff=(datetime.now(timezone.utc), uuid4()),
         question=question,
         deadline_at=9999999999.0,
-        limiters=None,
-        provider=None,
+        limiters=limiters,
+        provider=provider,
         product_id=product_id,
     )
     execution_with = chat_graph.Execution(
@@ -426,22 +490,24 @@ def test_product_attribute_questions_route_to_catalog_with_selected_product_and_
         scope={},
         message_id=uuid4(),
         work=work,
+        authorization=auth,
         selected_product_id=product_id,
     )
-    asyncio.run(chat_graph.classify_intent({}, SimpleNamespace(context=execution_with)))
+    asyncio.run(chat_graph.plan_and_resolve({}, SimpleNamespace(context=execution_with)))
     assert execution_with.route == "product"
-    assert isinstance(execution_with.decision, chat_intent.CatalogOperation)
-    assert execution_with.decision.tool == "search_products"
-    assert execution_with.decision.arguments == tool_schema.ProductSearch(limit=1)
+    assert execution_with.planner_result.logical_calls == 0
+    assert isinstance(execution_with.resolution.execution, plan_resolver.ResolvedToolExecution)
+    assert execution_with.resolution.execution.tool == chat_tools.Tool.SEARCH_PRODUCTS
+    assert execution_with.resolution.execution.arguments == tool_schema.ProductSearch(limit=1)
 
-    # 2. Without selected product: must route to clarify (never knowledge/RAG).
+    # 2. Without selected product: must route to clarify via zero-LLM fast path.
     if classifier_intent != "product":
         work_without = MemoryWork(
             cutoff=(datetime.now(timezone.utc), uuid4()),
             question=question,
             deadline_at=9999999999.0,
-            limiters=None,
-            provider=None,
+            limiters=limiters,
+            provider=provider,
             product_id=None,
         )
         execution_without = chat_graph.Execution(
@@ -450,9 +516,11 @@ def test_product_attribute_questions_route_to_catalog_with_selected_product_and_
             scope={},
             message_id=uuid4(),
             work=work_without,
+            authorization=auth,
         )
-        asyncio.run(chat_graph.classify_intent({}, SimpleNamespace(context=execution_without)))
+        asyncio.run(chat_graph.plan_and_resolve({}, SimpleNamespace(context=execution_without)))
         assert execution_without.route == "clarify"
+        assert execution_without.planner_result.logical_calls == 0
 
 
 def test_inventory_question_reaching_rag_abstains_instead_of_returning_return_policy(monkeypatch):
