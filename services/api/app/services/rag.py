@@ -249,6 +249,11 @@ class LazyGenerationProvider:
             self._provider = create_gemini_generation_provider()
         return self._provider.classify_intent(*args, **kwargs)
 
+    def synthesize_response(self, *args, **kwargs) -> str:
+        if self._provider is None:
+            self._provider = create_gemini_generation_provider()
+        return self._provider.synthesize_response(*args, **kwargs)
+
 
 class LazyQueryEmbeddingProvider:
     """Defer Gemini client configuration until the query passes admission."""

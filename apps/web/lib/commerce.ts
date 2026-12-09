@@ -8,6 +8,7 @@ export type OrderSummary = {
   customer_id: string;
   status: string;
   total: string;
+  currency?: string;
   created_at: string;
   item_summary?: { line_count: number; first_product_name: string | null };
   customer_label?: { display_name: string | null };

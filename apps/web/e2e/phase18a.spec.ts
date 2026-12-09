@@ -84,10 +84,16 @@ test("renders and exercises all Phase 18A routes with disposable data", async ({
     ]) await capturePage(shopper, name, route);
     await shopper.setViewportSize({ width: 390, height: 844 });
     const navigation = shopper.getByRole("button", { name: "Open navigation" });
+    await expect(navigation).toHaveAttribute("aria-expanded", "false");
     await navigation.click();
+    await expect(navigation).toHaveAttribute("aria-expanded", "true");
+    await expect(shopper.getByRole("dialog", { name: "Customer workspace" })).toHaveAttribute(
+      "id", (await navigation.getAttribute("aria-controls"))!,
+    );
     await expect(shopper.getByRole("navigation", { name: "Customer workspace" })).toBeVisible();
     if (directory) await shopper.screenshot({ path: join(directory, "state-customer-drawer-390.png") });
     await shopper.keyboard.press("Escape");
+    await expect(navigation).toHaveAttribute("aria-expanded", "false");
     await expect(navigation).toBeFocused();
     await navigation.click();
     await shopper.mouse.click(386, 40);

@@ -96,7 +96,7 @@ class Settings(BaseSettings):
     ingestion_provider_concurrency_wait_seconds: float = 20.0
     gemini_retry_max_attempts: int = 2
     gemini_retry_initial_delay_seconds: float = 0.25
-    gemini_retry_window_seconds: float = 3.0
+    gemini_retry_window_seconds: float = 7.5
 
     # Phase 6.11: database pool reliability. Every value is per process.
     # The statement timeout is a user-settable GUC; the least-privilege

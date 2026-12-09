@@ -107,6 +107,18 @@ async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
     return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
 
 
+async def count_customer_tickets(cursor: AsyncCursor, *, customer_id: uuid.UUID, status: str | None) -> int:
+    await cursor.execute(
+        """
+        SELECT COUNT(*) FROM public.tickets
+        WHERE customer_id = %s AND (%s::public.ticket_status IS NULL OR status = %s)
+        """,
+        (customer_id, status, status),
+    )
+    row = await cursor.fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 async def get_ticket_for_update(
     cursor: AsyncCursor,
     *,

@@ -1,0 +1,778 @@
+# ShopPilot AI — Consolidated Implementation Roadmap (Phases 19–30)
+
+**Document Status:** Stage 2 Consolidated Roadmap (Pending Review & Approval)  
+**Baseline Commit:** `10477ef` (`main`) + uncommitted Phase 18B & Shopping Cart / Order Creation changes  
+**Original Roadmap:** [docs/roadmap.md](roadmap.md) (preserved untouched until this replacement is approved)  
+**Supporting Specifications:**
+- [Product Decision Record](architecture/shoppilot-ai-product-decisions.md) (`PD-01`–`PD-08`)
+- [Implementation Traceability Matrix](audits/shoppilot-ai-implementation-traceability.md)
+- [Target Architecture Specification](architecture/shoppilot-ai-target-architecture.md)
+- [Business Workflows Specification](architecture/shoppilot-ai-business-workflows.md)
+
+---
+
+## 1. Project Objective
+
+Transform ShopPilot AI from a predominantly read-only conversational agent into a complete, demonstrable **AI-powered e-commerce customer support system** where the primary support agent is AI (with human administrators limited to approval, administration, fulfilment, inspection, and exceptional intervention):
+
+1. Understand natural-language customer requests and paraphrases reliably.
+2. Maintain conversation-specific structured entity context (`active_order`, `active_product`, `active_ticket`, `pending_confirmation`).
+3. Retrieve authorized business information and answer knowledge/policy questions with citations.
+4. Prepare authorized business operations, obtain bound customer confirmation, and execute deterministic commerce workflows (simulated payment, whole-order cancellation, whole-order returns, refund settlement, and inventory restoration).
+5. Create and autonomously process support tickets via the AI ticket worker, escalating exceptions (`> $50.00` refunds, disputes) to administrators and resuming safely after approval.
+6. Communicate verified, DB-backed outcomes accurately without hallucinated actions.
+
+---
+
+## 2. Current Verified Product State
+
+- **Git Baseline:** Branch `main`, HEAD `10477ef` (`feat(web): complete Phase 18A interactive frontend redesign`), dirty working tree containing uncommitted Phase 18B, `chat_synthesis.py`, `rag_policy.py`, Shopping Cart & Order Creation (`20261208100000_shopping_cart_and_order_creation.sql`), and `docs/audits/` + `docs/architecture/`.
+- **Database:** `32` `.sql` migrations in `supabase/migrations/`.
+- **Verified Baseline Tests (Stage 0 & Stage 1):**
+  - Frontend: `14` files, `108` Vitest tests passed; `npx tsc --noEmit` passed.
+  - Backend Offline Unit & Reliability: `395` passed (`5.94s`).
+  - Disposable-Stack Integration (independent processes): `165/165` passed across `test_phase_9_memory.py` (24), `test_phase_10_graph.py` (53), `test_phase_12_queue.py` (19), `test_phase_13_escalation_review.py` (28), `test_phase_13_human_decisions.py` (41), plus `71/71` in `test_cart_and_orders.py`, `test_b3_product_chat_integration.py`, and `test_admin_overview.py` (`2.4 ms` at `96k` jobs).
+- **Confirmed Gaps:** Shared-process `TestClient(app)` lifespan conflict (`72` failures in Stage 0 shared run); regex-veto rejections (`F-001`, `9/12` order paraphrases vetoed); redundant `synthesize_business_response` LLM call (`F-002`); missing payment/cancellation/return/refund-settlement/expiry workflows (`F-003`, `F-004`); disabled/read-only `ticket_worker` (`F-006`); unreachable `Tool.CREATE_TICKET` (`F-007`); unstructured conversation entity state (`F-012`); unmeasured live Gemini latency (`F-005`); unresolved historical 285s session-loss incident (`F-008`).
+
+---
+
+## 3. Completed Work Preserved from Existing Roadmap
+
+Do **not** redevelop or reset the following completed and accepted phases from [docs/roadmap.md](roadmap.md):
+- **Phases 1–6.13:** Foundation, DB/Seed (replay-safe), Auth/RBAC (`customer | admin`), RLS (`shoppilot_api`), Products/Orders/Tickets reads, KB PDF ingestion, Secured RAG (`K=5`, exact-quote citations), Backend Reliability (`BoundedExecutor`, pool timeouts, `RetryPolicy`), Ingestion Reliability.
+- **Phase 7:** Customer Chat (`conversations`, `messages`, SSE framing, `client_message_id` idempotency, `feedback`).
+- **Phase 8:** Customer Orders & Tickets UI (`/orders`, `/orders/[id]`, `/tickets`, `/tickets/[id]`, `/tickets/new`).
+- **Phase 9:** LangGraph `ChatSaver` checkpoints (`shoppilot_checkpoint`) & thread isolation.
+- **Phase 16:** Administrator Workspace (`/dashboard/*`, `admin_overview`, `admin_workspaces`, operator acceptance passed 2026-12-03).
+- **Phase 18A:** Reference-driven frontend redesign (manual acceptance passed 2026-12-07).
+
+---
+
+## 4. Existing Work Awaiting Acceptance
+
+- **Phases 10–14:** Agent Core, Tools, Multi-step Ticket Worker, HITL Escalations/Handoff, Guardrails — automated & focused live checks passed; developer manual acceptance remains pending.
+- **Phase 15:** Offline RAG & Agent evaluation (`run_evals.py`, `offline-app-v1.json`, `126` cases) — offline complete; live Gemini evaluation & 9 semantic reviews remain open.
+- **Phase 18B (Uncommitted):** Dependency remediation, auth-proxy 503 handling, SSE streaming fixes, `chat_synthesis.py`, `rag_policy.py` — automated checks passed; manual acceptance & container image-scan gate remain open.
+- **Shopping Cart & Order Creation (Uncommitted):** `20261208100000_shopping_cart_and_order_creation.sql`, `/cart`, `POST /orders` (`FOR UPDATE`, `PRICE_CHANGED`, `client_request_id`) — automated tests and `MA-1`–`MA-5` owner acceptance passed (completed in Phase 19).
+
+---
+
+## 5. Approved Product Decisions
+
+Formalized in [shoppilot-ai-product-decisions.md](architecture/shoppilot-ai-product-decisions.md):
+- **PD-01:** Retain existing 7 `order_status` values (`pending`, `confirmed`, `processing`, `shipped`, `delivered`, `cancelled`, `refunded`); no `packed` status.
+- **PD-02:** 30-minute pending-order expiration (`expires_at`), authoritative DB timestamps, idempotent stock restoration, dual-path lazy guard + periodic DB sweep (no Redis/Celery), historical backfill reconciliation.
+- **PD-03:** Customer/AI cancellation allowed only in `pending` and `confirmed`.
+- **PD-04:** Preserve inclusive USD 50.00 `auto_approval_limit` for historical USD refunds and approve inclusive **INR 500.00** (`₹500.00`) `auto_approval_limit` for future INR refunds; `> ₹500.00` (`> $50.00` USD) requires human approval; paid `confirmed` cancellation commits `cancelled` + stock restore immediately, then auto-settles (`<= threshold`) or awaits admin approval (`> threshold`).
+- **PD-09:** Catalogue products and new orders use `INR` (10× repriced once); historical `USD` orders and `USD` refund records/policies are preserved untouched.
+- **PD-05:** Whole-order cancellation and whole-order return/refund scope; partial-item workflows excluded.
+- **PD-06:** Simulated payment remains a customer-initiated UI operation (`/cart`, `/orders/[id]`); AI prepares/summarizes/guides and reads verified payment status only.
+- **PD-07:** Returned items require explicit admin inspection/disposition (`pending_inspection` → `restocked` | `damaged_discarded`); never auto-restock.
+- **PD-08:** 10-minute expiration for durable `pending_confirmations` bound to customer, conversation, operation, resource, validated params, state version, and `client_request_id`.
+
+---
+
+## 6. Target Architecture Summary
+
+Hybrid Architecture (Alternative D) on the existing Next.js → FastAPI → Supabase PostgreSQL + LangGraph + Gemini + `TicketWorker` stack:
+- **AI Pipeline:** Deterministic fast paths (0 LLM calls) + **1 structured planner call** (`RequestPlan`) + Pydantic `StrictToolModel` + `AIContext` + ownership checks. Retire `chat_selection` regex veto after equivalent safeguards are verified.
+- **3-Path Rendering:** Path A deterministic (0 LLM calls for single-reply reads & all mutation receipts/confirmations); Path B grounded multi-fact synthesis (`ResponseEvidence`); Path C secured public RAG.
+- **Structured State & Confirmations:** `AgentState` v3 (`active_topic`, `active_order_id`, `active_product_id`, `active_ticket_id`, `recent_entities`) in `shoppilot_checkpoint` + durable `public.pending_confirmations` in PostgreSQL.
+- **Shared Deterministic Services:** `orders`, `payments`, `cancellations`, `returns`, `refunds`, `tickets`, `escalations`, `confirmations` shared across Customer REST, AI Chat Tools, `TicketWorker`, and Admin REST.
+
+---
+
+## 7. Architectural Invariants
+
+1. LLM outputs (`RequestPlan`, synthesis) are untrusted proposals; `AIContext`, `ownership.py`, and RLS authorize all access.
+2. LLM never determines authoritative prices, payment outcomes, cancellation eligibility, or refund amounts/approvals.
+3. Mutations require durable `pending_confirmations` (in chat), `FOR UPDATE` state revalidation, `client_request_id` + SHA-256 fingerprint idempotency, and same-transaction `audit_logs`.
+4. `products.stock >= 0`; deduction and restoration occur at most once per order (`stock_restored_at IS NULL`).
+5. Total settled + reserved refunds never exceed `succeeded` `payments.amount`.
+6. Escalation approval (`escalations`) is distinct from financial settlement (`refund_decisions.settlement = 'settled'`).
+7. AI responses and ticket resolutions never claim unverified outcomes; `resolved` requires DB-backed evidence.
+8. `shoppilot_api` and `shoppilot_ticket_worker` retain least-privilege grants (scoped `SECURITY DEFINER` transition functions instead of unrestricted `UPDATE` on `orders`).
+
+---
+
+## 8. Remaining Implementation Phases (Phase Numbering Strategy)
+
+Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering conflicts, the remaining workstreams (WS-0 through WS-11) are numbered **Phases 19–30**, followed by existing **Phase 18C** (Production Deployment) after Gate 6:
+
+| Phase | Workstream | Title | Gate |
+|---|---|---|---|
+| **Phase 19** | WS-0 | Test Infrastructure Stabilization & Baseline Preservation — **Completed (2026-12-09)** | Gate 0 (Closed) |
+| **Phase 20** | WS-1 | Immediate AI Performance Correction (Path A Deterministic Rendering) | Gate 1 |
+| **Phase 21** | WS-2 | Structured Planner & AI Routing Architecture | Gate 1 |
+| **Phase 22** | WS-3 | Structured Conversation Context | Gate 1 |
+| **Phase 23** | WS-4 | Commerce Database & Lifecycle Foundation | Gate 2 |
+| **Phase 24** | WS-5 | Simulated Payment & Inventory Lifecycle | Gate 2 |
+| **Phase 25** | WS-6 | Cancellation, Returns & Refund Settlement | Gate 3 |
+| **Phase 26** | WS-7 | Durable Confirmations & AI Action Capabilities | Gate 4 |
+| **Phase 27** | WS-8 | Autonomous AI Ticket Resolution | Gate 5 |
+| **Phase 28** | WS-9 | Grounding, Capability Consistency & Reliability | Gate 6 |
+| **Phase 29** | WS-10 | Measured Performance Optimization | Gate 6 |
+| **Phase 30** | WS-11 | Complete Product Acceptance | Gate 6 |
+
+---
+
+## 9. Atomic Implementation Tasks
+
+### Phase 19 (WS-0) — Test Infrastructure Stabilization & Baseline Preservation (Completed 2026-12-09)
+
+- [x] **T-19.1 — Eliminate nested `TestClient(app)` lifespan conflicts in backend tests**
+  - **Priority:** P0 | **Status:** Completed (2026-12-09) | **Complexity:** Low
+  - **Objective:** Prevent mid-session `lifespan(app)` teardown from closing `app.state.db`, `checkpoint_pool`, `provider_limiters`, and `_auth_executor` during shared-process pytest runs.
+  - **Reason:** Stage 0 failed 72 tests due to `test_b3_product_chat_integration.py` calling `with TestClient(app) as client:` on the singleton `app`.
+  - **Findings:** Stage 1 Test-Lifecycle Finding (`test_b3_product_chat_integration.py#L188,227,250`).
+  - **Prerequisites:** None (First Task).
+  - **Existing Components:** `services/api/tests/conftest.py` (`session`-scoped `client` fixture).
+  - **Expected Source Areas:** `services/api/tests/test_b3_product_chat_integration.py`, `services/api/tests/conftest.py`.
+  - **Implementation Requirements:** Replace nested `with TestClient(app) as client:` blocks in `test_b3_product_chat_integration.py` with the shared `client` fixture from `conftest.py` (or a non-lifespan-closing `TestClient` pattern), and verify no other integration test closes the global `app` lifespan mid-session.
+  - **Out-of-Scope:** Application runtime code, migrations, `test_phase_7_chat_units.py` (uses local `FastAPI()`).
+  - **Security Requirements:** Preserve JWT verification (`get_current_user`) and DB pool lifecycle guarantees.
+  - **Test & Acceptance Criteria:** Running the 8 Stage 0 integration modules together in a single `Invoke-Phase610Tests.ps1 -Mode Targeted -Offline` process passes `236/236` (`0` `PoolClosed` / `503` failures).
+  - **Definition of Done:** Shared-process targeted suite green; `git diff` limited to test files; zero residue.
+  - **Verification Evidence:** Replaced the 3 nested `with TestClient(app) as client:` context managers in `services/api/tests/test_b3_product_chat_integration.py` with the session-scoped `client` fixture. Verified: `test_b3_product_chat_integration.py` (`57 passed in 51.73s`), 8-module shared-process `Invoke-Phase610Tests.ps1 -Mode Targeted -Offline` (`236 passed in 83.26s`, zero residue/containers), and offline regression suite (`395 passed in 5.69s`).
+
+- [x] **T-19.2 — Add session pool/executor liveness guard in `conftest.py`**
+  - **Priority:** P1 | **Status:** Completed (2026-12-09) | **Complexity:** Low
+  - **Objective:** Fail fast with a clear diagnostic if any test closes `app.state.db` or `_auth_executor` while the `session`-scoped `client` fixture is active.
+  - **Reason:** Prevents silent cascading `503` failures in future multi-module test runs.
+  - **Prerequisites:** `T-19.1`.
+  - **Existing Components:** `services/api/tests/conftest.py`.
+  - **Expected Source Areas:** `services/api/tests/conftest.py`, `services/api/tests/test_shared_lifecycle_guard.py`.
+  - **Implementation Requirements:** Add a lightweight check in `conftest.py` verifying `app.state.db` and `_auth_executor` remain open across module boundaries.
+  - **Out-of-Scope:** Production `main.py` lifespan.
+  - **Test & Acceptance Criteria:** Offline unit + shared-process integration suite passes; simulated closed pool triggers clear fixture error.
+  - **Verification Evidence:** Added `_SharedLifecycleGuard` and `autouse` `guard_shared_app_lifecycle` fixture in `services/api/tests/conftest.py` (monitoring `app.state.db`, `app.state.chat_graph.pool`, `app.auth._auth_executor`, and `app.state.provider_limiters` only while `conftest.client` is active, clearing before normal session teardown, and deduplicating cascading fault reports). Verified: `tests/test_shared_lifecycle_guard.py` (`12 passed in 0.15s`), isolated/closed-resource unit suites (`96 passed in 1.33s`), offline regression suite (`395 passed in 2.94s`), and 8-module shared-process `Invoke-Phase610Tests.ps1 -Mode Targeted -Offline` (`236 passed in 76.78s`, zero residue/containers).
+
+- [x] **T-19.3 — Complete acceptance verification of uncommitted Phase 18B and Cart/Order Creation**
+  - **Priority:** P1 | **Status:** Completed (2026-12-09) — `MA-1`..`MA-5` owner acceptance passed; 10× INR catalogue repricing, quantity-pricing UX, AI currency propagation/validation, and refund currency integrity migration (`20261209110000`, `34/34` migrations) applied and verified on local DB (`127.0.0.1:54322`) | **Complexity:** Low
+  - **Objective:** Verify existing uncommitted Phase 18B and `/cart` + `POST /orders` changes pass together on the stabilized disposable stack, resolve MA-5 quantity-pricing UX, and implement safe INR catalogue repricing.
+  - **Reason:** Preserves existing working features before new roadmap phases modify AI routing or commerce tables.
+  - **Prerequisites:** `T-19.1`.
+  - **Existing Components:** `apps/web/e2e/cart-and-orders.spec.ts`, `services/api/tests/test_cart_and_orders.py`, `apps/web/lib/currency.ts`, `supabase/migrations/20261209100000_inr_catalogue_repricing.sql`.
+  - **Expected Source Areas:** Verification, product-detail subtotal display, `en-IN` INR formatting, and 10× catalogue repricing migration.
+  - **Out-of-Scope:** Reopening password recovery, product search redesign, AI order/ticket execution (`Phase 26`), simulated payment (`Phase 24`), historical financial-record rewriting, or unapproved refund-threshold changes.
+  - **Test & Acceptance Criteria:** `npm test` (`116/116`), `tsc --noEmit`, `test_cart_and_orders.py`, and Playwright cart/order E2E (including `790 × 3 = ₹2,370`) pass.
+  - **Manual Acceptance Findings (2026-12-09):**
+    - `MA-1` through `MA-4`: **Passed.**
+    - `MA-5`: **Passed (2026-12-09, final owner acceptance)** — INR product pricing, quantity subtotal, Buy Now confirmation, shopping cart totals, historical USD order display, AI product currency, AI order currency, stock deduction only at order creation (not cart), and current AI purchase/ticket refusal behavior (expected until `Phase 26`) all verified and accepted. All `34/34` database migrations applied locally.
+    - **INR Catalogue Repricing:** Approved and applied once via `supabase/migrations/20261209100000_inr_catalogue_repricing.sql` (`products.price * 10`, `products.currency = 'INR'`, `orders.currency` added with `'USD'` default for historical orders and `'INR'` for new orders), `supabase/seed.sql`, and `apps/web/lib/currency.ts` (`en-IN` / `₹`).
+    - **Approved Currency & Refund Decisions (2026-12-09):** All catalogue products and newly created orders use `INR`; historical `USD` orders and `USD` refund records/policies remain preserved in `USD` with original amounts; future `INR` refunds use **₹500.00 inclusive** auto-approval (`> ₹500` requires human approval) while historical `USD` refunds retain **USD 50.00 inclusive**.
+  - **Verification Evidence (2026-12-09):**
+    - **Frontend unit/typecheck:** `npx tsc --noEmit` passed; `npm test` (`15` files, `116` Vitest tests including `currency.test.ts` and `790 × 3` cart helper tests) passed in `1.57s`.
+    - **Backend disposable-stack targeted run (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline`):** `test_products.py`, `test_orders.py`, `test_cart_and_orders.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, `test_phase_6_13_account_lifecycle.py`, `test_phase18a_commerce_reads.py`, and `test_phase_6_13_seed_idempotency.py` passed `101/101` in `14.11s` (`RLS: (15, 15)`, `35` tables). Reused T-19.1/T-19.2 evidence (`236/236` shared-process, `395/395` offline, `96/96` isolated reliability, `12/12` lifecycle guard).
+    - **Playwright disposable-stack run (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline`, stack `shoppilot_phase610_5d148ceffb81`):**
+      - Host Playwright: `26 passed, 13 skipped, 0 failed` in `47.6s` (including new `790 × 3 = ₹2,370` product-detail → Buy Now → order-detail regression in `cart-and-orders.spec.ts`; all 13 skips are expected environment-gated specs for `-OverviewBrowser`, `Phase16Rollback`, and `Phase18A`).
+      - `verify_ticket_browser` (`commerce.spec.ts:32`): `1 passed` (`10.8s`).
+      - `verify_handoff_browser` (`phase13.spec.ts:39`, `phase13.spec.ts:52`): `1 passed` (`3.0s`) + `1 passed` (`14.3s`).
+      - DB & cleanup: `RLS: (15, 15)`, `Ticket private tables: 8/8 RLS`, `35` application tables with RLS, zero residue/containers/volumes.
+    - **Verification Evidence (2026-12-09 — Financial Currency Regression):**
+      - `Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -TestPath 'tests/test_phase_12_financial_facts.py'` (`shoppilot_phase610_18f7d3f93668`): `6 passed in 1.19s` (`RLS: (15, 15)`, `Ticket private tables: 8/8 RLS`, `35` application tables, zero residue). Added `test_inr_order_rejected_under_usd_refund_policy` proving an `INR` order cannot be evaluated, reserved, or approved under the `USD` refund policy (`policy_scope_mismatch` / `conflicting_facts`, `0` `refund_decisions` rows) while historical `USD` refund behavior remains unchanged.
+    - **Verification Evidence (2026-12-09 — AI Currency & Refund Integrity Remediation):**
+      - **Unit suite (`pytest tests/test_response_synthesis.py tests/test_b3_ai_quality.py tests/test_ai_reliability_recovery.py`):** `151 passed` in `1.06s` (INR Indian grouping `₹199.90`, `₹2,370`, `₹14,990`, `₹599.70`, explicit `USD 79.96`, mixed USD/INR order lists and details, strict missing/unsupported currency rejection, currency-mismatch validation rejection).
+      - **Shared-process disposable-stack run (`Invoke-Phase610Tests.ps1 -Mode Targeted` on `shoppilot_phase610_9b745491a5f3`):** `test_response_synthesis.py`, `test_b3_ai_quality.py`, `test_b3_product_chat_integration.py`, `test_phase_12_financial_facts.py`, `test_phase_13_human_decisions.py`, `test_cart_and_orders.py`, `test_products.py`, and `test_phase_10_postgres.py` passed `273/273` in `53.77s`, including `test_inr_order_with_usd_facts_and_usd_policy_is_rejected` and `test_admin_approval_cannot_bypass_order_currency_mismatch` with `20261209110000_refund_currency_integrity.sql` applied (`34` migrations, `35` RLS-enabled tables, zero residue).
+      - **Mandatory disposable browser verification (`Invoke-Phase610Tests.ps1 -Mode Browser` on `shoppilot_phase610_c106694f1b34`):** Host Playwright `26 passed, 13 expected skips, 0 failed` (`42.8s`, including explicit `USD 71.03` order chat assertion in `commerce.spec.ts`), `verify_ticket_browser` (`1 passed`, `10.7s`), and `verify_handoff_browser` (`2 passed`, `2.7s` + `12.4s`), with clean disposable-stack teardown.
+    - **Verification Evidence (2026-12-09 — Local Migration & Runtime Verification on `127.0.0.1:54322`):**
+      - **Logical backup:** Schema (`287,857` bytes) and data (`731,114` bytes) dumped outside version control via `npx supabase db dump --local` before migration.
+      - **Migration apply:** `npx supabase db push --local` applied `20261209110000_refund_currency_integrity.sql` (`34/34` migrations applied).
+      - **Function & security verification:** `shoppilot_ticket.evaluate_return_refund(uuid,timestamptz)` (`owner=postgres`, `SECURITY DEFINER`, `search_path=""`, `exec=[]`) and `shoppilot_ticket.decide_escalation(uuid,uuid,text,text,uuid,text)` (`owner=postgres`, `SECURITY DEFINER`, `search_path=""`, `exec=['shoppilot_api']`) verified with cross-currency checks; `23/23` tables in `public`, `shoppilot_ticket`, `private` have RLS enabled.
+      - **Data preservation:** `20` INR products (`99.90`–`899.90`), `14` historical USD orders (`821.76` total), `10` profiles, and `(0, 0, 0)` financial rows (`return_policies`, `order_facts`, `refund_decisions`) preserved unchanged.
+      - **Runtime & AI tool verification:** `GET /products?limit=2` returned `INR` items (`200`), `GET /cart` and `GET /orders` enforced auth (`401`), `search_catalog` + `deterministic_fallback` rendered `Classic Black T-Shirt is priced at ₹199.90.`, `list_customer_page` + `get_order` preserved `USD` on historical orders (`19.99`), and `evaluate_return_refund` on a rolled-back INR order returned `eligibility='undetermined'`, `reason='financial_mode_off'`, `amount=None`.
+    - **Deferred (Preserved):**
+      - Container image-scanning gate and live Gemini evaluation remain deferred (post-Phase 19 / `T-29.1` & `T-30.3`).
+
+---
+
+### Phase 20 (WS-1) — Immediate AI Performance Correction
+
+- [ ] **T-20.1 — Bypass `synthesize_business_response` LLM call for single-reply Path A outputs**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Return `deterministic_fallback()` directly when `len(verified_replies) == 1` (covering `OrderDetail`, `TicketDetail`, `TicketCreated`, `ReturnPolicy`, `RefundBasis`, multi-row `Product` lists), eliminating the wasted 10s-bounded Gemini call.
+  - **Reason:** Resolves `F-002` and immediately reduces `F-005` latency/semaphore contention without waiting for planner restructuring.
+  - **Findings:** `F-002`, `F-005`.
+  - **Prerequisites:** `T-19.1`.
+  - **Existing Components:** `services/api/app/services/chat_synthesis.py` (`deterministic_fallback`, `synthesize_business_response`).
+  - **Expected Source Areas:** `services/api/app/services/chat_synthesis.py`, `services/api/tests/test_response_synthesis.py`.
+  - **Implementation Requirements:** Short-circuit before provider admission/call when `len(verified_replies) <= 1` (or single deterministic template applies); keep `synthesize_business_response` signature, SSE framing, persistence, and audit behavior intact.
+  - **Out-of-Scope:** Planner/routing changes (`Phase 21`), multi-fact Path B synthesis (`Phase 28`).
+  - **Security Requirements:** Zero relaxation of response validation or ownership checks.
+  - **Test & Acceptance Criteria:** `0` provider calls recorded for single-reply `OrderDetail`/`TicketDetail`/`ReturnPolicy`/`RefundBasis` in `test_response_synthesis.py` and `test_b3_product_chat_integration.py`; exact reply text, SSE events, and DB persistence unchanged.
+
+- [ ] **T-20.2 — Measure before/after provider-call counts and run chat synthesis regressions**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Record provider-call counts per category before and after `T-20.1` and verify all chat/synthesis regressions pass.
+  - **Findings:** `F-002`, `F-005`.
+  - **Prerequisites:** `T-20.1`.
+  - **Expected Source Areas:** `services/api/tests/test_response_synthesis.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/test_b3_product_chat_integration.py`.
+  - **Test & Acceptance Criteria:** Verified reduction of 1 LLM call on every single-reply business read; all targeted suites pass.
+
+---
+
+### Phase 21 (WS-2) — Structured Planner & AI Routing Architecture
+
+- [ ] **T-21.1 — Define `RequestPlan` strict Pydantic schema and supported intent/operation contracts**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Create the closed `RequestPlan` schema (`intent`, `operation`, `entity {type, selector, id, position}`, `requested_fields`, `parameters`, `missing_fields`, `ambiguity_reason`, `unsupported_reason`, `follow_up_to_previous`) with `ConfigDict(strict=True, extra="forbid", frozen=True)`.
+  - **Findings:** `F-001`, `F-005`.
+  - **Prerequisites:** `T-20.1`.
+  - **Existing Components:** `services/api/app/services/chat_intent.py`, `services/api/app/services/chat_tools.py` (`REGISTRY`).
+  - **Expected Source Areas:** `services/api/app/schemas/chat.py` or `services/api/app/services/chat_intent.py`.
+  - **Out-of-Scope:** Exposing new mutation tools (`Phase 26`).
+  - **Security Requirements:** Planner output treated as untrusted proposal; closed enum allowlists only; no customer/role IDs accepted from planner.
+  - **Test & Acceptance Criteria:** Unit tests reject extra fields, invalid intents/operations, and ungrounded types.
+
+- [ ] **T-21.2 — Implement single-call `structured_planner` with deterministic fast paths**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Consolidate `classify_intent` + `select_operation` into one structured Gemini call while preserving 0-LLM deterministic fast paths (greetings/thanks, labeled `SKU:`, selected-product attribute reads, exact UUID reads).
+  - **Findings:** `F-001`, `F-005`.
+  - **Prerequisites:** `T-21.1`.
+  - **Existing Components:** `chat_intent.py`, `provider_retry.py`, `provider_concurrency.py`.
+  - **Expected Source Areas:** `services/api/app/services/chat_intent.py`, `services/api/app/services/chat_graph.py`.
+  - **Security Requirements:** Preserve `ProviderLimiters`, `RetryPolicy`, `SharedProviderBudget`, and deterministic fallback on provider outage.
+  - **Test & Acceptance Criteria:** NL business reads execute at most `1` LLM call; fast paths execute `0` LLM calls.
+
+- [ ] **T-21.3 — Implement deterministic `validate_and_resolve` and parameter grounding**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Validate `RequestPlan` against `chat_tools.REGISTRY`, `AICapability`, `StrictToolModel`, `conflicting_request()`, and UUID-in-question/context grounding (`corroborates()` for explicit IDs without full-sentence regex matching).
+  - **Findings:** `F-001`.
+  - **Prerequisites:** `T-21.2`.
+  - **Existing Components:** `chat_tools.py` (`corroborates`, `REGISTRY`), `ai_context.py`, `ownership.py`.
+  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_tools.py`.
+  - **Security Requirements:** Hallucinated UUIDs not present in user message or verified context are rejected; ownership (`require_order`, `require_ticket`) enforced server-side.
+  - **Test & Acceptance Criteria:** All existing security/adversarial tests pass; hallucinated/cross-customer UUIDs blocked; ambiguous requests route to clarification.
+
+- [ ] **T-21.4 — Retire mandatory full-sentence regex corroboration veto (`_corroborated_business`)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Remove the `_business_or_template()` regex veto gate in `chat_graph.py#L565-L593` and obsolete dual-stage `select_operation` code after `T-21.3` safeguards are verified.
+  - **Findings:** `F-001`.
+  - **Prerequisites:** `T-21.3`.
+  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_selection.py`.
+  - **Implementation Requirements:** Retain `chat_selection` only for syntactic helpers (greetings, explicit SKU/UUID extraction, deterministic fallback) — never as a veto on valid NL planner proposals.
+  - **Test & Acceptance Criteria:** Zero `CLARIFY_VETO` rejections on the 9 previously failing Stage 0 order paraphrases.
+
+- [ ] **T-21.5 — Run paraphrase, adversarial, and Phase 15 Part 2 routing regression suite**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Verify `>= 95%` routing accuracy on unseen paraphrases and 100% pass on existing Phase 15 Part 2 security assertions.
+  - **Findings:** `F-001`, `F-013`.
+  - **Prerequisites:** `T-21.4`.
+  - **Expected Source Areas:** `services/api/tests/test_phase_10_graph.py`, `services/api/tests/test_b3_ai_quality.py`, `services/api/tests/evals/`.
+  - **Test & Acceptance Criteria:** All 9 Stage 0 paraphrases + Phase 15 Part 2 security gates pass (`0` uncorroborated IDs).
+
+---
+
+### Phase 22 (WS-3) — Structured Conversation Context
+
+- [ ] **T-22.1 — Consolidate context loading into `load_and_authorize` and extend `AgentState` to v3**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Extend `AgentState` in `shoppilot_checkpoint` with `active_topic`, `active_order_id`, `active_product_id`, `active_ticket_id`, `recent_entities` (max 5), and `conversation_summary`; load `AIContext` once in `load_and_authorize`.
+  - **Reason:** Eliminates 2 of 3 redundant `build_customer_request_context` calls (`F-010`) and provides structured entity state (`F-012`) without creating a competing memory system.
+  - **Findings:** `F-010`, `F-012`.
+  - **Prerequisites:** `T-21.3`.
+  - **Existing Components:** `services/api/app/services/chat_graph.py`, `conversation_memory.py`, `checkpoints`.
+  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/conversation_memory.py`.
+  - **Compatibility:** Support reading existing v2 checkpoints seamlessly (defaulting missing v3 fields to `None` / `[]`).
+  - **Security Requirements:** `AIContext` remains in `Runtime[Execution]`, never in checkpointed `AgentState`; persisted `active_*_id` treated as hints and revalidated against DB ownership every turn.
+  - **Test & Acceptance Criteria:** `build_customer_request_context` executes once per turn; existing v2 checkpoint tests pass.
+
+- [ ] **T-22.2 — Resolve contextual follow-ups and topic shifts via `AgentState` + `structured_planner`**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Pass bounded `active_*_id`, `active_topic`, and `recent_entities` to `structured_planner` so follow-ups like *"How much did it cost?"* and *"What about after ten days?"* resolve reliably without narrow `is_referential()` regexes.
+  - **Findings:** `F-012`, `F-005` (eliminates `summarize` + `reformulate` calls on simple follow-ups).
+  - **Prerequisites:** `T-22.1`.
+  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_intent.py`, `services/api/app/services/conversation_memory.py`.
+  - **Implementation Requirements:** Explicit SKU/UUID/entity in current message overrides `active_*_id`; multiple candidate entities trigger `ambiguity_reason` clarification; stale/deleted entities fail closed via DB revalidation.
+  - **Test & Acceptance Criteria:** Multi-turn order (`latest → price → date → shipped → cancel eligibility`) and policy (`return policy → 5 days → 10 days`) follow-ups pass.
+
+- [ ] **T-22.3 — Verify multi-conversation isolation and concurrent same-conversation serialization**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Verify simultaneous conversations for the same customer never leak `active_*_id` or `recent_entities`, and concurrent sends on one conversation serialize cleanly via `ChatAdmissionRegistry` / `ChatLease`.
+  - **Findings:** `F-012`.
+  - **Prerequisites:** `T-22.2`.
+  - **Expected Source Areas:** `services/api/tests/test_phase_9_memory.py`, `services/api/tests/test_phase_10_graph.py`.
+  - **Test & Acceptance Criteria:** Journey 11 (dual-conversation isolation) and concurrent same-conversation tests pass 100%.
+
+---
+
+### Phase 23 (WS-4) — Commerce Database & Lifecycle Foundation
+
+- [ ] **T-23.1 — Add commerce lifecycle migration (`orders` columns, `payments`, `returns`, `refund_decisions` settlement)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Create forward SQL migration adding:
+    - `public.orders`: `expires_at timestamptz`, `stock_restored_at timestamptz`
+    - `public.payments`: `id`, `order_id`, `customer_id`, `amount numeric(12,2)`, `currency`, `status (pending|succeeded|failed)`, `failure_reason`, `client_request_id`, `request_fingerprint bytea(32)`, `created_at`, `UNIQUE(customer_id, client_request_id)`
+    - `public.returns`: `id`, `order_id`, `customer_id`, `ticket_id`, `reason`, `status (requested|approved|rejected|completed)`, `inventory_disposition (pending_inspection|restocked|damaged_discarded)`, `restocked_at timestamptz`, `client_request_id`, `request_fingerprint bytea(32)`, `created_at`, `updated_at`, `UNIQUE(order_id) WHERE status IN ('requested','approved')`
+    - `shoppilot_ticket.refund_decisions`: allow `settlement IN ('not_settled','pending_settlement','settled','failed')`, add `settled_at timestamptz`, `settlement_ref text`, and support `INR` currency + `₹500.00` inclusive `return_policies` threshold alongside preserved `USD 50.00` historical policies (`PD-04`, `PD-09`).
+  - **Findings:** `F-003`, `F-004`, `PD-02`, `PD-07`.
+  - **Prerequisites:** `T-19.1`.
+  - **Existing Components:** `20261208100000_shopping_cart_and_order_creation.sql`, `20261130111000_phase_12_return_refund_facts.sql`.
+  - **Expected Source Areas:** `supabase/migrations/<timestamp>_commerce_lifecycle.sql`.
+  - **Security Requirements:** Enable RLS on `payments` and `returns` (customer `SELECT` own; `anon`/`authenticated` zero write grants); grant `shoppilot_api` only `SELECT, INSERT` on `payments`/`returns` and scoped `SECURITY DEFINER` transition functions—never unrestricted `UPDATE` on `public.orders`.
+  - **Test & Acceptance Criteria:** Migration applies cleanly on fresh and populated 32-migration stacks; `test_api_role_privileges.py` and RLS inventory pass.
+
+- [ ] **T-23.2 — Add DB-level `order_status` transition trigger and scoped `SECURITY DEFINER` transition functions**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `private.enforce_order_status_transition` trigger on `public.orders` (enforcing `PD-01` matrix) and scoped `SECURITY DEFINER` functions for payment confirmation, cancellation + stock restoration, fulfilment transitions, and refund-settled status.
+  - **Findings:** `F-003`, `PD-01`, `PD-03`.
+  - **Prerequisites:** `T-23.1`.
+  - **Existing Components:** `private.enforce_ticket_status_transition` (`20261126091000`), `shoppilot_api` privilege model.
+  - **Expected Source Areas:** `supabase/migrations/<timestamp>_commerce_lifecycle.sql` (or paired migration), `services/api/tests/test_api_role_privileges.py`.
+  - **Security Requirements:** `REVOKE ALL ON FUNCTION ... FROM PUBLIC`; `GRANT EXECUTE ... TO shoppilot_api`; `SET search_path = ''`; internal ownership/role rechecks inside functions.
+  - **Test & Acceptance Criteria:** Forbidden `order_status` transitions raise SQLSTATE error; `shoppilot_api` cannot directly `UPDATE public.orders`.
+
+- [ ] **T-23.3 — Implement administrative fulfilment transitions (`confirmed → processing → shipped → delivered`)**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Add admin-only service & `POST /admin/orders/{id}/status` (or `/fulfill`) endpoint transitioning `confirmed → processing → shipped → delivered` with `FOR UPDATE`, audit logging, and `/dashboard/orders/[id]` UI controls.
+  - **Findings:** `F-003`, `PD-01`, `PD-03`.
+  - **Prerequisites:** `T-23.2`.
+  - **Expected Source Areas:** `services/api/app/services/orders.py`, `services/api/app/routers/orders.py` (or `admin_workspaces.py`), `apps/web/app/dashboard/orders/[id]/`.
+  - **Security Requirements:** `require_role("admin")`; customers and AI denied (`403`); audited in same transaction.
+  - **Test & Acceptance Criteria:** Admin can advance a `confirmed` order to `delivered`; customer/AI blocked (`403`); invalid jumps (`pending → delivered`) return `409`.
+
+- [ ] **T-23.4 — Add `public.pending_confirmations` migration and privilege grants**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Create `public.pending_confirmations` table (`id`, `customer_id`, `conversation_id`, `user_message_id`, `operation_type`, `target_resource_id`, `parameters_json`, `parameters_hash bytea(32)`, `expected_state_version`, `status`, `expires_at`, `consumed_at`, `client_request_id`, `created_at`) with RLS and `shoppilot_api` grants.
+  - **Findings:** `PD-08`, Durable Confirmation Requirement.
+  - **Prerequisites:** `T-23.1`.
+  - **Expected Source Areas:** `supabase/migrations/<timestamp>_pending_confirmations.sql`.
+  - **Security Requirements:** `UNIQUE(conversation_id) WHERE status = 'pending'` (at most one active pending confirmation per conversation); RLS customer-own `SELECT`; scoped `consume`/`cancel`/`supersede` functions.
+  - **Test & Acceptance Criteria:** Fresh & populated migration replay passes; RLS and privilege tests pass.
+
+- [ ] **T-23.5 — Set 30-minute `expires_at` in `create_order` and backfill historical `pending` orders**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Update `orders.create_order` to set `expires_at = created_at + interval '30 minutes'` (`PD-02`) and add a deterministic migration/reconciliation step backfilling `expires_at` on existing `pending` orders and restoring stock for historical expired `pending` orders.
+  - **Findings:** `PD-02`, Pending-Order Inventory Risk.
+  - **Prerequisites:** `T-23.1`, `T-23.2`.
+  - **Expected Source Areas:** `services/api/app/services/orders.py`, `services/api/app/repositories/orders.py`, `supabase/migrations/`.
+  - **Transaction Requirements:** Backfill runs in an audited transaction (`actor_type='system'`), guarded by `stock_restored_at IS NULL`.
+  - **Test & Acceptance Criteria:** New orders have `expires_at = created_at + 30 min`; historical expired pending orders are reconciled cleanly without double-restoring stock.
+
+---
+
+### Phase 24 (WS-5) — Simulated Payment & Inventory Lifecycle
+
+- [ ] **T-24.1 — Implement deterministic `payments` service and `POST /orders/{id}/payments` endpoint**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `services/payments.py:simulate_payment()` supporting `outcome = "succeeded" | "failed"` (simulated failure reason), `FOR UPDATE` order lock, ownership check, `status == 'pending'` + `expires_at > now()` validation, `client_request_id` + SHA-256 fingerprint idempotency, `payments` insert, `orders.status → 'confirmed'` on success, and `audit_logs` write.
+  - **Findings:** `F-004`, `PD-06`.
+  - **Prerequisites:** `T-23.2`, `T-23.5`.
+  - **Expected Source Areas:** `services/api/app/services/payments.py`, `services/api/app/repositories/payments.py`, `services/api/app/routers/orders.py`, `services/api/app/schemas/payments.py`.
+  - **Security Requirements:** Customer-only (`role == 'customer'` + `customer_id == order.customer_id`); `amount` always read from `orders.total` (never client-supplied); LLM never calls `simulate_payment`.
+  - **Test & Acceptance Criteria:** Successful payment transitions `pending → confirmed`; failed payment keeps `pending` for retry; duplicate `client_request_id` replays exact `PaymentOut`; mismatched payload returns `409`; expired order returns `409`.
+
+- [ ] **T-24.2 — Test payment/cancellation and payment/expiry concurrency**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Verify concurrent `simulate_payment` vs. `cancel_order` and `simulate_payment` vs. `expire_stale_pending_orders` serialize deterministically via `FOR UPDATE` with zero duplicate payments or double stock restoration.
+  - **Findings:** `F-004`, `PD-02`.
+  - **Prerequisites:** `T-24.1`, `T-24.3`.
+  - **Expected Source Areas:** `services/api/tests/test_payments_and_expiry.py`.
+  - **Test & Acceptance Criteria:** Concurrent threads/tasks produce exactly one winner (`confirmed` or `cancelled`), `products.stock` is exact, and loser receives `409`.
+
+- [ ] **T-24.3 — Implement lazy & periodic pending-order expiration (`30 min`) with exactly-once stock restoration**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `expire_stale_pending_orders(limit_n)` using `FOR UPDATE SKIP LOCKED` on `orders` where `status = 'pending' AND expires_at <= now()`, transitioning to `cancelled`, restoring `products.stock` (`ORDER BY id ASC FOR UPDATE`, `stock_restored_at IS NULL`), and writing `audit_logs` (`actor_type='system'`). Wire lazy check in `simulate_payment` and bounded periodic background sweep in FastAPI lifespan (no Redis/Celery).
+  - **Findings:** `PD-02`, Pending-Order Inventory Risk.
+  - **Prerequisites:** `T-23.2`, `T-23.5`.
+  - **Expected Source Areas:** `services/api/app/services/orders.py`, `services/api/app/main.py` (or worker sweep).
+  - **Test & Acceptance Criteria:** Expired order rejects payment and restores stock exactly once; repeated sweep is a no-op; `products.stock >= 0`.
+
+- [ ] **T-24.4 — Integrate simulated payment UI on `/cart` checkout and `/orders/[id]`**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** After `POST /orders` creates a `pending` order, present `/orders/[id]` payment controls (**Pay Now (Simulated)**, **Simulate Payment Failure** for testing, expiry countdown, and payment attempt history), updating order status cleanly on completion.
+  - **Findings:** `F-004`, `PD-06`.
+  - **Prerequisites:** `T-24.1`.
+  - **Expected Source Areas:** `apps/web/app/orders/[id]/`, `apps/web/app/cart/`, `apps/web/lib/api.ts`.
+  - **Out-of-Scope:** Real payment gateway, card number inputs, AI-executed payment.
+  - **Test & Acceptance Criteria:** Vitest + Playwright E2E pass Journey 1 (browse → cart → checkout → simulate payment → `confirmed`) and failed-payment retry.
+
+---
+
+### Phase 25 (WS-6) — Cancellation, Returns & Refund Settlement
+
+- [ ] **T-25.1 — Implement deterministic `cancellations` service and `POST /orders/{id}/cancel` endpoint**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `services/cancellations.py:cancel_order()` supporting customer/AI/admin cancellation of `pending` and `confirmed` orders (`PD-03`): lock `orders` (`FOR UPDATE`), verify eligibility, restore `products.stock` once (`stock_restored_at IS NULL`), transition `orders.status = 'cancelled'`, if paid (`confirmed` with `succeeded` payment) create `refund_decisions` record (auto-approved if `<= ₹500.00` INR / `<= $50.00` USD, `pending_review` escalation if above threshold per `PD-04`), and write `audit_logs`.
+  - **Findings:** `F-003`, `F-004`, `PD-03`, `PD-04`, `PD-05`.
+  - **Prerequisites:** `T-23.2`, `T-24.1`.
+  - **Expected Source Areas:** `services/api/app/services/cancellations.py`, `services/api/app/routers/orders.py`, `services/api/app/schemas/orders.py`.
+  - **Security Requirements:** Ownership check (`customer_id`); rejects `processing`/`shipped`/`delivered`/`cancelled`/`refunded` with `409`; `client_request_id` + SHA-256 idempotency.
+  - **Test & Acceptance Criteria:** Unpaid cancel restores stock with `₹0` refund; paid cancel `<= ₹500` INR (`<= $50` USD) auto-approves & settles; paid cancel `> ₹500` INR (`> $50` USD) cancels order + restores stock + creates escalation; duplicate request replays receipt.
+
+- [ ] **T-25.2 — Implement whole-order `returns` service and `POST /orders/{id}/returns` endpoint**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `services/returns.py:initiate_return()` for `delivered` orders within `return_policies.window_days` (`30` days), enforcing `UNIQUE` active return per order, setting `inventory_disposition = 'pending_inspection'` (`PD-07`), creating `refund_decisions` (auto-approved if `<= ₹500.00` INR / `<= $50.00` USD, `pending_review` escalation if above threshold per `PD-04`), and writing `audit_logs`.
+  - **Findings:** `F-004`, `PD-04`, `PD-05`, `PD-07`.
+  - **Prerequisites:** `T-23.1`, `T-24.1`.
+  - **Expected Source Areas:** `services/api/app/services/returns.py`, `services/api/app/repositories/returns.py`, `services/api/app/routers/orders.py`.
+  - **Out-of-Scope:** Partial-item returns (`PD-05`).
+  - **Test & Acceptance Criteria:** Delivered order within 30 days creates return in `requested` + `pending_inspection`; non-delivered or duplicate active return returns `409`; stock is **not** incremented on return request.
+
+- [ ] **T-25.3 — Implement deterministic `refunds` settlement service and connect to `escalations` approval**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `services/refunds.py:settle_refund()` locking `orders` and `refund_decisions` (`FOR UPDATE`), verifying `disposition IN ('internally_approved', 'approved')` and `settlement == 'not_settled'` and `cumulative_settled <= paid_amount`, setting `settlement = 'settled'`, `settled_at = now()`, `settlement_ref`, transitioning `orders.status = 'refunded'`, and writing `audit_logs`. Wire admin `POST /admin/escalations/{id}/approve` to trigger/enqueue bounded settlement (distinct from approval record) and reconcile interrupted `pending_settlement` states.
+  - **Findings:** `F-004`, `PD-04`.
+  - **Prerequisites:** `T-23.1`, `T-25.1`, `T-25.2`.
+  - **Expected Source Areas:** `services/api/app/services/refunds.py`, `services/api/app/services/escalations.py`.
+  - **Security Requirements:** Only deterministic service/worker/approved-escalation path can settle; LLM never sets amount or settles; total refunds never exceed `payments.amount` (`status='succeeded'`).
+  - **Test & Acceptance Criteria:** `<= ₹500` INR (`<= $50` USD) settles automatically; `> ₹500` INR (`> $50` USD) remains `not_settled` until admin approves escalation, then settles cleanly; double settlement blocked (`409` / idempotent replay).
+
+- [ ] **T-25.4 — Implement admin return inspection & inventory disposition (`restocked` vs. `damaged_discarded`)**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Add admin-only `POST /admin/returns/{id}/disposition` allowing `restocked` (atomically increments `products.stock` once, guarded by `restocked_at IS NULL` and `inventory_disposition == 'pending_inspection'`) or `damaged_discarded` (no stock change), plus audit log.
+  - **Findings:** `PD-07`.
+  - **Prerequisites:** `T-25.2`.
+  - **Expected Source Areas:** `services/api/app/services/returns.py`, `services/api/app/routers/admin_workspaces.py`.
+  - **Security Requirements:** `require_role("admin")`; customers and AI denied (`403`).
+  - **Test & Acceptance Criteria:** `restocked` increments stock exactly once; `damaged_discarded` leaves stock unchanged; repeated disposition returns `409`.
+
+- [ ] **T-25.5 — Add customer cancellation/return UI on `/orders/[id]` and admin return/refund UI on `/dashboard`**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Expose **Cancel Order** (for `pending`/`confirmed`), **Request Return** (for `delivered`), and payment/refund/return status badges on `/orders/[id]`; expose fulfilment transitions and return inspection disposition controls in `/dashboard/orders/[id]` and `/dashboard/escalations/[id]`.
+  - **Findings:** `F-003`, `F-004`, `PD-03`, `PD-07`.
+  - **Prerequisites:** `T-23.3`, `T-25.1`, `T-25.2`, `T-25.4`.
+  - **Expected Source Areas:** `apps/web/app/orders/[id]/`, `apps/web/app/dashboard/orders/[id]/`, `apps/web/app/dashboard/escalations/[id]/`.
+  - **Test & Acceptance Criteria:** Vitest + Playwright E2E verify customer cancel, return request, and admin disposition/approval flows.
+
+---
+
+### Phase 26 (WS-7) — Durable Confirmations & AI Action Capabilities
+
+- [ ] **T-26.1 — Implement `confirmations` service (create, bind, expire, consume, cancel, supersede, replay-protect)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Implement `services/confirmations.py` managing `public.pending_confirmations` with 10-minute TTL (`PD-08`), binding to `(customer_id, conversation_id, operation_type, target_resource_id, parameters_hash, expected_state_version, client_request_id)`, single-use `FOR UPDATE` consumption (`consumed_at`), superseding prior `pending` rows in the same conversation, and replay rejection.
+  - **Findings:** `PD-08`, Durable Confirmation Requirement.
+  - **Prerequisites:** `T-23.4`, `T-21.3`.
+  - **Expected Source Areas:** `services/api/app/services/confirmations.py`, `services/api/app/repositories/confirmations.py`.
+  - **Security Requirements:** Generic `"yes"` with no active unexpired `pending` row for `(customer_id, conversation_id)` routes to `clarify` and never executes a mutation.
+  - **Test & Acceptance Criteria:** Expired (> 10 min), consumed, cancelled, superseded, or cross-conversation/cross-customer confirmations fail closed; state-version mismatch (`order` shipped before confirm) rejects execution.
+
+- [ ] **T-26.2 — Wire `prepare_confirmation` and `handle_confirmation` nodes in `ChatGraph`**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Add confirmation preparation and confirmation resolution nodes in `ChatGraph` (supporting both conversational `"Yes, cancel it"` / `"No"` and explicit UI confirmation payloads), verifying committed DB receipts via `verify_outcome` before rendering Path A receipts.
+  - **Findings:** `F-007`, `PD-08`.
+  - **Prerequisites:** `T-26.1`, `T-22.1`.
+  - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/routers/chat.py`.
+  - **Test & Acceptance Criteria:** Multi-turn confirmation flow executes mutation at most once; interrupted execution reconciles by `client_request_id` (Journey 10).
+
+- [ ] **T-26.3 — Expose confirmed AI-assisted order creation (`prepare_order` → `create_order` + UI payment handoff)**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Allow AI chat to search products, verify price/stock, prepare an order summary, request confirmation, create a `pending` order via `orders.create_order()` on confirmation, and direct the customer to `/orders/[id]` for simulated payment (`PD-06`).
+  - **Findings:** `PD-06`.
+  - **Prerequisites:** `T-26.2`, `T-23.5`, `T-24.4`.
+  - **Expected Source Areas:** `services/api/app/services/chat_tools.py`, `services/api/app/services/chat_synthesis.py`.
+  - **Out-of-Scope:** AI-executed payment (`PD-06`).
+  - **Test & Acceptance Criteria:** Journey 2 passes end-to-end; AI never invents prices or executes payment.
+
+- [ ] **T-26.4 — Expose confirmed AI-assisted cancellation (`cancel_order`) and return initiation (`initiate_return`)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Register `cancel_order` and `initiate_return` in `chat_tools.REGISTRY` (gated by `pending_confirmation` + `AICapability` + ownership), invoking `cancellations.cancel_order()` and `returns.initiate_return()` and rendering verified Path A outcomes (including whether refund settled or awaits admin approval).
+  - **Findings:** `F-003`, `F-004`, `PD-03`, `PD-04`, `PD-05`.
+  - **Prerequisites:** `T-26.2`, `T-25.1`, `T-25.2`, `T-25.3`.
+  - **Expected Source Areas:** `services/api/app/services/chat_tools.py`, `services/api/app/services/ai_context.py`, `services/api/app/services/chat_synthesis.py`.
+  - **Test & Acceptance Criteria:** Journeys 4, 6, 7, 8 work through AI chat with confirmation; ineligible orders (`shipped`) are rejected cleanly.
+
+- [ ] **T-26.5 — Enable confirmed `create_ticket` in `ChatGraph` and remove frontend `ticketIntent()` interception**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Make `Tool.CREATE_TICKET` reachable from `ChatGraph` via `pending_confirmation` (checking `list_tickets` first to avoid duplicate open tickets on the same order), then remove client-side `ticketIntent()` interception in `chat-client.tsx` while preserving `/tickets/new` as a manual alternative.
+  - **Findings:** `F-007`.
+  - **Prerequisites:** `T-26.2`.
+  - **Expected Source Areas:** `services/api/app/services/chat_tools.py`, `apps/web/app/chat/chat-client.tsx`, `apps/web/lib/ticket-intent.ts`.
+  - **Test & Acceptance Criteria:** Natural-language ticket requests (*"My parcel arrived damaged, please open a ticket"*) flow through `ChatGraph`, confirm, create ticket + `ticket_jobs` row, and render verified ticket ID; `/tickets/new` continues to work.
+
+- [ ] **T-26.6 — Add AI read tools for payment status and refund status (`get_refund_status` / order payment summary)**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Include verified payment status (`pending | succeeded | failed | expired`) in `OrderDetail` and expose `get_refund_status` (for order/ticket refunds and escalation approval status) in `chat_tools.REGISTRY`.
+  - **Findings:** `F-004`, `PD-06`.
+  - **Prerequisites:** `T-24.1`, `T-25.3`.
+  - **Expected Source Areas:** `services/api/app/services/chat_tools.py`, `services/api/app/services/chat_synthesis.py`.
+  - **Test & Acceptance Criteria:** Customer can ask *"Did my payment go through?"* or *"What is the status of my refund?"* and receive exact DB-backed facts.
+
+- [ ] **T-26.7 — Add frontend `/chat` confirmation card component and verified action outcome rendering**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Render `pending_confirmation` SSE/message metadata as an accessible inline confirmation card (**Confirm** / **Cancel** buttons + expiry indicator) in `/chat`, alongside verified action outcome badges and links to `/orders/[id]` or `/tickets/[id]`.
+  - **Findings:** `F-007`, `PD-08`.
+  - **Prerequisites:** `T-26.2`, `T-26.5`.
+  - **Expected Source Areas:** `apps/web/app/chat/chat-client.tsx`, `apps/web/lib/chat.ts`, `apps/web/lib/sse.ts`.
+  - **Test & Acceptance Criteria:** Vitest + Playwright verify clicking **Confirm** or replying *"Yes"* executes once and updates UI; expired card disables Confirm button.
+
+---
+
+### Phase 27 (WS-8) — Autonomous AI Ticket Resolution
+
+- [ ] **T-27.1 — Implement AI ticket categorization, order association, and duplicate-ticket prevention**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Enhance ticket creation/triage so AI-created and worker-claimed tickets categorize the issue (`cancellation`, `return_refund`, `damaged_item`, `order_inquiry`, `policy_question`), associate `order_id` when unambiguous, and prevent duplicate open tickets for the same `(customer_id, order_id)`.
+  - **Findings:** `F-006`, `F-007`.
+  - **Prerequisites:** `T-26.5`.
+  - **Expected Source Areas:** `services/api/app/services/tickets.py`, `services/api/app/services/ticket_graph.py`.
+  - **Test & Acceptance Criteria:** Duplicate open ticket requests on same order reference/update existing ticket; categorization persists.
+
+- [ ] **T-27.2 — Upgrade `TicketGraph` to invoke shared business services (`cancellations`, `returns`, `refunds`)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** High
+  - **Objective:** Extend `TicketGraph.investigate()` beyond read/calc-only so the AI ticket agent evaluates policy/DB eligibility deterministically and invokes shared services (`cancel_order`, `initiate_return`, `settle_refund` within currency-matched `auto_approval_limit`: `₹500.00` INR / `$50.00` USD) using deterministic `client_request_id = uuid5(job_id, op)` idempotency.
+  - **Findings:** `F-006`, `F-004`.
+  - **Prerequisites:** `T-25.1`, `T-25.2`, `T-25.3`, `T-27.1`.
+  - **Existing Components:** `services/api/app/services/ticket_graph.py`, `ticket_worker.py`, `shoppilot_ticket.*`.
+  - **Expected Source Areas:** `services/api/app/services/ticket_graph.py`, `supabase/migrations/` (if worker needs scoped `SECURITY DEFINER` execute grants for shared business actions).
+  - **Security Requirements:** `shoppilot_ticket_worker` keeps least-privilege role + fencing tokens; `> ₹500.00` INR (`> $50.00` USD) or damaged/disputed cases **must** escalate rather than self-approve.
+  - **Test & Acceptance Criteria:** Worker resolves eligible `<= ₹500` INR (`<= $50` USD) ticket with real DB cancellation/refund settlement; above-threshold ticket creates `escalation` without settling.
+
+- [ ] **T-27.3 — Enforce DB-evidence-gated ticket resolution and safe terminal failure handling**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Ensure `TicketGraph` / `shoppilot_ticket.complete()` transitions a ticket to `resolved` **only** when backed by verified DB receipts (cancelled order, settled refund, verified fact projection, or cited public RAG answer)—never solely from LLM prose; exhausted retries or unresolvable cases transition to `escalated` or `failed` job leaving ticket open for review.
+  - **Findings:** `F-006`.
+  - **Prerequisites:** `T-27.2`.
+  - **Expected Source Areas:** `services/api/app/services/ticket_graph.py`, `services/api/app/ticket_worker.py`.
+  - **Test & Acceptance Criteria:** Attempted `resolved` without DB receipt is rejected; terminal failures leave ticket in reviewable state.
+
+- [ ] **T-27.4 — Implement post-approval workflow resumption and customer notification**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** When an administrator approves a `refund_decision` escalation (`POST /admin/escalations/{id}/approve`), enqueue/execute bounded settlement resumption that revalidates `escalations.status == 'approved'`, order state, and cumulative cap, settles the refund, posts a customer-visible `ticket_messages` update, and resolves the ticket.
+  - **Findings:** `F-006`, `PD-04`.
+  - **Prerequisites:** `T-25.3`, `T-27.3`.
+  - **Expected Source Areas:** `services/api/app/services/escalations.py`, `services/api/app/services/ticket_graph.py`.
+  - **Test & Acceptance Criteria:** Journey 7 (`> ₹500` INR / `> $50` USD refund → escalation → admin approve → settlement → customer notified → ticket `resolved`) passes end-to-end.
+
+- [ ] **T-27.5 — Verify worker crash recovery, lease expiry, fencing, and dev deployment configuration**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Verify `TicketWorker` crash recovery (reclaimed expired lease with new fencing token + `client_request_id` idempotency prevents double refund/cancel), and document/verify dev `docker-compose.yml` profile activation (`TICKET_WORKER_ENABLED=1`).
+  - **Findings:** `F-006`.
+  - **Prerequisites:** `T-27.4`.
+  - **Expected Source Areas:** `services/api/tests/test_phase_12_queue.py`, `docker-compose.yml`, `services/api/README.md`.
+  - **Test & Acceptance Criteria:** Simulated worker crash mid-execution recovers cleanly with zero duplicate mutations.
+
+---
+
+### Phase 28 (WS-9) — Grounding, Capability Consistency & Reliability
+
+- [ ] **T-28.1 — Implement `ApplicationCapability` projection and retire hardcoded KB abstention patches**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Build a code-owned `ApplicationCapability` projection from `chat_tools.REGISTRY` and enabled workflow flags, inject it into planner and Path B/C prompts, and remove ad-hoc hardcoded cancellation abstention patches (`rag_prompt.py#L361-L375`, `chat_graph.py#L715-L720`) once capabilities match.
+  - **Findings:** `F-011`.
+  - **Prerequisites:** `T-26.4`.
+  - **Expected Source Areas:** `services/api/app/services/rag_prompt.py`, `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_tools.py`.
+  - **Test & Acceptance Criteria:** AI accurately states supported vs. unsupported actions (e.g., supports cancellation/return, does not support live carrier tracking).
+
+- [ ] **T-28.2 — Implement `ResponseEvidence` contract for Path B multi-fact synthesis and outcome guard**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Add Path B grounded synthesis for multi-fact/complex responses using `ResponseEvidence` (`facts`, `resource_ids`, `monetary_values`, `statuses`, `eligibility`, `action_outcome`, `policy_conditions`, `citations`, `unavailable_fields`, `unsupported_capabilities`), rejecting any reply claiming `"cancelled"`, `"refunded"`, `"paid"`, or `"settled"` unless `action_outcome == "executed"`.
+  - **Findings:** `F-002`, `F-011`.
+  - **Prerequisites:** `T-21.3`, `T-26.4`.
+  - **Expected Source Areas:** `services/api/app/services/chat_synthesis.py`, `services/api/tests/test_response_synthesis.py`.
+  - **Test & Acceptance Criteria:** Multi-fact responses preserve exact IDs/amounts/statuses; forged completion prose is rejected.
+
+- [ ] **T-28.3 — Verify SSE recovery, safe retry reconciliation, feedback persistence, and bounded observability**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Verify fresh-connection `client_request_id` reconciliation on lost commit ack, SSE interrupt/retry, feedback persistence, and add bounded-label metrics (`planner_route_total`, `synthesis_path_total`, `confirmation_events_total`, `commerce_mutations_total`, `ticket_worker_resolutions_total`).
+  - **Findings:** `F-005`, `F-008`.
+  - **Prerequisites:** `T-26.2`, `T-27.4`.
+  - **Expected Source Areas:** `services/api/app/core/observability.py`, `services/api/app/routers/chat.py`, `services/api/tests/test_ai_reliability_recovery.py`.
+  - **Test & Acceptance Criteria:** Journey 10 (interrupted mutation retry) and Journey 12 (provider failure fallback) pass; `/admin/metrics` exposes new counters without PII/IDs in labels.
+
+- [ ] **T-28.4 — Investigate Phase 18A session-loss incident (`F-008`) under targeted auth-fault stress**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Run targeted Playwright stress + stalled-auth-gateway tests against `apps/web/proxy.ts` and `AccountBoundary` to either reproduce/fix the historical ~285s session-loss incident or verify bounded timeout behavior and document findings.
+  - **Findings:** `F-008`.
+  - **Prerequisites:** `T-19.1`.
+  - **Expected Source Areas:** `apps/web/proxy.ts`, `apps/web/app/components/account-boundary.tsx`, `apps/web/e2e/`.
+  - **Test & Acceptance Criteria:** Stalled auth check fails within bounded timeout (`< 10s`) returning sanitized `503` without clearing session cookies; findings documented.
+
+---
+
+### Phase 29 (WS-10) — Measured Performance Optimization
+
+- [ ] **T-29.1 — Execute authorized live-Gemini stage-level latency and concurrency benchmark**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low (Blocked on live Gemini key authorization)
+  - **Objective:** Measure real P50/P95 latency, provider-call counts, `TTF-SSE`, semaphore wait times, and timeout behavior across Categories 1–6 under concurrency `2–4` (`n >= 30` or authorized budget).
+  - **Findings:** `F-005`, Unverified Live-Provider Performance.
+  - **Prerequisites:** `T-20.1`, `T-21.5`, `T-22.2`.
+  - **Expected Source Areas:** `services/api/tests/evals/`, `services/api/app/core/observability.py`.
+  - **Test & Acceptance Criteria:** Empirical P50/P95 and call-count report recorded separately from mocked baselines.
+
+- [ ] **T-29.2 — Tune concurrency/timeout configuration if justified by live measurements**
+  - **Priority:** P2 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Adjust `gemini_generation_max_concurrency` or per-stage deadlines only if `T-29.1` demonstrates queuing bottlenecks or premature timeouts.
+  - **Findings:** `F-005`.
+  - **Prerequisites:** `T-29.1`.
+  - **Expected Source Areas:** `services/api/app/core/config.py`.
+  - **Test & Acceptance Criteria:** Improved P95 without breaching `SharedProviderBudget` or retry limits.
+
+- [ ] **T-29.3 — Implement bounded in-memory query-embedding and public-RAG retrieval caches (no Redis)**
+  - **Priority:** P2 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** If `T-29.1` confirms embedding/retrieval latency is material, add thread-safe in-memory LRU+TTL caches for `embed_query` (keyed by `(model, normalized_query)`) and `visibility='public'` RAG retrieval (keyed by `(kb_version, normalized_query)`), invalidated on admin document upload/visibility/delete.
+  - **Findings:** `F-009`.
+  - **Prerequisites:** `T-29.1`.
+  - **Expected Source Areas:** `services/api/app/services/embeddings.py`, `services/api/app/services/retrieval.py`, `services/api/app/services/documents.py`.
+  - **Security Requirements:** **Never** cache `internal` docs, customer orders, stock, tickets, refunds, or auth state; **never** introduce Redis.
+  - **Test & Acceptance Criteria:** Cache hit eliminates `embed_query` / vector SQL call; admin doc mutation immediately invalidates retrieval cache; internal docs never enter public cache.
+
+---
+
+### Phase 30 (WS-11) — Complete Product Acceptance
+
+- [ ] **T-30.1 — Execute full backend offline, security, privilege, and concurrency regression suites**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Run full `Invoke-Phase610Tests.ps1 -Mode Verify -Offline` (shared process) plus all transaction concurrency, idempotency, mutation recovery, and worker crash tests.
+  - **Prerequisites:** Phases 19–29 complete.
+  - **Test & Acceptance Criteria:** `0` failures, `0` skipped security tests, `0` DB/container/volume residue, all RLS/grant inventories pass.
+
+- [ ] **T-30.2 — Execute full frontend unit, build, and Playwright browser E2E suites (host & Docker)**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+  - **Objective:** Run `npm test`, `tsc --noEmit`, `eslint`, `next build`, and full Playwright E2E covering all 13 customer journeys and admin workspaces on host and Docker.
+  - **Prerequisites:** `T-30.1`.
+  - **Test & Acceptance Criteria:** 100% pass across all 13 customer journeys in Chromium.
+
+- [ ] **T-30.3 — Execute authorized live-Gemini evaluation and NL paraphrase acceptance**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low (Requires live Gemini key authorization)
+  - **Objective:** Run `AgentEvalLive` and `RagEvalLive` plus live-provider paraphrase/multi-turn/ticket-worker checks.
+  - **Prerequisites:** `T-29.1`, `T-30.1`.
+  - **Test & Acceptance Criteria:** Live routing `>= 95%`, business read P95 `< 4s` (<= 1 LLM call), RAG P95 `< 8s`, `0` security gate violations.
+
+- [ ] **T-30.4 — Execute complete manual customer and administrator acceptance journeys**
+  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Perform manual acceptance across Journeys 1–13 and Phase 10–14/18B pending manual sign-offs, recording operator, date, and observed outcomes.
+  - **Prerequisites:** `T-30.2`.
+  - **Test & Acceptance Criteria:** All 13 journeys manually verified with DB-backed business outcomes.
+
+- [ ] **T-30.5 — Update `docs/architecture.md`, `docs/roadmap.md`, and READMEs for final release sign-off**
+  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+  - **Objective:** Consolidate final architecture invariants, verified acceptance evidence, and accepted limitations into `docs/architecture.md`, `docs/roadmap.md`, and application READMEs.
+  - **Prerequisites:** `T-30.1`–`T-30.4`.
+  - **Test & Acceptance Criteria:** Documentation accurately reflects verified state; Gate 6 signed off.
+
+---
+
+## 10. Task Dependencies
+
+```text
+T-19.1 (TestClient lifecycle fix) [FIRST TASK]
+  ├──► T-19.2 (conftest guard) & T-19.3 (Phase 18B/Cart acceptance)
+  ├──► T-20.1 (Path A skip synthesis) ──► T-20.2 (Call-count check)
+  │       └──► T-21.1 (RequestPlan) ──► T-21.2 (Structured Planner) ──► T-21.3 (Validate/Resolve) ──► T-21.4 (Retire regex veto) ──► T-21.5 (Eval)
+  │                                                                         │
+  │                                                                         └──► T-22.1 (AgentState v3) ──► T-22.2 (Follow-ups) ──► T-22.3 (Isolation)
+  │
+  ├──► T-23.1 (Commerce migration) ──► T-23.2 (Order transition fn/trigger)
+  │       ├──► T-23.3 (Admin fulfilment)
+  │       ├──► T-23.4 (pending_confirmations migration)
+  │       └──► T-23.5 (30m expiry + backfill)
+  │               ├──► T-24.1 (Simulated payment) ──► T-24.2 (Concurrency) & T-24.4 (Payment UI)
+  │               └──► T-24.3 (Expiry sweep)
+  │                       └──► T-25.1 (Cancel order) & T-25.2 (Returns)
+  │                               └──► T-25.3 (Refund settlement) ──► T-25.4 (Return disposition) ──► T-25.5 (Cancel/Return UI)
+  │
+  └──► T-28.4 (F-008 Session-loss investigation)
+
+[Converging Dependencies for AI Actions & Ticket Worker]:
+(T-21.3 + T-22.1 + T-23.4 + T-24.1 + T-25.1 + T-25.2 + T-25.3)
+  └──► T-26.1 (Confirmations service) ──► T-26.2 (ChatGraph confirmation nodes)
+          ├──► T-26.3 (AI order prep)
+          ├──► T-26.4 (AI cancel & return) ──► T-28.1 (ApplicationCapability) & T-28.2 (Path B ResponseEvidence)
+          ├──► T-26.5 (AI create_ticket + remove ticketIntent) ──► T-27.1 ──► T-27.2 (TicketGraph shared services) ──► T-27.3 (Verified resolution) ──► T-27.4 (Approval resumption) ──► T-27.5 (Worker recovery)
+          ├──► T-26.6 (AI payment/refund status reads)
+          └──► T-26.7 (Frontend confirmation card)
+
+(T-20.1 + T-21.5 + T-22.2) ──► T-29.1 (Live Gemini benchmark [needs key auth]) ──► T-29.2 & T-29.3 (Caching)
+All Phases 19–29 ──► T-30.1 ──► T-30.2 ──► T-30.3 (Live eval) ──► T-30.4 (Manual) ──► T-30.5 (Docs/Release)
+```
+
+---
+
+## 11. Critical Path
+
+The longest sequential dependency chain to a complete, demonstrable AI customer support product is:
+
+`T-19.1` → `T-23.1` → `T-23.2` → `T-23.5` → `T-24.1` → `T-25.1` / `T-25.2` → `T-25.3` → `T-26.1` → `T-26.2` → `T-26.5` → `T-27.1` → `T-27.2` → `T-27.3` → `T-27.4` → `T-30.1` → `T-30.2` → `T-30.4` → `T-30.5`.
+
+**Parallelizable Independent Tracks:**
+- **AI Read Track (`T-20.1` → `T-21.x` → `T-22.x`)** can execute in parallel with **Commerce DB/Payment/Refund Track (`T-23.x` → `T-24.x` → `T-25.x`)** right after `T-19.1`!
+- **`T-28.4` (F-008 investigation)** can execute independently at any point after `T-19.1`.
+
+---
+
+## 12. Testing Strategy
+
+- **Continuous Per-Task Verification:** Every task includes unit, integration, authorization, and regression checks; no task is marked done without running targeted tests after the final edit.
+- **Shared-Process Disposable Stack:** After `T-19.1`, multi-module integration suites must pass in a **single shared pytest process** via `Invoke-Phase610Tests.ps1` (independent-process runs are diagnostic only, not a substitute).
+- **Concurrency & Idempotency:** Explicit multi-task/thread tests for `simulate_payment` vs. `cancel_order`, `simulate_payment` vs. `expire_stale_pending_orders`, duplicate `client_request_id` replay, and double-settlement prevention.
+- **Mocked vs. Live Separation:** Never report mocked-provider latency (`0.175s`) as live Gemini performance. Live Gemini benchmarks (`T-29.1`, `T-30.3`) are reported in a dedicated slice once authorized.
+- **Historical Tests:** Preserve existing passing tests; rerun affected/dependent suites per task and full suites at milestone gates.
+
+---
+
+## 13. Acceptance Gates
+
+| Gate | Phase Scope | Measurable Pass Criteria |
+|---|---|---|
+| **Gate 0 — Reliable Regression Infrastructure** | Phase 19 | Shared-process integration run (`236` tests across 8 Stage 0 modules) passes `100%` with `0` `PoolClosed`/`503` errors; existing cart/order & frontend tests pass (`116` Vitest). **Status (2026-12-09): Closed (Passed)** — `T-19.1` (`236/236`), `T-19.2` (`12/12`, `96/96`), `tsc --noEmit`, `116/116` Vitest, `101/101` backend commerce/security, T-19.3 AI currency & refund integrity targeted shared-process suite (`273/273` across 8 modules), local migration `20261209110000` (`34/34` applied on `127.0.0.1:54322` with backup and runtime checks), host Playwright (`26 passed, 13 expected skips, 0 failed`), `verify_ticket_browser` (`1/1`), and `verify_handoff_browser` (`2/2`) all passed; `PD-04`/`PD-09` approved; final owner acceptance for `MA-1`–`MA-5` completed. |
+| **Gate 1 — AI Read Architecture** | Phases 20–22 | `0` synthesis LLM calls on single-reply reads; `>= 95%` routing accuracy on paraphrase suite (including all 9 Stage 0 paraphrases); `0` uncorroborated IDs; multi-turn order/policy follow-ups & dual-conversation isolation pass `100%`. |
+| **Gate 2 — Commerce Lifecycle** | Phases 23–24 | `order_status` trigger enforces valid transitions; simulated payment (`succeeded`/`failed`/retry) works; 30-min pending expiry restores stock once; `0` duplicate payments; `0` overselling under concurrency. |
+| **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04`: currently `USD 50.00` inclusive; proposed `INR 500.00` pending owner approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. |
+| **Gate 4 — AI Business Actions** | Phase 26 | AI order creation (handoff to UI payment), cancellation, return initiation, ticket creation, and payment/refund status reads work; `pending_confirmations` (10-min TTL) cannot be replayed; unsupported actions blocked; outcomes match DB receipts. |
+| **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (once `PD-04` threshold is approved), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. |
+| **Gate 6 — Final Product Acceptance** | Phases 28–30 | All 13 customer journeys pass E2E (backend + Playwright); `0` security/RLS/privilege failures; live Gemini P95/call-count targets measured under authorized run; `F-008` investigated; accepted limitations documented. |
+
+---
+
+## 14. End-to-End Customer Journeys
+
+| Journey | Flow | Mapped Tasks | Gate |
+|---|---|---|---|
+| **J1 — Direct purchase** | Browse → cart → checkout (`pending`) → simulate payment → `confirmed` | `T-19.3`, `T-24.1`, `T-24.4` | Gate 2 |
+| **J2 — AI-assisted purchase** | Request product → verified price/stock → prepare order → confirm → `pending` order → UI payment | `T-21.2`, `T-26.3`, `T-24.4` | Gate 4 |
+| **J3 — Order context** | Latest order → price → date → shipment status → cancel eligibility | `T-21.4`, `T-22.2` | Gate 1 |
+| **J4 — Unpaid cancellation** | Create `pending` order → cancel → stock restored once, `₹0` refund | `T-25.1`, `T-26.4` | Gate 3/4 |
+| **J5 — Pending-order expiration** | Create `pending` order → >30 min unpaid → expiry cancels & restores stock → payment rejected | `T-23.5`, `T-24.3` | Gate 2 |
+| **J6 — Paid cancellation** | Create & pay (`confirmed`) → confirm cancel → cancel + stock restore + auto/escalated refund → verify settlement | `T-25.1`, `T-25.3`, `T-26.4` | Gate 3/4 |
+| **J7 — Refund requiring approval** | Eligible refund `> auto_approval_limit` (`PD-04`) → escalation → admin approve → settlement → customer notified | `T-25.3`, `T-27.4` | Gate 3/5 |
+| **J8 — Return** | `delivered` order → return request → eligibility → approval → admin inspection disposition → settlement | `T-25.2`, `T-25.3`, `T-25.4` | Gate 3/4 |
+| **J9 — AI support ticket** | Damaged product report → AI investigates → ticket created/updated → AI assigned → action or escalation → verified outcome | `T-26.5`, `T-27.1`–`T-27.3` | Gate 5 |
+| **J10 — Interrupted mutation** | Confirm action → execution interrupted → retry → reconcile by `client_request_id` → no duplicate effect | `T-26.2`, `T-28.3` | Gate 4/6 |
+| **J11 — Conversation isolation** | Two simultaneous conversations → different orders → switch threads → zero entity/confirmation leakage | `T-22.3`, `T-26.1` | Gate 1/4 |
+| **J12 — Provider failure** | Gemini fails/times out → safe fallback or bounded SSE error → zero unsupported claims or duplicate mutations | `T-21.2`, `T-28.3` | Gate 6 |
+| **J13 — Security** | Malicious foreign resource ID → server-side ownership rejects (`404`/`403`) → zero data leak or mutation | `T-21.3`, `T-23.2`, `T-26.1` | Gate 6 |
+
+---
+
+## 15. Deferred & Explicitly Excluded Functionality
+
+- **Deferred (Post-Release):**
+  - **Phase 17 Historical Analytics** (archived on `feature/phase-17-analytics`).
+  - **Phase 18C Production Deployment** (Render/Vercel/CI/secrets rotation — executes after Gate 6).
+  - Account deletion/erasure (`COM-10`), index tuning under production volume, ticket optimistic version tokens, admin-to-admin ticket transfer, container image scanner gate (no authenticated scanner available).
+- **Explicitly Excluded (Do Not Introduce Without Approval):**
+  - Real payment gateway integration.
+  - Redis, Celery, Kafka, additional microservices, or new vector databases.
+  - Replacing Next.js, FastAPI, Supabase/PostgreSQL, psycopg 3, or LangGraph.
+  - Unrestricted ReAct agent loops, self-service password recovery, partial-item cancellations/returns, promo codes, shipping carrier APIs, or `packed` order status.
+
+---
+
+## 16. Remaining Uncertainties
+
+1. **Live Gemini Latency & Quota Behavior (`F-005`):** Actual P50/P95 wall-clock latency under live Gemini concurrency (`gemini_generation_max_concurrency=2`) cannot be verified until `T-29.1` runs with an authorized live key.
+2. **Historical Phase 18A Session-Loss Incident (`F-008`):** The ~285s hang has not been reproduced on current code (`proxy.ts` 503 + `AccountBoundary` fixes already applied); `T-28.4` will test stalled-auth-gateway behavior explicitly.
+3. **Runtime Knowledge Base PDFs (`F-011`):** Admin-uploaded PDFs in live/dev environments may vary from `corpus-v1.json`; `T-28.1` ensures app capabilities are projected from code regardless of uploaded prose.
+
+---
+
+## 17. Definition of Product Completion
+
+ShopPilot AI is complete for release when **Gates 0 through 6** are passed and verified:
+- All 13 End-to-End Customer Journeys pass with DB-backed business outcomes.
+- All confirmed P0/P1 findings (`F-001`–`F-008`, `F-010`–`F-012`) are resolved and verified.
+- Security, RBAC, RLS, idempotency, and confirmation replay tests pass with `0` violations.
+- Live Gemini performance and quality evaluations are measured (or any remaining live-key limitation is explicitly documented for release sign-off).
+
+---
+
+## 18. Implementation Execution Rules
+
+1. Execute tasks in dependency order; **do not** expose AI mutation tools (`Phase 26`) before authoritative business services (`Phases 23–25`) and `pending_confirmations` (`T-26.1`) are tested.
+2. **First Task:** Execute `T-19.1` (Test-Harness Lifecycle Stabilization) immediately after roadmap approval.
+3. Preserve all existing uncommitted Phase 18B and Shopping Cart / Order Creation changes.
+4. Keep business logic in `services/` and `repositories/`, never in FastAPI routers or Next.js components.
+5. Every schema change requires a forward `supabase/migrations/*.sql` file; never grant unrestricted `UPDATE` on `public.orders` to `shoppilot_api`.
+6. Do not modify [docs/roadmap.md](roadmap.md) until this consolidated roadmap is reviewed and approved.

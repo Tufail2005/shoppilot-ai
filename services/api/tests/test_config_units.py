@@ -191,7 +191,7 @@ class TestConcurrencyAndRetryDefaults:
         assert settings.ingestion_provider_concurrency_wait_seconds == 20.0
         assert settings.gemini_retry_max_attempts == 2
         assert settings.gemini_retry_initial_delay_seconds == 0.25
-        assert settings.gemini_retry_window_seconds == 3.0
+        assert settings.gemini_retry_window_seconds == 7.5
 
     def test_wait_budgets_stay_below_the_rag_deadline(self):
         settings = _settings()
@@ -512,7 +512,7 @@ class TestConcurrencyAndRetryDefaults:
         assert settings.ingestion_provider_concurrency_wait_seconds == 20.0
         assert settings.gemini_retry_max_attempts == 2
         assert settings.gemini_retry_initial_delay_seconds == 0.25
-        assert settings.gemini_retry_window_seconds == 3.0
+        assert settings.gemini_retry_window_seconds == 7.5
 
     def test_wait_budgets_stay_below_the_rag_deadline(self):
         settings = _settings()

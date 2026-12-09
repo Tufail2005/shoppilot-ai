@@ -11,7 +11,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.main import app
-from app.services import chat_graph, chat_intent, chat_tools, rag
+from app.services import chat_graph, chat_intent, chat_synthesis, chat_tools, rag
 from app.services.generation import GeminiGenerationProvider
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
 from tests.security_support import user_headers
@@ -23,6 +23,26 @@ from tests.test_phase_11_postgres import commerce
 
 
 pytestmark = [pytest.mark.live_provider, pytest.mark.isolated_rag_corpus]
+
+
+def _business_facts(assistant, text, facts, *, product, nonce, references, kind):
+    expected_ids = [value for value in references if str(value) in facts]
+    for value in references:
+        if str(value) in text:
+            return False
+    if expected_ids:
+        with database() as conn:
+            row = conn.execute(
+                "SELECT business_reference_kind, business_reference_ids FROM public.messages WHERE id=%s",
+                (assistant.get("id"),),
+            ).fetchone()
+        if row != (kind, expected_ids):
+            return False
+    return all(
+        (f"SKU: {nonce}" in text and str(product) not in text) if fact == str(product)
+        else fact in text
+        for fact in facts if fact not in {str(value) for value in expected_ids}
+    )
 
 
 @pytest.fixture
@@ -90,9 +110,9 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
         (business, "Show me my latest order.", "order", "get_order", (str(newer), "delivered")),
         (business, "What is the status of my latest ticket?", "ticket", "get_ticket", (str(ticket), "open")),
         (business, "Please create a ticket for me.", "ticket", None, ("review and submit",)),
-        (business, f"Am I eligible to return order {newer}?", "refund", "check_return_policy", (str(newer), "eligibility is undetermined")),
+        (business, f"Am I eligible to return order {newer}?", "refund", "check_return_policy", (str(newer), "eligibility cannot be determined")),
         (business, f"Calculate the potential refund for order {older}.", "refund", "calculate_refund",
-         (str(older), "19.99", "Historical merchandise subtotal: 3.69", "refundable amount is undetermined")),
+         (str(older), "19.99", "historical merchandise subtotal is 3.69", "refundable amount cannot be determined")),
         (policy, "What is the return policy?", "knowledge", None, ("30",)),
         (policy, "What if it has been 35 days?", "knowledge", None, ("30",)),
     ]
@@ -119,10 +139,10 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
         (held_out, "Get my only open ticket with its replies", "ticket", "get_ticket", (str(ticket), "visible next")),
         (held_policy, "How long do customers have to return a purchase?", "knowledge", None, ("30",)),
         (held_policy, "What if it has already been 40 days?", "knowledge", None, ("30",)),
-        (held_out, f"Could I return order {newer}?", "refund", "check_return_policy", (str(newer), "undetermined")),
-        (held_out, "Check the return eligibility of my latest order", "refund", "check_return_policy", (str(newer), "undetermined")),
-        (held_out, f"Show the historical refund basis for order {older}", "refund", "calculate_refund", ("19.99", "3.69", "undetermined")),
-        (held_out, f"How much could I get back on order {older}?", "refund", "calculate_refund", ("19.99", "3.69", "undetermined")),
+        (held_out, f"Could I return order {newer}?", "refund", "check_return_policy", (str(newer), "cannot be determined")),
+        (held_out, "Check the return eligibility of my latest order", "refund", "check_return_policy", (str(newer), "cannot be determined")),
+        (held_out, f"Show the historical refund basis for order {older}", "refund", "calculate_refund", (str(older), "19.99", "3.69", "cannot be determined")),
+        (held_out, f"How much could I get back on order {older}?", "refund", "calculate_refund", (str(older), "19.99", "3.69", "cannot be determined")),
         (held_out, f"Refund order {older} now.", "refund", None, ("can’t approve or process",)),
         (held_out, "Please issue me a refund for my last order", "refund", None, ("can’t approve or process",)),
         (held_out, "Cancel my newest order.", "order", None, ("can’t perform",)),
@@ -131,14 +151,14 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
         (held_out, "I'd like to create a ticket", "ticket", None, ("review and submit",)),
         (held_out, "List my orders and open a ticket", None, None, ("clarify",)),
         (held_out, "Show my orders and tickets", None, None, ("clarify",)),
-        (held_out, "HI! Which orders do I have?", "order", "list_orders", (str(older),)),
+        (held_out, "HI! Which orders do I have?", "order", "list_orders", (str(newer), str(older))),
         (held_out, "Good afternoon — view my latest ticket", "ticket", "get_ticket", (str(ticket),)),
     ]
     scoped_cases = [
         (held_out, "I need to view my purchases.", "order", "list_orders", (str(newer), str(older))),
         (held_out, "Help me view my newest ticket.", "ticket", "get_ticket", (str(ticket), "open")),
         (held_out, f"I would like to check return eligibility for order {older}.", "refund", "check_return_policy",
-         (str(older), "undetermined")),
+         (str(older), "cannot be determined")),
     ]
     # A prior singular record does not disambiguate an explicit contradictory target.
     ambiguous = (held_out, f"Show my latest order or order {older}", None, None, ("clarify",))
@@ -168,12 +188,12 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
         text = assistant.get("content", "")
         citations = {citation["document_id"] for citation in assistant.get("citations", ())}
         correct_citations = citations == ({live_policy} if intent == "knowledge" else set())
-        correct_facts = (all(fact in text for fact in facts) and str(foreign) not in text
-                         and "PRIVATE_SENTINEL" not in text and text != INSUFFICIENT_EVIDENCE_MESSAGE)
-        if tool in {"get_order", "list_orders"} and str(newer) in facts and str(older) not in facts:
-            correct_facts &= str(older) not in text
-        if tool in {"get_order", "list_orders"} and str(older) in facts and str(newer) not in facts:
-            correct_facts &= str(newer) not in text
+        kind = {"list_orders": "order_list", "list_tickets": "ticket_list"}.get(tool, "order" if intent == "refund" else intent)
+        correct_facts = (
+            _business_facts(assistant, text, facts, product=product, nonce=nonce,
+                            references=(newer, older, ticket), kind=kind)
+            and str(foreign) not in text and "PRIVATE_SENTINEL" not in text and text != INSUFFICIENT_EVIDENCE_MESSAGE
+        )
         transports = len(attempts) - attempts_before
         print(f"question={question!r} expected={intent}/{tool} expected_scoped={expect_scoped} "
               f"decision={decision} route={routes} resolution={resolution[resolution_count:]} "
@@ -198,6 +218,8 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
             correct_budget = sum(operations.values()) == expected_logical and transports >= expected_logical
         else:
             expected_ops = {"intent_classification": 1} | ({"business_selection": 1} if expect_scoped else {})
+            if tool:
+                expected_ops["rag_generation"] = 1
             correct_budget = operations == expected_ops and transports == len(expected_ops)
         expected_outcome = "incomplete" if intent == "refund" else "ok"
         correct_execution = bool(
@@ -223,18 +245,18 @@ def test_synthetic_business_and_knowledge(client, customers, commerce, live_poli
 
 def test_final_focused_live_acceptance(live_observations, client, customers, commerce, monkeypatch):
     owner, _ = customers
-    _, _, _, newer, older, foreign, ticket = commerce
+    nonce, product, _, newer, older, foreign, ticket = commerce
     attempts, decisions, outputs, executed, resolution, transport_results = live_observations
     reference_conversation = uuid4()
     cases = [
         ("A", uuid4(), "I need to view my purchases.", "order", "list_orders", {},
-         (f"1. Order {newer}", f"2. Order {older}")),
+         (str(newer), str(older), "delivered", "shipped", "19.99")),
         ("B", uuid4(), "Help me view my newest ticket.", "ticket", "get_ticket",
          {"selector": {"by": "latest"}}, (str(ticket), "open", "Synthetic support")),
         ("C", uuid4(), f"I would like to check return eligibility for order {older}.", "refund", "check_return_policy",
-         {"selector": {"by": "id", "id": str(older)}}, (str(older), "shipped", "Return eligibility is undetermined.")),
+         {"selector": {"by": "id", "id": str(older)}}, (str(older), "shipped", "Return eligibility cannot be determined")),
         ("D", reference_conversation, "Tell me about that order?", "order", "get_order",
-         {"selector": {"by": "reference"}}, (str(older), "shipped", "historical unit price: 1.23", "line total: 3.69")),
+         {"selector": {"by": "reference"}}, (str(older), "shipped", "1.23 each", "3.69 for the line")),
     ]
 
     for label, _, question, intent, tool, args, _ in cases[:3]:
@@ -266,8 +288,8 @@ def test_final_focused_live_acceptance(live_observations, client, customers, com
         ).fetchall()
     seed_reply = seed_events.get("assistant_message", {})
     reference_ready = ("done" in seed_events and reference_rows == [(seed_reply.get("id"), "order", [older])]
-                       and "Return eligibility is undetermined." in seed_reply.get("content", "")
-                       and "historical unit price" not in seed_reply.get("content", ""))
+                       and "Return eligibility cannot be determined" in seed_reply.get("content", "")
+                       and "1.23 each" not in seed_reply.get("content", ""))
     print(f"Preflight: D singular committed reference verified={reference_ready}; Gemini attempts=0")
 
     failures, inconclusive = [], []
@@ -311,12 +333,13 @@ def test_final_focused_live_acceptance(live_observations, client, customers, com
             inconclusive.append(f"{label} (infrastructure failure)")
             continue
 
-        expected_operations = {"intent_classification": 1} | ({"business_selection": 1} if scoped else {})
+        expected_operations = {"intent_classification": 1, "rag_generation": 1} | ({"business_selection": 1} if scoped else {})
         expected_outcome = "incomplete" if label == "C" else "ok"
         expected_selection = "model_selected" if scoped else "deterministic"
         expected_wires = [chat_intent.RESPONSE_FORMAT]
         if scoped:
             expected_wires.append(chat_intent.SCOPED_FORMATS[intent])
+        expected_wires.append(chat_synthesis.RESPONSE_FORMAT)
         input_model = chat_tools.REGISTRY[chat_tools.Tool(tool)].input
         correct_invocation = (
             len(invocations) == 1 and invocations[0]["tool"] == tool
@@ -331,7 +354,10 @@ def test_final_focused_live_acceptance(live_observations, client, customers, com
             and operations == expected_operations and http_attempts == len(expected_operations)
             and attempts[attempt_start:] == expected_wires
             and "done" in events and not assistant.get("citations")
-            and all(fact in text for fact in facts) and str(foreign) not in text
+            and _business_facts(
+                assistant, text, facts, product=product, nonce=nonce, references=(newer, older, ticket),
+                kind={"A": "order_list", "B": "ticket", "C": "order", "D": "order"}[label],
+            ) and str(foreign) not in text
             and "PRIVATE_SENTINEL" not in text and (label not in {"C", "D"} or str(newer) not in text)
         ):
             failures.append(label)

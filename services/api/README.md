@@ -1,9 +1,31 @@
 # ShopPilot AI API
 
+## Shopping cart and customer order creation
+
+Customer-initiated shopping cart and order creation are exposed via:
+
+- `GET /cart` — Retrieve the authenticated customer's persisted cart (`Cache-Control: private, no-store`).
+- `POST /cart/items` — Add a product to the cart (increments quantity if already present; validates stock without deducting inventory).
+- `PATCH /cart/items/{id}` — Update cart item quantity (validated against stock).
+- `DELETE /cart/items/{id}` — Remove a cart item.
+- `POST /orders` — Atomically create a `pending` order (`mode: "cart" | "buy_now"`).
+
+Migration `20261208100000_shopping_cart_and_order_creation.sql` adds
+`public.cart_items` (with RLS and ownership policies), `orders.client_request_id`
+and `orders.creation_fingerprint` idempotency columns with an immutability
+trigger, and least-privilege grants for `shoppilot_api` (`INSERT` on `orders`
+and `order_items`, `UPDATE (stock, updated_at)` on `products`, and CRUD on
+`cart_items`). Order creation locks requested `products` rows in deterministic
+UUID order (`FOR UPDATE`), computes authoritative `Decimal` prices and totals on
+the backend, rejects price changes (`409 PRICE_CHANGED`) and insufficient stock
+(`409`), deducts inventory, and clears purchased items only for `mode="cart"`.
+
+Payment processing, financial settlement, and AI-driven purchasing remain
+unsupported.
+
 ## Administrator overview (Phase 16 Part 1)
 
-`GET /admin/overview` accepts the existing administrator bearer. It has no
-actor override and returns `Cache-Control: private, no-store`. The closed
+`GET /admin/overview` accepts the existing administrator bearer. It has no actor override and returns `Cache-Control: private, no-store`. The closed
 response contains UTC RFC 3339 `as_of`, and:
 
 | Path | Exact meaning |
@@ -135,7 +157,18 @@ $runner = '.\services\api\tests\Invoke-Phase610Tests.ps1'
 & $runner -Mode Fresh -Offline -PortOffset 4161
 & $runner -Mode Phase16Upgrade -Offline -PortOffset 4171
 & $runner -Mode Phase16Rollback -Offline -PortOffset 4201
+& $runner -Mode Phase18Upgrade -Offline -PortOffset 4211
+& $runner -Mode Phase18Rollback -Offline -PortOffset 4221
 ```
+
+`Phase18Upgrade` rehearses the populated 30-to-31 migration and asserts that
+exactly 34 application tables enforce RLS and only the approved label function
+was added. `Phase18Rollback` serves the Phase 18A web/API pair, asserts the
+guarded 403 responses, and checks that replaying the same ticket request during
+the rollback window leaves authoritative records unchanged. By developer
+decision, the current release excludes self-service password recovery: users
+cannot independently recover forgotten passwords. Supabase signup and email
+confirmation where enabled are unchanged.
 
 To repeat only the administrator browser fixtures in Docker, use
 `-Mode Browser -DockerWeb -OverviewBrowser -Offline -PortOffset 4141`.
@@ -834,3 +867,21 @@ it has not been applied to the normal development or cloud database. Do not
 apply it to those targets during checkpoint preparation. The Phase 18A manual
 acceptance launcher (`-Mode Phase13Manual -Offline`) applies it together with
 the controlled provider, so no Gemini key or budget is needed.
+
+## Phase 18B release acceptance
+
+Run the four [manual acceptance workflows](../../apps/web/README.md#phase-18b-manual-acceptance)
+on the offline disposable stack. Keep the Phase 15 baseline unchanged; the
+current integrated offline run checks application behavior and verifies the
+mandatory security assertions under controlled providers. Give the independent
+reviewer the current run manifest, child reports and unresolved propositions;
+record reviewer identity, verdict and rationale alongside the original results.
+
+Live Gemini generation and embedding evaluation still require developer
+approval. Use the dedicated evaluation key, verified quota tuples and bounded
+RAG/agent selections documented in Phase 15 above, then review quality,
+citations, provider accounting and security. Production image scanning is a
+separate gate: scan the final web and API image digests with a current
+vulnerability database, including operating-system packages, and retain the
+reports and finding dispositions. Dependency audits and image SBOMs do not
+satisfy that gate.

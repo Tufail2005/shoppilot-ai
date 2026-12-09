@@ -269,6 +269,7 @@ async def send_message(
         conversation_id=conversation_id,
         client_message_id=payload.client_message_id,
         message=payload.message,
+        product_id=payload.product_id,
     )
 
     deadline_at = asyncio.get_running_loop().time() + get_settings().rag_request_deadline_seconds + 20

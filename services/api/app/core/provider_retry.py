@@ -32,7 +32,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, TypeVar
 
-from app.core.observability import attempts_label
+from app.core.observability import attempts_label, log_stage_event
 from app.core.observability import provider_metrics as _provider_metrics
 from app.core.provider_timeouts import is_timeout_error
 
@@ -575,14 +575,56 @@ def call_with_retries(
 
     _record_counter(_RETRY_CALLS, {"operation": operation})
 
+    def _log_retry_state(
+        *,
+        outcome: str,
+        reason: str,
+        attempts_count: int,
+        elapsed_seconds: float,
+        remaining_deadline: float | None,
+        error_type: str | None = None,
+        level: int = logging.WARNING,
+    ) -> None:
+        try:
+            log_stage_event(
+                logger,
+                stage="provider_retry",
+                operation=operation,
+                outcome=outcome,
+                kind=reason,
+                attempts=attempts_count,
+                duration_seconds=elapsed_seconds,
+                wait_seconds=remaining_deadline,
+                error_type=error_type,
+                level=level,
+            )
+        except Exception:  # pragma: no cover - logging must never alter retry flow
+            pass
+
     while True:
+        now = clock()
+        remaining = None if deadline_at is None else max(0.0, deadline_at - now)
         if cancel_event is not None and cancel_event.is_set():
+            _log_retry_state(
+                outcome="cancelled",
+                reason="cancelled_before_attempt",
+                attempts_count=attempts,
+                elapsed_seconds=now - started_at,
+                remaining_deadline=remaining,
+            )
             raise ProviderCallAborted(
                 "provider call was cancelled before an attempt")
 
-        if deadline_at is not None and clock() >= deadline_at:
+        if deadline_at is not None and now >= deadline_at:
             # The whole-request budget is spent: starting an attempt now
             # could only overrun it.
+            _log_retry_state(
+                outcome="stopped",
+                reason="request_deadline_exhausted",
+                attempts_count=attempts,
+                elapsed_seconds=now - started_at,
+                remaining_deadline=0.0,
+            )
             raise ProviderCallError(
                 KIND_TIMEOUT,
                 attempts=attempts,
@@ -597,11 +639,23 @@ def call_with_retries(
         except Exception as exc:
             kind = classify_provider_error(exc)
             hint = retry_after_seconds(exc)
+            fail_now = clock()
+            elapsed = fail_now - started_at
+            remaining = None if deadline_at is None else max(0.0, deadline_at - fail_now)
+            err_name = type(exc).__name__
 
             if kind == KIND_TIMEOUT:
                 # Provider timeouts are never retried. This is a
                 # non-retriable failure, not retry-budget exhaustion:
                 # the exhausted counter stays untouched.
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="non_retryable_timeout",
+                    attempts_count=attempts,
+                    elapsed_seconds=elapsed,
+                    remaining_deadline=remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     KIND_TIMEOUT,
                     attempts=attempts,
@@ -611,6 +665,14 @@ def call_with_retries(
             if kind == KIND_FATAL:
                 # Fatal errors are never retried. Like a timeout, this
                 # immediate non-retriable exit is not exhaustion.
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="non_retryable_fatal",
+                    attempts_count=attempts,
+                    elapsed_seconds=elapsed,
+                    remaining_deadline=remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     kind,
                     attempts=attempts,
@@ -621,6 +683,14 @@ def call_with_retries(
                 # The attempt budget is spent: no further attempt can
                 # follow.
                 _record_exhausted(operation, kind, attempts)
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="max_attempts_exhausted",
+                    attempts_count=attempts,
+                    elapsed_seconds=elapsed,
+                    remaining_deadline=remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     kind,
                     attempts=attempts,
@@ -632,19 +702,33 @@ def call_with_retries(
             if hint is not None:
                 delay = max(delay, hint)
 
-            elapsed = clock() - started_at
-
             if elapsed + delay >= policy.retry_window_seconds:
                 _record_exhausted(operation, kind, attempts)
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="retry_window_exhausted",
+                    attempts_count=attempts,
+                    elapsed_seconds=elapsed,
+                    remaining_deadline=remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     kind,
                     attempts=attempts,
                     retry_after_seconds=hint,
                 ) from exc
 
-            if deadline_at is not None and clock() + delay >= deadline_at:
+            if deadline_at is not None and fail_now + delay >= deadline_at:
                 # The retry could not complete inside the request budget.
                 _record_exhausted(operation, kind, attempts)
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="request_deadline_exhausted",
+                    attempts_count=attempts,
+                    elapsed_seconds=elapsed,
+                    remaining_deadline=remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     kind,
                     attempts=attempts,
@@ -657,16 +741,42 @@ def call_with_retries(
                 policy.max_attempts,
                 kind,
             )
+            _log_retry_state(
+                outcome="retrying",
+                reason="retry_scheduled",
+                attempts_count=attempts,
+                elapsed_seconds=elapsed,
+                remaining_deadline=remaining,
+                error_type=err_name,
+            )
 
             _sleep_with_cancel(delay, cancel_event, sleep)
 
             # Do not retry if sleeping exceeded the retry window.
+            after_sleep = clock()
+            after_remaining = None if deadline_at is None else max(0.0, deadline_at - after_sleep)
             if cancel_event is not None and cancel_event.is_set():
+                _log_retry_state(
+                    outcome="cancelled",
+                    reason="cancelled_during_backoff",
+                    attempts_count=attempts,
+                    elapsed_seconds=after_sleep - started_at,
+                    remaining_deadline=after_remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallAborted(
                     "provider call was cancelled during backoff")
 
-            if clock() - started_at >= policy.retry_window_seconds:
+            if after_sleep - started_at >= policy.retry_window_seconds:
                 _record_exhausted(operation, kind, attempts)
+                _log_retry_state(
+                    outcome="stopped",
+                    reason="retry_window_exhausted",
+                    attempts_count=attempts,
+                    elapsed_seconds=after_sleep - started_at,
+                    remaining_deadline=after_remaining,
+                    error_type=err_name,
+                )
                 raise ProviderCallError(
                     kind,
                     attempts=attempts,
@@ -696,6 +806,14 @@ def call_with_retries(
                     "operation": operation,
                     "attempts": attempts_label(attempts),
                 },
+            )
+            _log_retry_state(
+                outcome="recovered",
+                reason="retry_succeeded",
+                attempts_count=attempts,
+                elapsed_seconds=clock() - started_at,
+                remaining_deadline=None if deadline_at is None else max(0.0, deadline_at - clock()),
+                level=logging.INFO,
             )
 
         return value

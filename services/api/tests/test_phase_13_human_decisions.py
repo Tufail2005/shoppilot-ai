@@ -756,3 +756,21 @@ def test_uncertain_commit_is_reconciled_without_a_second_write(admin_client, fin
     if commit_outcome != "before":
         assert _post(admin_client, target, "approve", payload).json()["replayed"] is True
     assert finance.reserved() == (0 if commit_outcome == "before" else Decimal("50.01"))
+
+
+def test_admin_approval_cannot_bypass_order_currency_mismatch(admin_client, finance):
+    db = finance.db
+    target, refund = finance.proposal()
+    payload = _payload(db, target, reason="Attempt approval after order currency mismatch")
+    # Simulate an existing pending USD decision whose underlying order is INR.
+    db.execute("update public.orders set currency='INR' where id=%s", (finance.order,))
+    try:
+        response = _post(admin_client, target, "approve", payload)
+        assert response.status_code == 409, response.text
+        assert db.execute(
+            "select disposition,reserved_amount from shoppilot_ticket.refund_decisions where id=%s",
+            (refund,),
+        ).fetchone() == ("pending_review", Decimal(0))
+        assert finance.reserved() == Decimal(0)
+    finally:
+        db.execute("update public.orders set currency='USD' where id=%s", (finance.order,))

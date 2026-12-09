@@ -23,7 +23,7 @@ def test_owner_order_filters_summary_and_pagination(db, customer_client, monkeyp
     assert first_page.status_code == 200, first_page.text
     page = first_page.json()
     assert page["total"] == 3
-    assert set(page["items"][0]) == {"id", "customer_id", "created_at", "status", "total"}
+    assert set(page["items"][0]) == {"id", "customer_id", "created_at", "status", "total", "currency"}
 
     async def unexpected_item_query(*args, **kwargs):
         pytest.fail("Order list must not call the order detail item query")
@@ -127,6 +127,13 @@ def test_label_projection_real_roles_current_account_and_single_batch(db, client
         assert ticket_page["total"] == 1
         assert ticket_page["items"][0]["id"] == TICKET
         assert set(ticket_page["items"][0]["customer_label"]) == {"display_name"}
+        for route, filters in [
+            ("/orders", {"order_id": order_id, "status": "pending"}),
+            ("/tickets", {"order_id": ORDER, "status": "resolved", "priority": "medium"}),
+        ]:
+            empty = client.get(route, headers=admin, params={**params, **filters, "offset": 20})
+            assert empty.status_code == 200
+            assert empty.json() == {"items": [], "total": 1, "limit": 20, "offset": 20}
         db.execute("update auth.users set banned_until=now()+interval '1 hour' where id=%s", (actor,))
         for route in ("/orders", f"/orders/{ORDER}", "/tickets", f"/tickets/{TICKET}"):
             assert client.get(route, headers=admin, params=params).status_code == 403
@@ -149,7 +156,7 @@ def test_label_function_exact_privilege_and_bounds(db):
     assert not db.execute(
         "select has_column_privilege('shoppilot_api','public.profiles','full_name','SELECT')"
     ).fetchone()[0]
-    for schema, expected in [("public", 14), ("shoppilot_ticket", 8),
+    for schema, expected in [("public", 15), ("shoppilot_ticket", 8),
                              ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "

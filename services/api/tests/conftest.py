@@ -99,6 +99,7 @@ else:
 # app.core.config caches settings at import time.
 from fastapi.testclient import TestClient  # noqa: E402
 
+import app.auth as app_auth  # noqa: E402
 from app.auth import get_current_user  # noqa: E402
 from app.core.config import get_settings, settings  # noqa: E402
 from app.main import app  # noqa: E402
@@ -243,11 +244,148 @@ def _override_get_current_user(user_id: str):
     return override
 
 
+class _SharedLifecycleGuard:
+    """Detect premature shutdown or replacement of session-owned app resources."""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+        self.client: TestClient | None = None
+        self.app = None
+        self.auth_module = app_auth
+        self.db = None
+        self.checkpoint_pool = None
+        self.auth_executor = None
+        self.provider_limiters = None
+        self.reported_faults: dict[str, str] = {}
+
+    def capture(self, target_app, test_client: TestClient, *, auth_module=app_auth) -> None:
+        self.app = target_app
+        self.client = test_client
+        self.auth_module = auth_module
+        self.db = getattr(target_app.state, "db", None)
+        chat_graph = getattr(target_app.state, "chat_graph", None)
+        self.checkpoint_pool = (
+            getattr(chat_graph, "pool", None) if chat_graph is not None else None
+        )
+        self.auth_executor = getattr(auth_module, "_auth_executor", None)
+        self.provider_limiters = getattr(target_app.state, "provider_limiters", None)
+        self.reported_faults.clear()
+        self.active = True
+
+    def clear(self) -> None:
+        self.active = False
+        self.client = None
+        self.app = None
+        self.auth_module = app_auth
+        self.db = None
+        self.checkpoint_pool = None
+        self.auth_executor = None
+        self.provider_limiters = None
+        self.reported_faults.clear()
+
+    def _inspect_resources(self) -> list[tuple[str, str]]:
+        faults: list[tuple[str, str]] = []
+        state = self.app.state
+
+        if self.db is not None:
+            current_db = getattr(state, "db", None)
+            if current_db is None:
+                faults.append(("app.state.db", "Database pool (app.state.db) was removed unexpectedly during integration test execution."))
+            elif current_db is not self.db:
+                faults.append(("app.state.db", "Database pool (app.state.db) was replaced unexpectedly during integration test execution."))
+            elif getattr(current_db, "closed", False) is True:
+                faults.append(("app.state.db", "Database pool (app.state.db) closed unexpectedly during integration test execution."))
+
+        if self.checkpoint_pool is not None:
+            current_graph = getattr(state, "chat_graph", None)
+            current_pool = getattr(current_graph, "pool", None) if current_graph is not None else None
+            if current_pool is None:
+                faults.append(("checkpoint_pool", "Checkpoint connection pool (app.state.chat_graph.pool) was removed unexpectedly during integration test execution."))
+            elif current_pool is not self.checkpoint_pool:
+                faults.append(("checkpoint_pool", "Checkpoint connection pool (app.state.chat_graph.pool) was replaced unexpectedly during integration test execution."))
+            elif getattr(current_pool, "closed", False) is True:
+                faults.append(("checkpoint_pool", "Checkpoint connection pool (app.state.chat_graph.pool) closed unexpectedly during integration test execution."))
+
+        if self.auth_executor is not None:
+            current_exec = getattr(self.auth_module, "_auth_executor", None)
+            if current_exec is None:
+                faults.append(("_auth_executor", "Authentication executor (_auth_executor) was cleared unexpectedly during integration test execution."))
+            elif current_exec is not self.auth_executor:
+                faults.append(("_auth_executor", "Authentication executor (_auth_executor) was replaced unexpectedly during integration test execution."))
+            elif getattr(current_exec, "closed", False) is True:
+                faults.append(("_auth_executor", "Authentication executor (_auth_executor) closed unexpectedly during integration test execution."))
+
+        if self.provider_limiters is not None:
+            current_limiters = getattr(state, "provider_limiters", None)
+            if current_limiters is None:
+                faults.append(("provider_limiters", "Provider limiters (app.state.provider_limiters) were removed unexpectedly during integration test execution."))
+            elif current_limiters is not self.provider_limiters:
+                faults.append(("provider_limiters", "Provider limiters (app.state.provider_limiters) were replaced unexpectedly during integration test execution."))
+            else:
+                shutting_down = getattr(current_limiters, "shutting_down", None)
+                if shutting_down is not None and callable(getattr(shutting_down, "is_set", None)) and shutting_down.is_set():
+                    faults.append(("provider_limiters", "Provider limiters (app.state.provider_limiters) entered shutdown unexpectedly during integration test execution."))
+
+        return faults
+
+    def check(self, nodeid: str, *, phase: str) -> None:
+        if not self.active or self.app is None:
+            return
+
+        faults = self._inspect_resources()
+        if not faults:
+            return
+
+        new_messages: list[str] = []
+        prior_notes: list[str] = []
+        for resource, description in faults:
+            prior_offender = self.reported_faults.get(resource)
+            if prior_offender is None:
+                self.reported_faults[resource] = nodeid
+                new_messages.append(
+                    "Shared application lifecycle violation:\n"
+                    f"{description}\n"
+                    f"Offending test: {nodeid} ({phase})\n"
+                    "Expected lifecycle owner: session-scoped client fixture."
+                )
+            else:
+                prior_notes.append(
+                    f"Shared application lifecycle already violated by {prior_offender} "
+                    f"({resource}); skipping {nodeid} ({phase}) to prevent cascading failures."
+                )
+
+        if new_messages:
+            pytest.fail("\n\n".join(new_messages), pytrace=False)
+        pytest.fail("\n".join(prior_notes), pytrace=False)
+
+
+_shared_lifecycle_guard = _SharedLifecycleGuard()
+
+
 @pytest.fixture(scope="session")
 def client():
     _require_test_database()
     with TestClient(app) as test_client:
-        yield test_client
+        _shared_lifecycle_guard.capture(app, test_client)
+        try:
+            yield test_client
+        finally:
+            _shared_lifecycle_guard.clear()
+
+
+@pytest.fixture(autouse=True)
+def guard_shared_app_lifecycle(request: pytest.FixtureRequest):
+    if not _shared_lifecycle_guard.active or "client" not in request.fixturenames:
+        yield
+        return
+
+    if request.getfixturevalue("client") is not _shared_lifecycle_guard.client:
+        yield
+        return
+
+    _shared_lifecycle_guard.check(request.node.nodeid, phase="setup")
+    yield
+    _shared_lifecycle_guard.check(request.node.nodeid, phase="teardown")
 
 
 @pytest.fixture(scope="session")

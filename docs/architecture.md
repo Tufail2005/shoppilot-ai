@@ -450,6 +450,19 @@ role-derived visibility and provider admission. Answers and validated source
 labels render as text. There is no administrator conversation store, customer
 conversation access, commerce tool dispatch, or action execution in this view.
 
+### Web authentication (Phase 18B)
+
+Session-cookie writes and clears carry the SSR library's cache headers through
+the Next proxy, including replacement redirects. Private and personalized
+responses remain uncached. A transient protected Auth check failure returns a
+sanitized 503 without forwarding staged cookie changes. The proxy does not
+bound a gateway that accepts the connection but stalls before reporting an
+Auth failure; a disposable stopped-upstream check exceeded 30 seconds.
+
+By developer decision, the current release excludes self-service password
+recovery. Users cannot independently recover forgotten passwords. Supabase
+signup, email confirmation where enabled, sign-in and sign-out remain supported.
+
 ### Knowledge
 
 - documents
@@ -738,6 +751,15 @@ Citation and quote checks establish evidence linkage. They do not establish
 semantic entailment or factual correctness. Structured evidence reduces
 delimiter injection exposure. Semantic injection and missed policy conflicts
 remain possible. Authorized evidence and questions can contain PII.
+
+On transient Gemini answer-generation errors, customer chat can quote one
+complete, recognized return-window sentence for a standalone general returns
+question. The quote must come from this request's packed, authorized evidence;
+recognized conflicting or superseded windows disable the fallback. The
+excerpt covers the return window only. It does not determine eligibility or
+provide cancellation instructions. Chat rechecks citation authorization at
+commit as it does for generated answers. Embedding and retrieval errors still
+produce the retryable error; the fallback does not override a request deadline.
 
 Only explicitly permitted, validated decision fields may cross the internal policy boundary.
 
@@ -1340,7 +1362,9 @@ requires the checkpoint-only cleanup described in `services/api/README.md`.
 
 ## Agent Tools
 
-Phase 11 retains the graph above, including node names, edges and V2 saver.
+Phase 11 uses the V2 saver described above. The chat graph runs response
+synthesis after business tool handling and before final validation. Its
+checkpoint state stores the stage and request identifiers only.
 The classifier returns `{intent}` for knowledge, order, ticket, refund,
 chitchat or null, and `{intent:"product", product_scope:"general_information"}`
 for generic product care. Only the catalog branch proposes an operation:
@@ -1367,8 +1391,23 @@ has one transport attempt, five seconds including up to one second of
 admission, 256 output tokens, and a 2 KiB parser limit. It starts only with at
 least nine seconds left in the graph deadline (five for selection, three for
 the read, one for cleanup and validation), outside the reserved final database
-window. No repair calls. The handler invokes at most one registry entry, with no
-business-answer generation, embedding, or agent loop.
+window. The handler invokes at most one registry entry and issues a single
+synthesis attempt for a successful result. The RAG route retains its own
+validated answer and citations.
+
+For catalog attributes, the server resolves a selected product ID against the
+catalog before using it. A complete generic question binds to that verified ID.
+A literal named target or labeled SKU in the current question takes precedence.
+The registry corroborates explicit search parameters and still checks the
+customer's capability and conversation scope before reading. The catalog read
+uses the exact selected ID or an exact labeled SKU. Policy questions follow
+the knowledge route.
+
+The typed result supplies the facts and complete response options for Gemini.
+Validation accepts a complete server-derived option, preserving field values
+and their owning rows together. A rejected option or synthesis failure uses the
+question-aware deterministic response. Publication still rechecks protected
+references before persisting the assistant message and emitting it on SSE.
 
 The exact wire schemas are `RESPONSE_FORMAT` and `SCOPED_FORMATS` in
 `services/api/app/services/chat_intent.py`; real-SDK mock transport tests assert
@@ -2387,6 +2426,37 @@ Prioritize:
 Do not assume a reported fix is verified until relevant tests have been executed.
 
 Preserve existing working functionality.
+
+## Shopping Cart and Customer Order Creation
+
+Customer-initiated purchasing is supported via `public.cart_items` and
+`POST /orders` (migration `20261208100000_shopping_cart_and_order_creation.sql`):
+
+- **Cart persistence and isolation**: `public.cart_items` stores
+  `(customer_id, product_id, quantity)` with RLS enabled and forced. FastAPI
+  enforces customer-only role checks and `customer_id = user_id` ownership on
+  `GET /cart`, `POST /cart/items`, `PATCH /cart/items/{id}`, and
+  `DELETE /cart/items/{id}`. Adding to cart does not reserve or deduct stock.
+- **Transactional order creation**: `POST /orders` supports `mode: "cart"`
+  (clears purchased items from `cart_items`) and `mode: "buy_now"` (preserves
+  unrelated cart items). Inside one PostgreSQL transaction, the backend locks
+  requested `products` rows in ascending UUID order (`FOR UPDATE`), validates
+  stock and optional `expected_price` (`409 PRICE_CHANGED` if stale), computes
+  authoritative `Decimal` totals from database prices, inserts one `pending`
+  order and its `order_items`, deducts `products.stock`, writes an audit log,
+  and enforces idempotency via `(customer_id, client_request_id)` and a
+  SHA-256 `creation_fingerprint`.
+- **Least-privilege role grants**: `shoppilot_api` holds `SELECT/INSERT/UPDATE/DELETE`
+  on `public.cart_items`, `INSERT` on `public.orders` and `public.order_items`,
+  and column-level `UPDATE (stock, updated_at)` on `public.products` (it cannot
+  modify `products.price` or mark orders as paid/settled).
+- **AI support boundary**: Newly created orders are immediately readable by
+  authorized AI support tools (`get_order`, `list_orders`, `check_return_policy`,
+  `calculate_refund`) and ticket creation. Purchasing requests in chat are
+  deterministically routed to `ReplyTemplate.PURCHASE`, directing customers to
+  `/products` and `/cart` without fabricating order IDs or executing checkout.
+- **Scope exclusions**: Payment processing, financial settlement, and AI-driven
+  purchasing remain unsupported.
 
 ## Docker and Deployment
 

@@ -125,11 +125,13 @@ Completed:
 - Phase 14 — Guardrails (Parts 1–6 implemented; automated verification and focused live confirmation passed). Checkpointed on `main`; manual acceptance remains pending.
 - Phase 16 — Administrator workspace (complete). Consolidated operator acceptance passed 2026-12-03; checkpoint `68c86b51e87529bf64b159511cbd4de7083a5a64`.
 - Phase 18A — Reference-driven frontend redesign (complete). Automated verification and manual acceptance passed (2026-12-07).
+- Shopping Cart & Customer Order Creation — Implemented (`20261208100000_shopping_cart_and_order_creation.sql`, `/cart`, `POST /orders`, product purchase controls, and AI chat purchase-guidance boundary); payment processing, financial settlement, and AI-driven purchasing remain unsupported. Manual acceptance in progress.
 
 ## Current target:
 
-Phase 18B — Comprehensive application testing and quality remediation (pending
-separate scope approval). Phase 18C follows separately.
+Phase 18B — Comprehensive application testing and quality remediation (implemented
+and automatically verified; manual acceptance and the gates listed in its section
+remain open). Phase 18C follows separately.
 
 ## Outstanding acceptance and deferred work
 
@@ -141,15 +143,21 @@ it is not Phase 13 or Phase 14 manual sign-off.
 
 - Phase 18A manual acceptance passed (2026-12-07) covering the public pages,
   customer workflows, and administrator workflows in `apps/web/README.md`.
+  Phase 18A automated acceptance also passes on the Phase 18B tree.
 - Phase 18A session-loss incident remains unresolved. One earlier focused
   browser run hung for about 285 seconds with the login visible in the captured
   state; four subsequent identical runs passed. The new guards fail fast with
   diagnostics. The root cause is not established; `AccountBoundary`
-  `SIGNED_OUT` handling remains a hypothesis, not a verified cause.
+  `SIGNED_OUT` handling remains a hypothesis, not a verified cause. Phase 18B
+  removed the reproducible stall classes it found (duplicate in-flight sends,
+  SSE framing, cookie header forwarding) without claiming the incident itself.
 - A comprehensive accessibility audit remains pending. The recorded responsive,
-  role, label and focus checks passed and do not constitute a full audit.
-- Phase 18A dependency triage remains pending: 16 npm advisories (8 moderate,
-  4 high, 4 critical). No dependency or lockfile change was made.
+  role, label and focus checks, including the Phase 18B 360–1920 px sweep, passed
+  and do not constitute a full WCAG audit with assistive technology.
+- Dependency triage closed in Phase 18B: `npm audit` and Python OSV report zero
+  findings for the current lockfiles (evidence in the Phase 18B section). The
+  production image scanner gate remains open because no authenticated scanner
+  is available.
 - Phase 10, 11, 12 and 13 manual workflows remain unconfirmed. Phase 13's three
   operator workflows are in the API README runbook.
 - Phase 14 workflows A–C (chat authorization, autonomous/human workflow,
@@ -1735,34 +1743,258 @@ artifacts and are excluded from Git.
 
 Phase 18A status (2026-12-07): complete. Automated verification and manual
 acceptance passed. Checkpointed on `main` (`feat(web): complete Phase 18A interactive frontend redesign`).
-Phase 18B not started. Phase 18C deployment not started.
+Phase 18B implementation followed on the same base (see below). Phase 18C
+deployment not started.
 
 Deferred: notification delivery and preferences, persistent administrator
-conversations, profile edits and avatars, social login, password recovery and
-change, account deletion, checkout, historical analytics, and payment/refund
-execution. Password recovery remains a deployment-readiness concern. The
-existing Docker web dependency install reported 16 npm advisories (8 moderate,
-4 high, 4 critical); triage and remediation belong to Phase 18B. No dependency
-versions or lockfiles were changed during Phase 18A.
+conversations, profile edits and avatars, social login, password change (only
+reset is implemented), account deletion, checkout, historical analytics, and
+payment/refund execution. The 16 npm advisories seen during the Phase 18A Docker
+build were triaged and remediated in Phase 18B; no dependency versions or
+lockfiles were changed during Phase 18A itself.
 
 ### Phase 18B — Comprehensive application testing and quality remediation
 
-These verification tasks require separate scope approval after Phase 18A.
+Approved scope: dependency remediation, authentication/session and chat
+streaming correctness, AI-quality fixes, integrated
+verification, guarded rollback, accessibility, and documentation. Work started
+from `10477eff1fd384e37c10e18e285a5bc68369b547`; the changes remain uncommitted
+in the working tree.
 
-18.1 Backend tests: pytest for endpoints, tools, guardrails (aim for critical-path coverage)
+18.1 Backend tests: pytest for endpoints, tools, guardrails (aim for
+critical-path coverage)
 
-18.2 Frontend tests: key flows (login, chat, ticket creation)
+18.2 Frontend tests: key flows (login, chat, ticket creation)
 
-Outstanding issues carried forward from Phase 18A for Phase 18B:
+Dependencies. Next.js `16.3.4 → 16.4.5`, `eslint-config-next 16.4.5`, Vitest
+`^4.1.12`, `pyjwt ≥2.15.0` and `pypdf ≥6.21.4`, with transitive lock updates.
+`npm audit` reports zero findings for the full tree and for `--omit=dev`;
+the Python OSV scan reports zero findings across 80 packages (75 production).
+Both images produce SBOMs, but no authenticated image scanner was available, so
+the production image-scan gate is open.
 
-- **Session-loss root-cause investigation**: one earlier focused browser run hung for ~285 s with login visible while four subsequent identical runs passed; `AccountBoundary` `SIGNED_OUT` handling remains an unverified hypothesis and needs root-cause confirmation.
-- **Comprehensive accessibility audit**: recorded responsive, role, label, and focus checks passed, but a full WCAG/accessibility audit remains pending.
-- **Dependency vulnerability triage**: 16 npm advisories (8 moderate, 4 high, 4 critical) were reported during Docker web build; triage and lockfile remediation belong to Phase 18B.
-- **Password recovery readiness**: the disabled password-recovery placeholder was removed in Phase 18A; implementing or resolving password recovery remains a deployment-readiness item.
+Session and streaming. The Next proxy forwards the SSR library's staged cookie
+and cache headers, never caches private or personalized responses, and returns a
+sanitized 503 on a transient protected-auth failure. Chat streaming handles
+split SSE frames, aborts and reconnects, and the client keeps one in-flight send
+per conversation. Phase 18A's 285-second session-loss incident remains without a
+confirmed root cause; the reproducible stall classes found in this phase were
+removed, which is not the same as root-cause confirmation.
+
+Release decision. The developer excluded self-service password recovery from
+this release and from Phase 18B and 18C acceptance. Users cannot independently
+recover forgotten passwords. Historical prototype evidence only: the focused
+disposable run passed two Chrome cases against local Auth and Mailpit and
+verified teardown; external delivery was never exercised.
+
+AI quality. The elapsed-return deadline rewrite remains. A warranty-conflict
+override was prototyped and reverted: the frozen evaluator scored its published
+citations as invalid, so `rag-30` remains an abstention and a known semantic
+finding rather than a forced answer. Thirty focused AI-quality tests pass, and
+the full backend suite is green in the `Verify` run below.
+
+Database evidence. `Fresh`, `Phase18Upgrade` and `Phase18Rollback` all exit 0 on
+run-owned stacks. The populated 30-to-31 upgrade retained authoritative rows,
+kept exactly 34 application tables with RLS forced, and added only the approved
+`admin_commerce_customer_labels` function. The rollback served the exact Phase
+18A web and API pair, returned the guarded 403 for disabled operations, and
+changed no authoritative record: the idempotent replay wrote one `create_ticket`
+tool run with outcome `replayed`, and one new ticket was queued exactly once.
+Every stack removed its containers and volumes.
+
+Integrated verification. `Verify` exits 0 with 2,405 passed and 50 skipped in the
+default suite and 610 passing tests in the separate JWT, RLS, privilege,
+admission and HITL selection. Mixed-workload p95 deltas were 7.78 ms for orders
+and 4.43 ms for tickets (`material=False`), and one bounded pool saturation
+returned a sanitized 503 and recovered. The integrated offline evaluation exits 0
+with 126/126 cases accounted (116 pass), a 398/398 security gate, integrity pass
+and cleanup pass; its three failures are the documented `rag-20`, `rag-30` and
+`M06` known findings, and six cases remain in the semantic-review queue.
+
+Web verification. 113 Vitest tests in 14 files pass, ESLint reports no errors or
+warnings, and `tsc --noEmit` is clean. Host Playwright passes 26 ordinary tests
+(13 skipped by configuration), and a separate run passes 4 administrator
+overview, 7 administrator workspace and 1 Phase 18A reference acceptance spec.
+The Docker production images pass the same 26 tests plus the overview and
+workspace fixtures after a real production build. The 360, 390, 768, 1024, 1440
+and 1920 px sweep over five public pages with reduced motion found no horizontal
+overflow, a single `h1`, a `main` landmark and named controls.
+
+Open gates and understood deviations (Phase 18B is not complete while any
+remain):
+
+- Frozen Phase 15 evaluation: the evaluator digest matches the committed
+  baseline, but the execution-contract digest does not. Its allowlisted inputs
+  include the dependency pins, PDF regression tests and the disposable runner.
+  The committed baseline was not edited.
+- Production image scanning has no authenticated scanner; SBOMs are retained as
+  evidence and the gate stays open.
+- Live Gemini generation and embedding evaluation require separate approval.
+- Phase 18A manual acceptance still holds, and Phase 18B manual acceptance has
+  not been confirmed by the user.
+
+Phase 18B status (2026-12-07): implemented and automatically verified; manual
+acceptance, live-provider approval and the image-scan gate remain open. Nothing
+is staged, committed or pushed.
+
+Post-removal candidate verification (2026-12-07). The production web build
+lists 22 application pages (excluding Next.js's internal not-found page) and
+no recovery handler. Production HTTP checks returned 404 for all three
+removed paths, including POST to the retired handler. The login link and
+recovery configuration are absent. Fresh replay verified all 31 migrations
+and 34 RLS-enabled application tables. The migration and RLS inventory, upgrade
+and guarded rollback contracts are unchanged.
+
+Signup passed with the default instant session and with confirmation enabled
+on a separate disposable Auth stack. Mailpit delivered the confirmation locally;
+password sign-in was denied before confirmation and succeeded afterward. An
+unreachable Auth gateway produced a protected 503 with `no-store` and no
+replacement cookie. Stopping Auth behind a still-running gateway exceeded the
+30-second client budget; the gateway itself did not return within a separate
+five-second probe.
+
+The integrated offline run accounted for 126/126 cases: 116 passed, three
+known quality findings failed (`rag-20`, `rag-30`, `M06`), six were
+inconclusive and one was unverified. All 398 mandatory security assertions,
+integrity and cleanup passed. The separate RAG adversarial, authorization and
+query checks passed all 163 tests. Strict comparison against the unchanged Phase
+15 baseline exited 6 because the execution contract differs. The local
+independent-review package is at
+`%LOCALAPPDATA%\Temp\opencode\phase18b-no-recovery\semantic-review`; it contains
+nine queue entries and the evidence for the three known findings. The four
+manual workflows are in [the web README](../apps/web/README.md#phase-18b-manual-acceptance).
+
+`Verify -Offline` passed: the default backend suite had 2,431 passes and
+50 skips, and the dedicated security selection had 610 passes. The final
+web candidate passed 103 Vitest tests across 13 files, TypeScript, ESLint
+and the Next.js production build. Both npm dependency audits and the locked
+Python OSV audits found zero known vulnerabilities (80 packages with dev,
+75 without). Docker Scout required authentication; the image vulnerability
+scan remains open.
+
+Host Playwright passed 24 ordinary tests (13 fixture-gated skips), three
+ticket and handoff fixtures, four administrator overview tests, seven
+administrator workspace tests, and the 22-page reference workflow. The
+reference test initially abstained on a return-policy sentence outside the
+existing guarded predicate. The disposable seed wording was made equivalent
+within the predicate; the guard and browser assertions were unchanged.
+
+Docker Playwright passed the same 24 ordinary tests and three ticket/handoff
+fixtures. The focused Docker rerun passed all 12 overview, workspace and
+reference tests with the corrected fixture. Both verification images have
+recorded IDs and SBOMs. Teardown checks found no run-owned containers, volumes,
+networks, image tags or scratch workspaces.
+
+During concurrent verification the mixed-workload order p95 flagged material
+contention (+79.15 ms; ticket p95 +72.49 ms did not meet both thresholds).
+The isolated rerun measured -1.72 ms for orders and -0.14 ms for tickets,
+neither material. The saturation check returned one sanitized 503 and
+recovered, with acknowledged writes verified. Historical upgrade, rollback and
+performance evidence above remains applicable.
+
+Selected-product routing and response synthesis (2026-12-08). Live Gemini
+copied a selected name from the classifier history into an explicit search
+proposal. Corroboration rejected the proposal because the name was absent
+from the current question. The labeled SKU failed separately because the
+literal SKU label remained after the query term was removed. Both paths logged
+`search_products/invalid_input` before the catalog read. The live lazy
+provider also lacked synthesis forwarding, so successful business reads
+used deterministic replies directly.
+
+The corrected application verified selected stock, SKU stock, pronoun price,
+availability, an explicit different product, and targeted clarification for
+missing and invalid selections through authenticated local SSE. Everyday
+Sneakers had 40 units and a price of 59.99 in the existing catalog. Running
+Shoes returned 79.99 with Everyday Sneakers selected. Successful reads logged
+one catalog result per turn. Chromium verified the reported three prompts,
+their outgoing product IDs and streamed replies, and the selected-product
+banner and transcript after reload. The local return-policy question produced
+a cited RAG answer, and an order listing returned a summary of four owned
+orders. Live synthesis timeouts and transient server errors exercised the
+deterministic fallback.
+
+The disposable backend run passed 490 checks across the product, synthesis,
+chat persistence, SSE, conversation memory, intent, tools and RAG suites.
+Frontend lint, 105 Vitest checks and the production build passed.
+The focused Gemini tools acceptance run verified order listing and return
+eligibility. Ticket detail and referenced order detail remain inconclusive
+after classifier timeouts, so the opt-in test reported a skip.
+
+The 12:27 UTC order attempt persisted the customer message and had no tool
+run or assistant row. Separate live replays reproduced classifier failures
+that emitted terminal SSE errors before the order read, including a timeout
+and a transient Gemini server error. The original interruption remains
+unclassified because there is no correlated terminal trace. Manual acceptance
+remains IN PROGRESS.
+
+#### RAG request failures — December 8, 2026
+
+The local database confirmed four distinct user turns in the original window:
+
+| UTC | Turn | Persisted user message ID | Assistant |
+| --- | --- | --- | --- |
+| 14:27:35.182 | Return policy | `9a17e5c8-8d43-411b-a2f5-b96e654f78ac` | No row |
+| 14:27:57.461 | List orders | `80736c29-7450-497d-913e-5107a9ca7bc6` | `59321dd0-a37b-47bf-ac33-0eacaeb96ae4`, committed 2.019 s after the user row |
+| 14:28:03.401 | Return policy | `4edb814a-bfc1-4c74-a091-74ec38e097fe` | No row |
+| 14:28:19.670 | Cancellation guidance | `57eaf1ab-973f-48a5-a10e-69ce6a7699d5` | No row |
+
+The only tool run was `list_orders`, successful at 10 ms. No retained
+request-correlated trace was found for these four turns. The API serving the
+metrics snapshot started at 14:29:03.947 UTC. Its post-restart metrics
+included one transient classification failure after one attempt (1.441 s);
+the snapshot cannot attribute it to a specific request or to the original
+window. A later return-policy user row at 14:29:49.871 UTC also had no assistant
+row, but it falls outside the original window and cannot be tied to that
+aggregate failure.
+
+The table records every live chat probe against local PostgreSQL and real
+Gemini. Times are caller-observed stage latencies in seconds except vector
+SQL, which is in milliseconds. A dash means the stage did not run. None of
+these prompts invoked memory reformulation. Each measured provider call had
+one effective attempt. `5xx` was Gemini's `InternalServerError`, with
+`retry_window_exhausted`; the order stage timeouts were `APITimeoutError`,
+with no retry. No overall request deadline expired. The configured maximum
+was two attempts, with a 7.5 s retry window; that maximum does not override
+the window or make transport timeouts retryable.
+
+| Probe | Request ID | Classify (s) | Embed (s) | Vector SQL (ms) | RAG generation (s) | HTTP total (s) and SSE result |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Before: return 1 | `a3ae815c1084462e91823a75baa7f2bb` | 9.393, 5xx | — | — | — | 9.580, error |
+| Before: list orders | `9df6a311d3294cf994ee064a9f322b99` | 12.009, timeout | — | — | — | 22.130, done; deterministic routing and synthesis (10.004 s synthesis timeout) |
+| Before: same order key | `63b98ae9d34a44d7a185a0c8ed83c1fe` | — | — | — | — | 0.019, replayed the same reply |
+| Before: return 2 | `e4c16d28ca0d42f1b0b1ceae542d7733` | 1.676, 5xx | — | — | — | 1.746, error |
+| Before: cancellation guidance | `d548270c20804a589ccb024a6b3f0018` | 1.895, 5xx | 0.624 | 7.015 | 1.669, 5xx | 4.276, error |
+| Before: retry return 1 | `289a4b245b374805a80fe7baa9e11142` | 1.692, 5xx | — | — | — | 1.755, error, same user row |
+| After: return | `eaaac5cd6eda46bc816592e4d6f83d18` | 1.724, 5xx | 0.532 | 7.310 | 1.350, 5xx | 3.830, cited excerpt committed |
+| After: same return key | `050e32ce7cd04985b0919a3cc2c33062` | — | — | — | — | 0.019, replayed the same cited reply |
+| After: cancellation guidance | `4ae4dd83c55b4ad3b31ca55f9d90763a` | 1.654, 5xx | 0.582 | 4.119 | 1.617, 5xx | 3.931, error |
+| After: retry cancellation | `27c466a8be304e1e8d8e5a650b30d17a` | 1.140, 5xx | 0.594 | 4.687 | 25.680, 5xx | 27.510, error, same user row |
+
+An initial probe harness failed during setup before sending a chat request.
+Every live vector query above returned five chunks. The replayed failures
+ended with a single SSE error before assistant persistence. Failed same-key
+retries retained one user row; there were no cancellation tool runs or
+tickets and the test order stayed pending. The application gap was a
+missing deterministic classification fallback for standalone return-policy
+questions. The observed upstream errors were independent of that gap.
+The fix preserves the retry budget and current SSE contract. A local Postman
+simulation with the real Gemini SDK confirmed two HTTP attempts per
+persistent simulated 503. With embedding available, the cited excerpt
+persisted and a same-key replay made no provider calls. With embedding down,
+both sends ended in one SSE error each, with one user row and no assistant row.
+The first disposable regression run passed 513 tests and exposed an existing
+working-tree regression: one incidental body word could corroborate a broader
+memory topic. Corroboration now recognizes the explicit `return window` phrase
+for the `return policy` topic rather than a lone `return` mention.
+The expanded disposable rerun passed 663 tests across RAG, authorization,
+customer chat, memory, SSE and commerce. RLS and teardown checks passed.
+Manual acceptance remains IN PROGRESS.
 
 ### Phase 18C — Production deployment
 
 These deployment tasks require separate scope approval after Phase 18B.
+Self-service password recovery is outside Phase 18C acceptance by developer
+decision.
 
 18.3 Production Dockerfiles: multi-stage build for FastAPI; standalone output for Next.js
 

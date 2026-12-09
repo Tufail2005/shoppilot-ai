@@ -100,7 +100,8 @@ class TestProductDetail:
         assert product["sku"] == CLOTHING_SKU
         assert product["name"] == "Classic Black T-Shirt"
         assert product["description"] == "Cotton everyday t-shirt"
-        assert product["price"] == "19.99"
+        assert product["price"] == "199.90"
+        assert product["currency"] == "INR"
         assert product["stock"] == 100
         assert product["category"] == "Clothing"
 

@@ -36,6 +36,7 @@ APP_ROLE = "shoppilot_api"
 
 PUBLIC_TABLES = (
     "audit_logs",
+    "cart_items",
     "conversations",
     "document_chunks",
     "documents",
@@ -66,9 +67,10 @@ TABLE_PRIVILEGES = (
 # intentionally absent: it is granted at column level only.
 EXPECTED_TABLE_PRIVILEGES = {
     "products": {"SELECT"},
-    "orders": {"SELECT"},
-    # Phase 6.13: order detail reads its line items, read-only.
-    "order_items": {"SELECT"},
+    "cart_items": {"SELECT", "INSERT", "UPDATE", "DELETE"},
+    "orders": {"SELECT", "INSERT"},
+    # Phase 6.13: order detail reads its line items; order creation inserts them.
+    "order_items": {"SELECT", "INSERT"},
     "tickets": {"SELECT", "INSERT", "UPDATE"},
     "documents": {"SELECT", "INSERT", "UPDATE", "DELETE"},
     "document_chunks": {"SELECT", "INSERT", "DELETE"},
@@ -91,6 +93,10 @@ EXPECTED_CHAT_COLUMN_PRIVILEGES = {
         "summary_through_message_id": {"UPDATE"},
     },
     "feedback": {"rating": {"UPDATE"}},
+    "products": {
+        "stock": {"UPDATE"},
+        "updated_at": {"UPDATE"},
+    },
 }
 
 # Only the two columns the backend needs; ``full_name`` is PII the API

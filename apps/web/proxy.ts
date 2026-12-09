@@ -4,14 +4,16 @@ import { NextResponse, type NextRequest } from "next/server";
 
 import { getSupabaseServerConfig } from "./lib/supabase/env";
 
-const PROTECTED_PREFIXES = ["/account", "/chat", "/dashboard", "/orders", "/tickets"];
+const PROTECTED_PREFIXES = ["/account", "/cart", "/chat", "/dashboard", "/orders", "/tickets"];
 
 export async function proxy(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
   const { url, anonKey, cookieName } = getSupabaseServerConfig();
 
   let supabaseResponse = NextResponse.next({
     request,
   });
+  const authHeaders = new Headers();
 
   const supabase = createServerClient(url, anonKey, {
     cookieOptions: { name: cookieName },
@@ -19,16 +21,24 @@ export async function proxy(request: NextRequest) {
       getAll() {
         return request.cookies.getAll();
       },
-      setAll(cookiesToSet) {
+      setAll(cookiesToSet, headers) {
         for (const { name, value } of cookiesToSet) {
           request.cookies.set(name, value);
         }
-        supabaseResponse = NextResponse.next({
+        const next = NextResponse.next({
           request,
         });
-        for (const { name, value, options } of cookiesToSet) {
-          supabaseResponse.cookies.set(name, value, options);
+        for (const cookie of supabaseResponse.cookies.getAll()) {
+          next.cookies.set(cookie);
         }
+        for (const { name, value, options } of cookiesToSet) {
+          next.cookies.set(name, value, options);
+        }
+        for (const [name, value] of Object.entries(headers)) authHeaders.set(name, value);
+        if (next.cookies.getAll().length && !authHeaders.has("cache-control")) {
+          authHeaders.set("cache-control", "private, no-store");
+        }
+        supabaseResponse = next;
       },
     },
   });
@@ -39,8 +49,7 @@ export async function proxy(request: NextRequest) {
   } = await supabase.auth.getUser();
 
   const isProtected = PROTECTED_PREFIXES.some((prefix) =>
-    request.nextUrl.pathname === prefix ||
-    request.nextUrl.pathname.startsWith(`${prefix}/`),
+    pathname === prefix || pathname.startsWith(`${prefix}/`),
   );
 
   if (isProtected && !user) {
@@ -81,10 +90,15 @@ export async function proxy(request: NextRequest) {
       redirect.cookies.set(cookie);
     }
 
+    authHeaders.forEach((value, name) => redirect.headers.set(name, value));
+    if (!redirect.headers.has("cache-control")) redirect.headers.set("Cache-Control", "private, no-store");
     return redirect;
   }
 
-  if (isProtected) supabaseResponse.headers.set("Cache-Control", "private, no-store");
+  authHeaders.forEach((value, name) => supabaseResponse.headers.set(name, value));
+  if ((user || isProtected) && !supabaseResponse.headers.has("cache-control")) {
+    supabaseResponse.headers.set("Cache-Control", "private, no-store");
+  }
   return supabaseResponse;
 }
 

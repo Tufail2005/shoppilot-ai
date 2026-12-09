@@ -97,6 +97,7 @@ def test_worker_login_and_effective_privileges(queue_db):
             "admin_document_list(uuid, integer, integer, document_status, document_visibility, uuid)",
             "admin_ai_operations(uuid)",
             "account_is_active(uuid)",
+            "admin_commerce_customer_labels(uuid, text, uuid[])",
             "decide_escalation(uuid, uuid, text, text, uuid, text)",
             "admin_escalation_decision(uuid, uuid, text, text, uuid, text)",
             "admin_ticket_handoff_state(uuid, uuid)",

@@ -13,6 +13,7 @@ class ProductOut(BaseModel):
     name: str
     description: str | None
     price: Decimal
+    currency: str = "INR"
     stock: int
     category: str | None
     created_at: datetime

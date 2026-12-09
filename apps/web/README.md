@@ -8,10 +8,11 @@ from the browser).
 
 The public landing, login, and signup layouts have been restored from
 `d3a3f5d07d87177815fdd149b6bc7574f06fb4a1`. The customer and administrator
-workspaces retain the Phase 18A redesign. Manual acceptance and the Git
-checkpoint are pending; Phase 18B has not started.
+workspaces retain the Phase 18A redesign. Phase 18A manual acceptance passed
+on 2026-12-07; its committed checkpoint is
+`10477eff1fd384e37c10e18e285a5bc68369b547`.
 
-Launch a disposable stack from the repository root. It applies all 31 migrations
+Launch a disposable stack from the repository root. It applies all 32 migrations
 to an isolated database (never the development or cloud database), uses offline
 providers with no Gemini key, prompts for a temporary password, prints the
 fixture account emails and URLs, and tears the stack down when you press Enter:
@@ -72,9 +73,73 @@ collapse; the mobile drawer closes on navigation, Escape or backdrop click and
 returns focus to its trigger. The authenticated account boundary and
 server-side route checks still apply.
 
-The disabled password-recovery placeholder and unused image-error scratch
-route were removed. Password recovery/change, social login, profile editing,
-avatars, notification preferences, and account deletion remain outside this redesign.
+By developer decision, the current release excludes self-service password
+recovery. Users cannot independently recover forgotten passwords. Signup,
+Supabase email confirmation where enabled, sign-in and sign-out remain
+available. Social login, profile editing, avatars, notification preferences,
+and account deletion remain outside this scope.
+
+## Phase 18B manual acceptance
+
+In an interactive PowerShell terminal at the repository root, run:
+
+```powershell
+.\services\api\tests\Invoke-Phase610Tests.ps1 -Mode Phase13Manual -Offline -PortOffset 4311
+```
+
+Use the URLs, accounts and PDF printed by the runner. Keep the customer and
+administrator in separate browser profiles. Press Enter in the runner when
+finished so it can verify disposable-stack teardown.
+
+1. **Public pages and account lifecycle.** Check the original landing, sign-in
+   and signup layouts on desktop and mobile. Sign up with a disposable address,
+   sign out, and confirm that a protected page redirects to sign-in. Sign in as
+   the printed customer from `/account` and as the administrator from
+   `/dashboard`; confirm each lands in the requested workspace. The default
+   disposable configuration signs up without sending a confirmation email.
+2. **Customer commerce and support.** Browse products, check order and
+   ticket filters, and open the printed customer ticket. Ask one support
+   question in `/chat`, reload to confirm the conversation persists, and
+   create a ticket once; confirm a single entry under My Tickets. This
+   disposable stack has no seeded orders.
+3. **Administrator workspaces and knowledge.** Refresh the overview, check the
+   order and ticket filters, and open AI Operations. Upload the printed PDF
+   as internal; wait for Ready and ask “What is the return policy?” in the
+   Knowledge Assistant and customer chat. Confirm only the administrator can
+   cite it. Make it public, check the customer answer can cite it, then delete
+   it and confirm it is absent.
+4. **Escalation and handoff.** Reject the prepared nonfinancial escalation,
+   take over the printed ticket, and add a public reply and a private note.
+   In the customer profile confirm only the public reply is visible. Return
+   the separate eligible ticket to AI with the printed input and verify one
+   queued nonfinancial successor. The manual runner does not start the worker.
+5. **Shopping cart and order creation.** On `/products`, verify stock counts and
+   disabled controls for out-of-stock products. Sign in as the customer, open a
+   product detail page, select a quantity, click **Add to Cart**, and confirm
+   the Cart badge count updates and persists across reload at `/cart`. Test
+   **Buy Now** from a product detail page and confirm it creates an order
+   without removing unrelated items from `/cart`. On `/cart`, adjust item
+   quantities (cannot exceed stock), remove an item, click **Buy Now**, confirm
+   the order summary, and verify redirect to `/orders/<id>`. Confirm the new
+   order appears immediately in `/orders` and `/dashboard/orders`, and verify
+   **Ask AI about this order** and **Create a support ticket** work on the new
+   order. Also verify that asking support chat to buy/place an order directs the
+   customer to `/products` and `/cart` without fabricating an order.
+
+## Shopping cart and order creation
+
+Customer-initiated purchasing is supported through `/products`, `/products/[id]`,
+and `/cart`:
+
+- Guests attempting **Add to Cart** or **Buy Now** are redirected to `/login`.
+- **Add to Cart** persists items in `public.cart_items` without reserving or
+  deducting inventory.
+- **Buy Now** displays an order summary and confirmation step; `POST /orders`
+  computes authoritative prices and totals on the backend, locks inventory,
+  deducts stock atomically, creates a `pending` order, and redirects to
+  `/orders/[id]`.
+- Payment processing, financial settlement, and AI-driven purchasing remain
+  unsupported.
 
 ## Environment
 

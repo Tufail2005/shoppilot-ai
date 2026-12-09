@@ -25,7 +25,11 @@ from app.repositories import tickets as ticket_rows
 from app.schemas import chat_tools as schema
 from app.schemas.tickets import TicketOut
 from app.services import orders, ownership, tickets
-from app.services.chat_selection import ORDINALS, conflicting_request, list_request, normalized_request, unsupported_action
+from app.services.chat_selection import (
+    ORDINALS, PRODUCT_ATTRIBUTE, PRODUCT_POLICY_SUBJECT, conflicting_request, explicit_product_sku,
+    explicit_read_variant, generic_product_question, list_request, normalized_request,
+    selected_product_detail_question, unsupported_action,
+)
 from app.services.ai_context import AICapability, AIContextError, build_customer_request_context
 
 
@@ -57,6 +61,7 @@ class BusinessResponse:
     result: schema.NoData | schema.Success
     evidence: Evidence = Evidence()
     truncated: bool = False
+    total_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +96,7 @@ def page(model, args, rows, *, kind=None):
             evidence, more)
 
 
-async def search_products(cursor, customer, args, *unused):
+async def search_products(cursor, customer, args, *unused, product_id=None, exact_sku=False, prefer_sku=False):
     lower, upper = args.min_price, args.max_price
     rows = await products.search_catalog(
         cursor, query=args.query, category=args.category,
@@ -100,6 +105,7 @@ async def search_products(cursor, customer, args, *unused):
         lower_inclusive=lower is None or lower.comparison == "gte",
         upper_inclusive=upper is None or upper.comparison == "lte",
         limit=args.limit + 1, offset=args.offset,
+        product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku,
     )
     records = [
         schema.Product(**(row | {
@@ -157,7 +163,7 @@ async def resolve(cursor, customer, selector, scope, cutoff, kind) -> UUID:
 
 
 def order_summary(row):
-    return {key: row[key] for key in ("id", "status", "total", "created_at")}
+    return {key: row[key] for key in ("id", "status", "total", "currency", "created_at")}
 
 
 async def get_order(cursor, customer, args, scope, cutoff):
@@ -225,7 +231,7 @@ async def calculate_refund(cursor, customer, args, scope, cutoff):
     )
     return schema.RefundBasis(
         order_id=order_id, order_status=row["status"], recorded_order_total=row["total"],
-        historical_merchandise_subtotal=subtotal, reasons=reasons,
+        historical_merchandise_subtotal=subtotal, currency=row["currency"], reasons=reasons,
     ), Evidence(orders=(order_id,), items=tuple(item["id"] for item in items)), len(items) > 20
 
 
@@ -288,8 +294,8 @@ async def observe_run(pool, *, tool, outcome, scope, message_id, attempt_id, sta
         _metric("ai_tool_log_failures_total", labels)
 
 
-def failure(tool, outcome):
-    return BusinessResponse(tool, schema.NoData(outcome=outcome))
+def failure(tool, outcome, *, total_count: int | None = None):
+    return BusinessResponse(tool, schema.NoData(outcome=outcome), total_count=total_count)
 
 
 _LOWER = {"over": "gt", "more than": "gt", "above": "gt", "at least": "gte", "minimum": "gte", ">": "gt", ">=": "gte"}
@@ -324,6 +330,8 @@ def corroborates(args, question: str) -> bool:
             filters.get("status"), filters.get("limit", 5), filters.get("offset", 0),
         )
     if isinstance(args, schema.ProductSearch):
+        if sku := explicit_product_sku(text):
+            return args.query is not None and args == schema.ProductSearch(query=args.query) and args.query.casefold() == sku
         if re.search(r"[$€£¥]|\b(?:usd|eur|inr|gbp|dollars?|euros?|rupees?)\b", text):
             return False
         prices = [(op, Decimal(amount)) for op, amount in _PRICE_PATTERN.findall(text)]
@@ -355,11 +363,20 @@ def corroborates(args, question: str) -> bool:
         residual = re.sub(r"\b(?:(?:limit|offset)\s+\d+|with the name|named)\b", "", residual)
         return re.fullmatch(
             r"[\s,;:]*(?:(?:please|can|could|you|me|i|show|find|search|look|for|up|list|browse|"
-            r"the|a|an|any|some|all|catalog|products?|items?|do|have|with|priced|price|and|in|thanks)"
+            r"the|a|an|any|some|all|catalog|products?|items?|do|have|with|priced|price|cost|and|in|on|of|for|"
+            r"how|many|much|what|is|are|there|left|leftover|stock|available|availability|inventory|units?|thanks)"
             r"\b[\s,;:]*)*",
             residual,
         ) is not None
     selector = args.selector
+    if variant := explicit_read_variant(text):
+        kind = "ticket" if isinstance(args, schema.TicketLookup) else "order"
+        return (
+            variant.kind == kind
+            and variant.selector == selector.model_dump(mode="json")
+            and not getattr(args, "include_messages", False)
+            and (not isinstance(selector, schema.ByID) or schema.contains_uuid(question, selector.id))
+        )
     if isinstance(args, schema.TicketLookup):
         request_messages = bool(re.search(
             r"\b(?:show|list|see|read|get|include|view|what are)\b.{0,90}\b(?:messages?|replies|conversation)\b",
@@ -409,16 +426,39 @@ def quoted(value):
     return json.dumps(value, ensure_ascii=False)
 
 
-def money(value):
-    return format(value, ".2f")
+def _indian_grouping(digits: str) -> str:
+    if len(digits) <= 3:
+        return digits
+    head, tail = digits[:-3], digits[-3:]
+    groups = [head[max(i - 2, 0):i] for i in range(len(head), 0, -2)]
+    return ",".join(reversed(groups)) + "," + tail
+
+
+def money(value: Decimal, currency: str) -> str:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        raise ValueError("Invalid monetary amount")
+    quantized = value.quantize(Decimal("0.01"))
+    if currency == "INR":
+        sign = "-" if quantized < 0 else ""
+        abs_text = format(abs(quantized), "f")
+        int_part, frac_part = abs_text.split(".")
+        grouped = _indian_grouping(int_part)
+        if frac_part == "00":
+            return f"{sign}₹{grouped}"
+        return f"{sign}₹{grouped}.{frac_part}"
+    if currency == "USD":
+        return f"USD {format(quantized, '.2f')}"
+    raise ValueError(f"Unsupported currency: {currency!r}")
 
 
 def _record_text(record):
     if isinstance(record, schema.Product):
         return (f"Product {record.id} — name: {quoted(record.name)}; SKU: {quoted(record.sku)}; "
-                f"category: {quoted(record.category)}; recorded price: {money(record.price)}; recorded stock: {record.stock}.")
+                f"category: {quoted(record.category)}; recorded price: {money(record.price, record.currency)}; "
+                f"recorded stock: {record.stock}.")
     if isinstance(record, schema.Order):
-        return f"Order {record.id} — {record.status}; recorded total: {money(record.total)}; placed: {record.created_at.isoformat()}."
+        return (f"Order {record.id} — {record.status}; recorded total: {money(record.total, record.currency)}; "
+                f"placed: {record.created_at.isoformat()}.")
     if isinstance(record, schema.Ticket):
         return (f"Ticket {record.id} — {record.status}; subject: {quoted(record.subject)}; "
                 f"created: {record.created_at.isoformat()}; updated: {record.updated_at.isoformat()}.")
@@ -460,7 +500,7 @@ def render(response: BusinessResponse, intent: str):
         lines.extend(
             f"Item {item.id} (product {item.product_id}) — current name: {quoted(item.current_name)}; "
             f"current SKU: {quoted(item.current_sku)}; quantity: {item.quantity}; historical unit price: "
-            f"{money(item.unit_price_at_purchase)}; line total: {money(item.line_total)}."
+            f"{money(item.unit_price_at_purchase, payload.currency)}; line total: {money(item.line_total, payload.currency)}."
             for item in payload.items
         )
         if tuple(item.id for item in payload.items) != evidence.items[:len(payload.items)] or (
@@ -480,10 +520,11 @@ def render(response: BusinessResponse, intent: str):
                  "The applicable policy, delivery time, item condition, packaging, restrictions, and prior returns could not be verified."]
     elif isinstance(payload, schema.RefundBasis):
         kind, ids = "order", (payload.order_id,)
-        lines = [f"Order {payload.order_id} — {payload.order_status}; recorded order total: {money(payload.recorded_order_total)}."]
+        lines = [f"Order {payload.order_id} — {payload.order_status}; recorded order total: "
+                 f"{money(payload.recorded_order_total, payload.currency)}."]
         subtotal = payload.historical_merchandise_subtotal
         if subtotal is not None:
-            lines.append(f"Historical merchandise subtotal: {money(subtotal)}.")
+            lines.append(f"Historical merchandise subtotal: {money(subtotal, payload.currency)}.")
         else:
             lines.append("A complete historical merchandise subtotal is unavailable.")
         lines.append("The refundable amount is undetermined. Payment, currency, adjustments, and prior refunds could not be verified.")
@@ -506,7 +547,7 @@ def render(response: BusinessResponse, intent: str):
 
 
 async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, attempt_id,
-                       cutoff, question, deadline_at) -> BusinessResponse:
+                       cutoff, question, deadline_at, selected_product_id=None) -> BusinessResponse:
     loop = asyncio.get_running_loop()
     started = loop.time()
     if type(tool) is not Tool:
@@ -519,7 +560,16 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
     try:
         if loop.time() >= deadline_at:
             raise TimeoutError()
-        if type(args) is not definition.input or not corroborates(args, question):
+        text_norm = normalized_request(question)
+        selected_product_match = (
+            selected_product_id is not None
+            and tool is Tool.SEARCH_PRODUCTS
+            and args == schema.ProductSearch(limit=1)
+            and (generic_product_question(text_norm) or selected_product_detail_question(text_norm))
+            and not conflicting_request(text_norm)
+            and not unsupported_action(text_norm)
+        )
+        if type(args) is not definition.input or (not selected_product_match and not corroborates(args, question)):
             _metric("chat_tool_selection_total", {"outcome": "invalid"})
             response = failure(tool, "invalid_input")
         elif intent == "refund" and re.search(
@@ -533,6 +583,7 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
         else:
             _metric("chat_tool_selection_total", {"outcome": "selected"})
             limit = min(deadline_at, started + definition.seconds)
+            total_count = None
             async with asyncio.timeout_at(limit):
                 async with pool.connection(timeout=.5) as conn, conn.cursor() as cursor:
                     await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -543,11 +594,36 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
                             cursor, user_id=scope["customer"], conversation_id=scope["conversation"],
                         )
                         context.require_capability(definition.capability)
+                    arguments = {}
+                    if tool is Tool.SEARCH_PRODUCTS:
+                        arguments = {
+                            "product_id": selected_product_id if selected_product_match else None,
+                            "exact_sku": explicit_product_sku(text_norm) is not None,
+                            "prefer_sku": bool(
+                                PRODUCT_ATTRIBUTE.search(text_norm) and not PRODUCT_POLICY_SUBJECT.search(text_norm)
+                            ),
+                        }
                     value, evidence, truncated = await definition.adapter(
-                        cursor, context.customer_id, args, scope, cutoff,
+                        cursor, context.customer_id, args, scope, cutoff, **arguments,
                     )
+                    if tool is Tool.LIST_ORDERS:
+                        total_count = (
+                            len(value.rows)
+                            if value is not None and not truncated and args.offset == 0
+                            else (0 if value is None and args.offset == 0 else await order_rows.count_customer_orders(
+                                cursor, customer_id=context.customer_id, status=args.status,
+                            ))
+                        )
+                    elif tool is Tool.LIST_TICKETS:
+                        total_count = (
+                            len(value.rows)
+                            if value is not None and not truncated and args.offset == 0
+                            else (0 if value is None and args.offset == 0 else await ticket_rows.count_customer_tickets(
+                                cursor, customer_id=context.customer_id, status=args.status,
+                            ))
+                        )
             if value is None:
-                response = failure(tool, "empty")
+                response = failure(tool, "empty", total_count=total_count)
             else:
                 outcome = "incomplete" if definition.classification == "calculation" or tool == Tool.CHECK_RETURN_POLICY else "ok"
                 payload = definition.output.model_validate(value.model_dump())
@@ -555,7 +631,7 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
                 if len(result.model_dump_json().encode("utf-8")) > definition.result_bytes:
                     raise ValueError("Tool result size exceeded")
                 count = len(payload.rows) if isinstance(payload, schema.Records) else 1
-                response = BusinessResponse(tool, result, evidence, truncated)
+                response = BusinessResponse(tool, result, evidence, truncated, total_count=total_count)
     except asyncio.CancelledError:
         response = failure(tool, "cancelled")
         raise

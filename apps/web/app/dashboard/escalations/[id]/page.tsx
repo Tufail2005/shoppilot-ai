@@ -5,6 +5,7 @@ import { Timestamp, commerceCard, commerceMain } from "@/app/components/commerce
 import { getEscalation, escalationStatusLabel } from "@/lib/admin-escalations";
 import { requireAdmin } from "@/lib/admin-session";
 import { statusLabel, uuidParam } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../../notice";
 import { EscalationDecision } from "./decision";
 
@@ -44,7 +45,7 @@ export default async function ReviewPage({ params }: PageProps<"/dashboard/escal
               <Link href={`/dashboard/tickets/${detail.ticket.id}`} prefetch={false} className="sp-button">Open ticket workspace</Link>
             </>}
             {detail.order && <p className="wrap-anywhere">Order <Link className="text-[var(--accent)] underline"
-              href={`/dashboard/orders/${detail.order.id}`} prefetch={false}>{detail.order.id}</Link> · {statusLabel(detail.order.status)} · Total {detail.order.total}</p>}
+              href={`/dashboard/orders/${detail.order.id}`} prefetch={false}>{detail.order.id}</Link> · {statusLabel(detail.order.status)} · Total {formatMoney(detail.order.total, detail.refund?.currency ?? "USD")}</p>}
           </section>
           <section className={commerceCard}>
             <h2 className="text-xl font-semibold">Reviewed information</h2>

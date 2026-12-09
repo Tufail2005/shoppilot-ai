@@ -16,6 +16,7 @@ class StrictToolModel(BaseModel):
 
 
 TicketStatus = Literal["open", "in_progress", "waiting_customer", "escalated", "resolved", "closed"]
+Currency = Literal["INR", "USD"]
 UUID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 CanonicalUUID = Annotated[str, StringConstraints(pattern=f"^{UUID_PATTERN}$", min_length=36, max_length=36)]
 Price = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,10}(\.[0-9]{1,2})?$", max_length=13)]
@@ -129,6 +130,7 @@ class Product(StrictToolModel):
     name: str
     category: str | None
     price: Money
+    currency: Currency
     stock: Annotated[int, Field(ge=0)]
 
 
@@ -136,6 +138,7 @@ class Order(StrictToolModel):
     id: UUID
     status: OrderStatus
     total: Money
+    currency: Currency
     created_at: datetime
 
 
@@ -203,7 +206,7 @@ class RefundBasis(StrictToolModel):
     historical_merchandise_subtotal: Money | None = None
     estimate: None = None
     maximum_refundable: None = None
-    currency: None = None
+    currency: Currency
     reasons: tuple[Literal["missing_financial_data", "incomplete_merchandise_basis"], ...]
 
 

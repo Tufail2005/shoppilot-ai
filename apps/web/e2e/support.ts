@@ -139,7 +139,7 @@ export function disposableCommerceStack(): boolean {
 }
 
 export async function commerceFixture<T>(
-  resource: "orders" | "order_items" | "tickets" | "ticket_messages" | "audit_logs" | "documents" | "document_chunks",
+  resource: "products" | "cart_items" | "orders" | "order_items" | "tickets" | "ticket_messages" | "audit_logs" | "documents" | "document_chunks",
   method: "POST" | "DELETE",
   data: string | Record<string, unknown>,
 ): Promise<T> {
@@ -157,6 +157,7 @@ export async function commerceFixture<T>(
 
 export async function deleteCommerceUser(user: TestUser) {
   await commerceFixture("audit_logs", "DELETE", `actor_id=eq.${user.id}`);
+  await commerceFixture("cart_items", "DELETE", `customer_id=eq.${user.id}`);
   await commerceFixture("tickets", "DELETE", `customer_id=eq.${user.id}`);
   await commerceFixture("orders", "DELETE", `customer_id=eq.${user.id}`);
   await deleteTestUser(user);

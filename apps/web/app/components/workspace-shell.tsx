@@ -2,21 +2,23 @@
 
 import {
   BookOpen, Bot, CircleUserRound, Gauge, LayoutDashboard, LifeBuoy, Menu, MessageSquare,
-  Package, PanelLeftClose, PanelLeftOpen, ShieldAlert, ShoppingBag, X, type LucideIcon,
+  Package, PanelLeftClose, PanelLeftOpen, ShieldAlert, ShoppingBag, ShoppingCart, X, type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Me } from "@/lib/api";
+import { CART_UPDATED_EVENT, getCart } from "@/lib/cart";
 import { dashboardCurrent } from "@/lib/dashboard-navigation";
+import { createClient } from "@/lib/supabase/browser";
 import { SignOut } from "./sign-out";
 
 type Destination = readonly [string, string, LucideIcon];
 
 const customer: Destination[] = [
   ["/chat", "Chat", MessageSquare], ["/products", "Products", Package],
-  ["/orders", "My Orders", ShoppingBag], ["/tickets", "My Tickets", LifeBuoy],
-  ["/account", "Account Settings", CircleUserRound],
+  ["/cart", "Cart", ShoppingCart], ["/orders", "My Orders", ShoppingBag],
+  ["/tickets", "My Tickets", LifeBuoy], ["/account", "Account Settings", CircleUserRound],
 ];
 const administrator: Destination[] = [
   ["/dashboard", "Overview", LayoutDashboard], ["/dashboard/knowledge-assistant", "Knowledge Assistant", Bot],
@@ -28,8 +30,11 @@ const administrator: Destination[] = [
 export function WorkspaceShell({ me, children }: { me: Me; children: ReactNode }) {
   const pathname = usePathname();
   const drawer = useRef<HTMLDialogElement>(null);
+  const drawerId = useId();
   const open = useRef<HTMLButtonElement>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [cartCount, setCartCount] = useState<number>(0);
   const admin = me.role === "admin";
   const navLabel = admin ? "Administrator workspace" : "Customer workspace";
 
@@ -39,6 +44,33 @@ export function WorkspaceShell({ me, children }: { me: Me; children: ReactNode }
     media.addEventListener("change", close);
     return () => media.removeEventListener("change", close);
   }, []);
+
+  useEffect(() => {
+    if (admin) return;
+    let active = true;
+    async function loadCartCount() {
+      const {
+        data: { session },
+      } = await createClient().auth.getSession().catch(() => ({ data: { session: null } }));
+      if (!active || !session?.access_token) return;
+      const cart = await getCart(session.access_token, true).catch(() => null);
+      if (active && cart) setCartCount(cart.item_count);
+    }
+    loadCartCount();
+    function onCartUpdated(event: Event) {
+      const count = (event as CustomEvent<{ itemCount?: number }>).detail?.itemCount;
+      if (typeof count === "number") {
+        setCartCount(count);
+      } else {
+        loadCartCount();
+      }
+    }
+    window.addEventListener(CART_UPDATED_EVENT, onCartUpdated);
+    return () => {
+      active = false;
+      window.removeEventListener(CART_UPDATED_EVENT, onCartUpdated);
+    };
+  }, [admin]);
 
   function rail(iconOnly: boolean, mobile = false) {
     return (
@@ -63,13 +95,22 @@ export function WorkspaceShell({ me, children }: { me: Me; children: ReactNode }
           <PanelLeftOpen size={17} aria-hidden />
         </button>}
         <nav aria-label={navLabel} className="sp-sidebar-nav overflow-y-auto">
-          {(admin ? administrator : customer).map(([href, label, Icon]) => (
-            <Link href={href} key={href} prefetch={false} aria-current={dashboardCurrent(pathname, href)}
-              title={iconOnly ? label : undefined} aria-label={label} onClick={() => drawer.current?.close()}>
-              <Icon size={17} className="shrink-0" aria-hidden />
-              {!iconOnly && <span>{label}</span>}
-            </Link>
-          ))}
+          {(admin ? administrator : customer).map(([href, label, Icon]) => {
+            const showCartCount = href === "/cart" && cartCount > 0;
+            const accessibleLabel = showCartCount ? `${label} (${cartCount})` : label;
+            return (
+              <Link href={href} key={href} prefetch={false} aria-current={dashboardCurrent(pathname, href)}
+                title={iconOnly ? accessibleLabel : undefined} aria-label={accessibleLabel} onClick={() => drawer.current?.close()}>
+                <Icon size={17} className="shrink-0" aria-hidden />
+                {!iconOnly && <span>{label}</span>}
+                {!iconOnly && showCartCount && (
+                  <span className="ml-auto rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[11px] font-semibold leading-none text-white tabular-nums">
+                    {cartCount}
+                  </span>
+                )}
+              </Link>
+            );
+          })}
         </nav>
         <div className="mt-auto space-y-2 border-t border-white/15 pt-3">
           <div className="flex items-center gap-2" title={me.id}>
@@ -92,15 +133,20 @@ export function WorkspaceShell({ me, children }: { me: Me; children: ReactNode }
       <div className="min-w-0 flex-1">
         <header className="sp-sidebar flex min-h-14 items-center gap-2 px-3 md:hidden">
           <button type="button" ref={open} aria-label="Open navigation" aria-haspopup="dialog"
-            className="grid size-11 place-items-center rounded hover:bg-white/10" onClick={() => drawer.current?.showModal()}>
+            aria-expanded={drawerOpen} aria-controls={drawerId}
+            className="grid size-11 place-items-center rounded hover:bg-white/10" onClick={() => {
+              drawer.current?.showModal();
+              setDrawerOpen(true);
+            }}>
             <Menu size={22} aria-hidden />
           </button>
           <Link href="/" className="font-bold">ShopPilot AI</Link>
         </header>
         <div id="workspace-content" tabIndex={-1}>{children}</div>
       </div>
-      <dialog ref={drawer} aria-label={navLabel} className="sp-sidebar sp-drawer md:hidden"
-        onClose={() => open.current?.focus()} onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+      <dialog ref={drawer} id={drawerId} aria-label={navLabel} className="sp-sidebar sp-drawer md:hidden"
+        onClose={() => { setDrawerOpen(false); open.current?.focus(); }}
+        onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
         {rail(false, true)}
       </dialog>
     </div>

@@ -16,10 +16,13 @@ path.
 """
 
 import asyncio
+import os
 import threading
 import time
 import uuid
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 from app.core.bounded_executor import BoundedExecutor
@@ -28,14 +31,15 @@ from app.core.provider_concurrency import (
     ProviderLimiters,
     ProviderShutdownError,
 )
+from app.main import app
 from app.repositories import documents as documents_repository
-from app.services import ingestion
+from app.services import documents, ingestion
 from app.services.chunking import chunk_text
 from app.services.documents import extract_text
 from app.services.embeddings import EmbeddingError
 from app.services.ingestion import IngestionError, ingest_document
 from tests.ingestion_fakes import FakeStorageClient, FakeStorageState
-from tests.test_documents_units import _build_pdf
+from tests.test_documents_units import _build_encrypted_pdf, _build_pdf
 from tests.test_ingestion_units import FakeConnection, FakePool
 
 
@@ -410,43 +414,98 @@ class TestCancellation:
 
 
 class TestBoundedCpuExtraction:
-    def test_extraction_runs_off_the_event_loop(self, monkeypatch):
-        seen = {}
+    @pytest.mark.parametrize("case", ["malformed", "encrypted", "memory_error"])
+    def test_parser_failure_stops_before_embedding_or_finalization(self, monkeypatch, case):
+        state = FakeStorageState()
+        if case == "malformed":
+            state.objects[_STORAGE_PATH] = b"%PDF-1.4\n1 0 obj"
+        elif case == "encrypted":
+            state.objects[_STORAGE_PATH] = _build_encrypted_pdf()
+        else:
+            state.objects[_STORAGE_PATH] = _PDF
+            monkeypatch.setattr(
+                documents.pypdf, "PdfReader",
+                Mock(side_effect=MemoryError("synthetic parser allocation failure")),
+            )
 
-        def fake_extract(pdf_bytes, document_id):
-            seen["thread"] = threading.get_ident()
-            return "text"
+        embedded = AsyncMock()
+        pool = Mock()
+        monkeypatch.setattr(ingestion, "_embedded", embedded)
 
-        monkeypatch.setattr(ingestion, "_extracted_text", fake_extract)
-        monkeypatch.setattr(
-            ingestion,
-            "_chunked",
-            lambda text, document_id, *, chunk_size, overlap: ["chunk"],
-        )
+        async def scenario():
+            with pytest.raises(IngestionError) as caught:
+                await ingest_document(
+                    pool, FakeStorageClient(state), None,
+                    document_id=_DOCUMENT_ID,
+                    storage_path=_STORAGE_PATH,
+                    ingestion_attempt=_DOCUMENT_ID,
+                )
+            assert caught.value.stage == "text_extraction"
+            assert str(caught.value) == "Text could not be extracted from the uploaded PDF"
+            if case == "memory_error":
+                assert isinstance(caught.value.__cause__.__cause__, MemoryError)
 
+        asyncio.run(scenario())
+        embedded.assert_not_awaited()
+        pool.connection.assert_not_called()
+
+    def test_health_and_admission_while_cancelled_parse_holds_its_slot(self, monkeypatch):
         executor = BoundedExecutor(
             name="cpu-test",
             max_workers=1,
             max_waiting=1,
-            admission_timeout_seconds=1,
+            admission_timeout_seconds=0.05,
         )
         monkeypatch.setattr(ingestion, "get_cpu_executor", lambda: executor)
+        reader = documents.pypdf.PdfReader
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def gated_reader(*args, **kwargs):
+            workers.append((os.getpid(), threading.get_ident()))
+            started.set()
+            assert release.wait(5), "test did not release parser"
+            return reader(*args, **kwargs)
+
+        monkeypatch.setattr(documents.pypdf, "PdfReader", gated_reader)
+
+        async def parse():
+            return await ingestion._extract_and_chunk_bounded(
+                _PDF, _DOCUMENT_ID, chunk_size=512, overlap=50,
+            )
 
         async def scenario():
-            loop_thread = threading.get_ident()
-            chunks = await ingestion._extract_and_chunk_bounded(
-                b"pdf",
-                _DOCUMENT_ID,
-                chunk_size=10,
-                overlap=2,
-            )
-            await executor.aclose()
-            return loop_thread, chunks
+            first = asyncio.create_task(parse())
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                assert len(workers) == 1
+                pid, worker_thread = workers[0]
+                assert pid == os.getpid()  # Threads share the API process's memory.
+                assert worker_thread != threading.get_ident()
 
-        loop_thread, chunks = asyncio.run(scenario())
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
 
-        assert chunks == ["chunk"]
-        assert seen["thread"] != loop_thread
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test",
+                ) as client:
+                    response = await asyncio.wait_for(client.get("/health"), timeout=2)
+                assert response.status_code == 200
+                assert response.json() == {"status": "ok"}
+
+                with pytest.raises(IngestionError, match="capacity is exhausted") as caught:
+                    await parse()
+                assert caught.value.stage == "text_extraction"
+                assert len(workers) == executor.active == 1
+            finally:
+                release.set()
+                await asyncio.gather(first, return_exceptions=True)
+                await executor.aclose(timeout=2)
+            assert executor.active == 0
+
+        asyncio.run(scenario())
 
     def test_capacity_refusal_is_a_text_extraction_failure(self, monkeypatch):
         executor = BoundedExecutor(

@@ -1,5 +1,6 @@
-"""Run the exact Phase 12 web and API behind one guarded disposable ingress."""
+"""Rehearse exact application rollbacks on a marked disposable stack."""
 
+import argparse
 import inspect
 import io
 import json
@@ -7,6 +8,7 @@ import os
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -30,6 +32,7 @@ from tests.test_phase_13_live import human_followup
 BASELINE = "c42ec0a25f548700dbd6f4e2b3d8dcf0ada22a60"
 PHASE13 = "4dc6c33306c0ee3f2d141e69daf5adf4a92005fb"
 PHASE15 = "4c1b3c6ba805118c6c207bc8158a0b91782c27bb"
+PHASE18A = "10477eff1fd384e37c10e18e285a5bc68369b547"
 
 
 def rollback_ingress(app, phase):
@@ -61,21 +64,27 @@ def old_api(path, port, env, phase):
 import asyncio, os, uvicorn
 from pathlib import Path
 import app.main as historical
+from tests.conftest import _require_isolated_stack
 from app.services.embeddings import get_embedding_provider
 from tests.run_phase8_browser import app, rag, Providers, _StubEmbedding
 assert Path(historical.__file__).is_relative_to(Path.cwd())
-app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
-app.dependency_overrides[rag.get_generation_provider] = Providers
-app.dependency_overrides[get_embedding_provider] = _StubEmbedding
-for middleware in app.user_middleware:
-    if 'allow_origins' in middleware.kwargs:
-        middleware.kwargs['allow_origins'] = [os.environ['E2E_BASE_URL']]
+if {phase!r} == '18B':
+    from tests.browser_providers import configure
+    _require_isolated_stack()
+    configure(app)
+else:
+    app.dependency_overrides[rag.get_query_embedding_provider] = _StubEmbedding
+    app.dependency_overrides[rag.get_generation_provider] = Providers
+    app.dependency_overrides[get_embedding_provider] = _StubEmbedding
+    for middleware in app.user_middleware:
+        if 'allow_origins' in middleware.kwargs:
+            middleware.kwargs['allow_origins'] = [os.environ['E2E_BASE_URL']]
 {source}
 target = app if {phase!r} is None else rollback_ingress(app, {phase!r})
 api = uvicorn.Server(uvicorn.Config(target, host='127.0.0.1', port={port}, log_level='warning', proxy_headers=False))
 asyncio.run(api.serve(), loop_factory=asyncio.SelectorEventLoop)
 """
-    # Prior rollback lanes filter ingress. Phase 16 exercises exact legacy behavior on loopback only.
+    # Phase 16 alone exercises unfiltered legacy behavior on loopback only.
     with server(["uv", "run", "--frozen", "--offline", "python", "-B", "-c", command],
                 cwd=path, env=env) as process:
         wait_for(f"http://localhost:{port}/health/db", process)
@@ -95,7 +104,7 @@ def web(path, cli, port, env):
         yield
 
 
-def verify_rollback(*, phase14=False, phase16=False):
+def verify_rollback(*, phase14=False, phase16=False, phase18=False):
     _require_isolated_stack()
     root = WEB.parents[1]
     api_port, web_port = free_port(), free_port()
@@ -108,6 +117,8 @@ def verify_rollback(*, phase14=False, phase16=False):
         "GEMINI_SHARED_BUDGET": "false",
         "NEXT_TELEMETRY_DISABLED": "1",
     }
+    if phase18:
+        api_env["INGESTION_RECOVERY_ENABLED"] = "false"
     supabase = f"http://127.0.0.1:{os.environ['TEST_SUPABASE_HTTP_PORT']}"
     web_env = {key: value for key, value in os.environ.items() if not key.startswith(
         ("E2E_", "TEST_", "GEMINI_", "DATABASE_", "ADMIN_DATABASE_", "SUPABASE_", "TICKET_"),
@@ -117,7 +128,7 @@ def verify_rollback(*, phase14=False, phase16=False):
         "NEXT_TELEMETRY_DISABLED": "1",
     }
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
-    baseline = PHASE15 if phase16 else PHASE13 if phase14 else BASELINE
+    baseline = PHASE18A if phase18 else PHASE15 if phase16 else PHASE13 if phase14 else BASELINE
     with tempfile.TemporaryDirectory(prefix="shoppilot_application_rollback_") as folder:
         archive = subprocess.check_output(["git", "archive", baseline, "apps/web", "services/api"], cwd=root)
         with tarfile.open(fileobj=io.BytesIO(archive)) as source:
@@ -126,19 +137,191 @@ def verify_rollback(*, phase14=False, phase16=False):
         historical_api = Path(folder) / "services" / "api"
         subprocess.run([npm, "ci", "--offline", "--no-audit", "--no-fund"], cwd=historical_web, check=True, env=web_env)
         subprocess.run(["uv", "sync", "--frozen", "--offline"], cwd=historical_api, check=True, env=api_env)
+        current_web = WEB
+        if phase18:
+            # A release rehearsal must not overwrite another verification run's .next build.
+            current_web = Path(folder) / "current-web"
+            shutil.copytree(WEB, current_web, ignore=shutil.ignore_patterns(
+                ".next", "node_modules", ".env*", "playwright-report", "test-results", "*.tsbuildinfo",
+            ))
+            subprocess.run([npm, "ci", "--offline", "--no-audit", "--no-fund"],
+                           cwd=current_web, check=True, env=web_env)
         old_cli = build_web(historical_web, web_env)
-        new_cli = build_web(WEB, web_env)
+        new_cli = build_web(current_web, web_env)
         current_api = [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(api_port)]
         with ExitStack() as apis, ExitStack() as webs, psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as db:
             current = apis.enter_context(server(current_api, env=api_env))
             wait_for(f"{api_url}/health/db", current)
-            webs.enter_context(web(WEB, new_cli, web_port, web_env))
-            if phase16:
+            webs.enter_context(web(current_web, new_cli, web_port, web_env))
+            if phase18:
+                exercise_phase18(db, apis, webs, current_api, historical_api, historical_web, current_web, old_cli, new_cli,
+                                 api_port, web_port, api_env, web_env)
+            elif phase16:
                 exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
                                  api_port, web_port, api_env, web_env)
             else:
                 exercise(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
                          api_port, web_port, api_env, web_env, phase14=phase14)
+
+
+def exercise_phase18(db, apis, webs, current_api, historical_api, historical_web, current_web, old_cli, new_cli,
+                     api_port, web_port, api_env, web_env):
+    from tests.prepare_phase610_stack import check_phase18_catalog, phase18_catalog_snapshot, phase18_records
+    from tests.test_phase_13_escalation_review import Fixtures
+
+    check_phase18_catalog(db)
+    actor, customer = create_user(role="admin"), create_user()
+    db.execute("update public.profiles set full_name='Phase 18 rollback customer' where id=%s", (customer.id,))
+    admin, user = user_headers(actor.access_token), user_headers(customer.access_token)
+    url = f"http://localhost:{api_port}"
+    with httpx.Client(base_url=url, timeout=20, trust_env=False) as http:
+        def request(method, path, headers=user, status=200, **kwargs):
+            response = http.request(method, path, headers=headers, **kwargs)
+            assert response.status_code == status, (method, path, response.status_code)
+            return response
+
+        order = db.execute("insert into public.orders(customer_id,status,total) values(%s,'delivered',123) returning id",
+                           (customer.id,)).fetchone()[0]
+        db.execute("insert into public.order_items(order_id,product_id,quantity,price) "
+                   "select %s,id,1,123 from public.products order by id limit 1", (order,))
+        create = {"subject": "Phase 18 rollback clarification", "order_id": str(order), "client_request_id": str(uuid4())}
+        ticket = request("POST", "/tickets", status=201, json=create).json()["id"]
+        handoff = f"/admin/tickets/{ticket}"
+
+        def handoff_body():
+            state = request("GET", f"{handoff}/handoff-state", admin).json()
+            return {"expected_state": state["expected_state"], "client_request_id": str(uuid4())}
+
+        take = handoff_body()
+        assert request("POST", f"{handoff}/takeover", admin, json=take).json()["invalidated_job"]["status"] == "cancelled"
+        request("POST", f"{handoff}/messages", admin, 201, json={
+            **handoff_body(), "visibility": "internal", "content": "Phase 18 rollback private note",
+        })
+        clarification = request("POST", f"{handoff}/messages", admin, 201, json={
+            **handoff_body(), "visibility": "customer", "content": "Phase 18 rollback question", "request_reply": True,
+        }).json()["clarification_id"]
+        fixtures = Fixtures(db)
+        review_ticket = fixtures.ticket()
+        escalation = fixtures.escalation(review_ticket, fixtures.job(review_ticket))
+        review_path = f"/admin/escalations/{escalation}"
+        review = request("GET", review_path, admin).json()
+        reject = {"expected_fingerprint": review["proposal"]["fingerprint"], "client_request_id": str(uuid4()),
+                  "reason": "Synthetic rollback decision"}
+        assert request("POST", f"{review_path}/reject", admin, json=reject).json()["outcome"] == "rejected"
+        chat_path = f"/conversations/{uuid4()}/messages"
+        send = {"message": "Show me my orders.", "client_message_id": str(uuid4())}
+
+        def chat():
+            response = request("POST", chat_path, json=send)
+            assert response.headers["content-type"].startswith("text/event-stream")
+            assert "event: done" in response.text
+            return dict(_parse_sse(response.text))["assistant_message"]["id"]
+
+        assistant = chat()
+
+        def read():
+            assert request("GET", "/me").json()["id"] == customer.id
+            assert request("GET", f"/orders/{order}").json()["items"][0]["price"] == "123.00"
+            orders = request("GET", "/orders", admin, params={
+                "order_id": str(order), "include_item_summary": "true", "include_customer_label": "true",
+            }).json()
+            assert orders["total"] == 1 and orders["items"][0]["item_summary"]["line_count"] == 1
+            assert orders["items"][0]["customer_label"] == {"display_name": "Phase 18 rollback customer"}
+            request("GET", f"/orders/{order}", status=403, params={"include_customer_label": "true"})
+            assert request("GET", f"/tickets/{ticket}", admin, params={"include_customer_label": "true"}).json()[
+                "customer_label"
+            ] == {"display_name": "Phase 18 rollback customer"}
+            messages = request("GET", f"/tickets/{ticket}/messages").json()["items"]
+            assert [msg["content"] for msg in messages] == ["Phase 18 rollback question"]
+            assert request("GET", f"/tickets/{ticket}/processing").json()["human_clarification"]["id"] == clarification
+            login = http.get(f"{api_env['E2E_BASE_URL']}/login")
+            assert login.status_code == 200 and "Sign in to your ShopPilot account." in login.text
+
+        read()
+        assert db.execute("select shoppilot_ticket.synthetic_enabled()").fetchone() == (False,)
+        assert db.execute("select count(*) from shoppilot_ticket.jobs where status='running'").fetchone() == (0,)
+        before = phase18_records(db, rollback=True)
+        catalog = phase18_catalog_snapshot(db)
+        for table in ("public.messages", "public.ticket_messages", "public.audit_logs",
+                      "shoppilot_ticket.ticket_operations", "shoppilot_ticket.escalation_decisions",
+                      "shoppilot_ticket.refund_decisions", "shoppilot_checkpoint.checkpoints"):
+            assert before[table], table
+        assert not before["shoppilot_guardrail.provider_permits"]
+        assert not before["shoppilot_guardrail.request_leases"]
+        assert db.execute("select reserved_amount,settlement from shoppilot_ticket.refund_decisions").fetchall() == [
+            (Decimal("100.00"), "not_settled"),
+        ]
+
+        # Switch the only listeners; never run current and historical writers together.
+        webs.close()
+        apis.close()
+        apis.enter_context(old_api(historical_api, api_port, api_env, "18B"))
+        webs.enter_context(web(historical_web, old_cli, web_port, web_env))
+        read()
+        assert chat() == assistant
+        assert request("POST", "/tickets", status=201, json=create).json()["id"] == ticket
+        assert db.execute(
+            "select count(*) from public.tool_runs where tool_name='create_ticket' "
+            "and result->>'outcome'='replayed'",
+        ).fetchone() == (1,)
+        for method, path, headers in (
+            ("PATCH", f"/tickets/{ticket}", admin),
+            ("POST", f"/tickets/{ticket}/messages", user),
+            ("POST", f"{handoff}/takeover", admin),
+            ("POST", f"{review_path}/reject", admin),
+            ("POST", "/rag/query", admin),
+            ("POST", "/admin/documents", admin),
+            ("DELETE", f"/admin/documents/{uuid4()}", admin),
+        ):
+            response = request(method, path, headers, 403, json={})
+            assert response.json() == {"detail": "Operation disabled during Phase 18B rollback."}
+            assert response.headers["cache-control"] == "no-store"
+        replay = phase18_records(db, rollback=True)
+        assert replay == before, {name: (set(before[name]), set(replay[name])) for name in before if replay[name] != before[name]}
+        assert phase18_catalog_snapshot(db) == catalog
+        during_body = {"subject": "Phase 18 rollback window ticket", "client_request_id": str(uuid4())}
+        during = request("POST", "/tickets", status=201, json=during_body).json()["id"]
+        assert request("POST", "/tickets", status=201, json=during_body).json()["id"] == during
+        assert db.execute(
+            "select generation,status,work_scope from shoppilot_ticket.jobs where ticket_id=%s", (during,),
+        ).fetchall() == [(1, "queued", "standard")]
+        after = phase18_records(db, rollback=True)
+        for table, rows in before.items():
+            if table in ("public.tickets", "shoppilot_ticket.jobs", "public.audit_logs"):
+                added = set(after[table]) - set(rows)
+                assert len(added) == 1 and set(rows) < set(after[table]), table
+                key = "id" if table == "public.tickets" else "ticket_id"
+                record = json.loads(added.pop())
+                if table == "public.audit_logs":
+                    assert record["action"] == "ticket.created"
+                actual = record["metadata"][key] if table == "public.audit_logs" else record[key]
+                assert actual == during, table
+            elif table == "public.tool_runs":
+                # The one new ticket writes its own create_ticket run; no other tool run may appear.
+                added = set(after[table]) - set(rows)
+                assert len(added) == 1 and set(rows) < set(after[table]) and all(
+                    json.loads(record)["tool_name"] == "create_ticket" for record in added
+                ), table
+            else:
+                assert rows == after[table], table
+        print(f"Exact Phase 18A {PHASE18A} served web/API on loopback only; "
+              "guarded rollback preserved authoritative records and queued one new ticket exactly once.")
+
+        webs.close()
+        apis.close()
+        current = apis.enter_context(server(current_api, env=api_env))
+        wait_for(f"{url}/health/db", current)
+        webs.enter_context(web(current_web, new_cli, web_port, web_env))
+        read()
+        assert chat() == assistant
+        assert request("POST", f"{handoff}/takeover", admin, json=take).json()["replayed"]
+        assert request("POST", f"{review_path}/reject", admin, json=reject).json()["replayed"]
+        assert request("POST", "/tickets", status=201, json=during_body).json()["id"] == during
+        check_phase18_catalog(db)
+        assert phase18_catalog_snapshot(db) == catalog
+        assert phase18_records(db, rollback=True) == after
+        print("Current API then web reactivated; receipts replayed and all authoritative rows, "
+              "31 migrations and exact catalog/RLS/ACL boundaries survived.")
 
 
 def exercise_phase16(db, apis, webs, current_api, historical_api, historical_web, old_cli, new_cli,
@@ -473,4 +656,8 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
 
 
 if __name__ == "__main__":
-    verify_rollback(phase14="--phase14" in sys.argv[1:], phase16="--phase16" in sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    phase = parser.add_mutually_exclusive_group()
+    for name in ("--phase14", "--phase16", "--phase18"):
+        phase.add_argument(name, action="store_true")
+    verify_rollback(**vars(parser.parse_args()))

@@ -13,10 +13,13 @@ import {
 
 import {
   ChatApiError,
+  ChatTimeoutError,
   chatReducer,
   getMessages,
   initialChatState,
+  isRetryableHttpStatus,
   listConversations,
+  reconcileInterruptedSend,
   setFeedback,
   streamChat,
   type ChatMessage,
@@ -46,26 +49,35 @@ type PendingSend = {
 };
 
 type SelectedOrder = Pick<OrderSummary, "id" | "status">;
+type SelectedProduct = { id: string; name: string; sku: string };
 type TicketDraft = { subject: string; description: string; order: SelectedOrder | null };
 
-export function ChatClient({ accountId, initialOrder, initialConversation, explicitWorkspace, notices }: {
+export function ChatClient({ accountId, initialOrder, initialProduct = null, initialConversation, explicitWorkspace, notices }: {
   accountId: string;
   initialOrder: SelectedOrder | null;
+  initialProduct?: SelectedProduct | null;
   initialConversation: string | null;
   explicitWorkspace: boolean;
   notices: string[];
 }) {
   const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const cancelRequestedRef = useRef(false);
+  const activeRequestIdRef = useRef<string | null>(null);
   const sendingRef = useRef(false);
+  const reconcilingRef = useRef(false);
   const selectedIdRef = useRef(initialConversation);
+  const savedConversationRef = useRef(initialConversation);
   const initialHistory = useRef(initialConversation);
   const skipAutoSelection = useRef(explicitWorkspace);
-  const orderRef = useRef(initialOrder);
+  const orderRef = useRef<SelectedOrder | null>(initialOrder);
+  const productRef = useRef<SelectedProduct | null>(initialProduct);
   const historyRef = useRef<ChatMessage[]>([]);
   const userIdRef = useRef<string | null>(null);
   const customerVersion = useRef(0);
   const conversationVersion = useRef(0);
+  const listVersion = useRef(0);
+  const loadingHistoryRef = useRef(false);
   const lastSend = useRef<PendingSend | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -76,10 +88,12 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState(initialConversation);
   const [order, setOrder] = useState(initialOrder);
+  const [product, setProduct] = useState(initialProduct);
   const [workspaceNotices, setWorkspaceNotices] = useState(notices);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [loadingHistory, setLoadingHistory] = useState(Boolean(initialConversation));
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
+  const [pendingFeedbackIds, setPendingFeedbackIds] = useState<Record<string, boolean>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [ticketDraft, setTicketDraft] = useState<TicketDraft | null>(null);
@@ -108,19 +122,30 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     return supabaseRef.current;
   }, []);
 
-  const clearOrder = useCallback((conversationId: string | null) => {
+  const clearOrder = useCallback(() => {
     orderRef.current = null;
     setOrder(null);
     setWorkspaceNotices([]);
-    window.history.replaceState(null, "", chatHref(null, conversationId));
+    window.history.replaceState(null, "", chatHref(null, savedConversationRef.current, productRef.current?.id ?? null));
+  }, []);
+
+  const clearProduct = useCallback(() => {
+    productRef.current = null;
+    setProduct(null);
+    setWorkspaceNotices([]);
+    window.history.replaceState(null, "", chatHref(orderRef.current?.id ?? null, savedConversationRef.current, null));
   }, []);
 
   const invalidateConversationRequests = useCallback(() => {
     conversationVersion.current++;
     lastSend.current = null;
+    cancelRequestedRef.current = false;
+    activeRequestIdRef.current = null;
     abortRef.current?.abort();
     abortRef.current = null;
     sendingRef.current = false;
+    reconcilingRef.current = false;
+    loadingHistoryRef.current = false;
     historyRef.current = [];
     historyAnchor.current = null;
     followLatest.current = true;
@@ -144,6 +169,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     customerVersion.current++;
     leaveConversation();
     selectedIdRef.current = null;
+    savedConversationRef.current = null;
     orderRef.current = null;
     userIdRef.current = null;
 
@@ -152,6 +178,8 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     setConversations([]);
     setSelectedId(null);
     setOrder(null);
+    productRef.current = null;
+    setProduct(null);
     setWorkspaceNotices([]);
     setHistoryTotal(0);
     setLoadingHistory(false);
@@ -163,9 +191,10 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
   const refreshConversations = useCallback(
     async (authToken: string) => {
       const version = customerVersion.current;
+      const request = ++listVersion.current;
       try {
         const data = await listConversations(authToken);
-        if (customerVersion.current === version) {
+        if (customerVersion.current === version && listVersion.current === request) {
           setConversations(data.items);
         }
       } catch {
@@ -177,7 +206,9 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
   const loadMessages = useCallback(
     async (authToken: string, conversationId: string, append: boolean) => {
+      if (selectedIdRef.current !== conversationId || loadingHistoryRef.current || sendingRef.current) return;
       const version = conversationVersion.current;
+      loadingHistoryRef.current = true;
       setLoadingHistory(true);
 
       try {
@@ -216,6 +247,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
         }
       } finally {
         if (conversationVersion.current === version) {
+          loadingHistoryRef.current = false;
           setLoadingHistory(false);
         }
       }
@@ -230,9 +262,10 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
       }
 
       leaveConversation();
-      clearOrder(conversationId);
-
       selectedIdRef.current = conversationId;
+      savedConversationRef.current = conversationId;
+      clearOrder();
+      clearProduct();
       setSelectedId(conversationId);
       setLoadingHistory(false);
       setHistoryTotal(0);
@@ -244,8 +277,10 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
         void loadMessages(token, conversationId, false);
       }
     },
-    [clearOrder, leaveConversation, loadMessages, token],
+    [clearOrder, clearProduct, leaveConversation, loadMessages, token],
   );
+
+  useLayoutEffect(() => invalidateCustomerRequests, [accountId, invalidateCustomerRequests]);
 
   useEffect(() => {
     const client = supabase();
@@ -274,10 +309,9 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
     return () => {
       cancelled = true;
-      invalidateCustomerRequests();
       data.subscription.unsubscribe();
     };
-  }, [accountId, invalidateCustomerRequests, resetCustomerState, supabase]);
+  }, [accountId, resetCustomerState, supabase]);
 
   useEffect(() => {
     if (!token) {
@@ -286,6 +320,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
     let cancelled = false;
     const version = customerVersion.current;
+    const request = ++listVersion.current;
     const restoreId = initialHistory.current;
     if (restoreId) {
       initialHistory.current = null;
@@ -294,7 +329,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
     void listConversations(token)
       .then((data) => {
-        if (cancelled || customerVersion.current !== version) {
+        if (cancelled || customerVersion.current !== version || listVersion.current !== request) {
           return;
         }
 
@@ -306,7 +341,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
         }
       })
       .catch(() => {
-        if (!cancelled && customerVersion.current === version) {
+        if (!cancelled && customerVersion.current === version && listVersion.current === request) {
           setLoadError("Conversations could not be loaded.");
         }
       });
@@ -322,7 +357,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     const content = draft.trim();
     const byteLength = new TextEncoder().encode(content).length;
 
-    if (!token || !content || sendingRef.current || loadingHistory || ticketDraft) {
+    if (!token || !content || sendingRef.current || loadingHistory || loadingHistoryRef.current || ticketDraft) {
       return;
     }
 
@@ -361,12 +396,17 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
     authToken: string,
     attempt: PendingSend,
   ) {
-    if (sendingRef.current || loadingHistory) {
+    const { conversationId, optimistic } = attempt;
+    if (
+      sendingRef.current || loadingHistory || loadingHistoryRef.current ||
+      (selectedIdRef.current !== null && selectedIdRef.current !== conversationId)
+    ) {
       return;
     }
 
-    const { conversationId, optimistic } = attempt;
     const requestId = newId();
+    activeRequestIdRef.current = requestId;
+    cancelRequestedRef.current = false;
     sendingRef.current = true;
     followLatest.current = true;
     lastSend.current = attempt;
@@ -381,6 +421,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
     const controller = new AbortController();
     abortRef.current = controller;
+    const isCurrent = () => abortRef.current === controller && selectedIdRef.current === conversationId;
 
     try {
       for await (const chatEvent of streamChat({
@@ -388,18 +429,40 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
         conversationId,
         clientMessageId: optimistic.client_message_id,
         message: optimistic.content,
+        productId: productRef.current?.id ?? null,
         signal: controller.signal,
       })) {
-        if (abortRef.current !== controller) return;
-        if (chatEvent.type === "conversation" && chatEvent.conversation.id === conversationId) {
-          window.history.replaceState(null, "", chatHref(orderRef.current?.id ?? null, conversationId));
+        if (!isCurrent()) return;
+        if (chatEvent.type === "user_message" && savedConversationRef.current !== conversationId) {
+          savedConversationRef.current = conversationId;
+          window.history.replaceState(null, "", chatHref(
+            orderRef.current?.id ?? null, conversationId, productRef.current?.id ?? null,
+          ));
         }
         dispatch({ type: "event", requestId, event: chatEvent });
       }
 
-      dispatch({ type: "eof", requestId });
+      if (isCurrent()) dispatch({ type: "eof", requestId });
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") {
+      if (!isCurrent()) {
+        return;
+      }
+
+      if (controller.signal.aborted) {
+        if (cancelRequestedRef.current) {
+          dispatch({ type: "cancel", requestId });
+        }
+        return;
+      }
+
+      if (error instanceof ChatTimeoutError) {
+        dispatch({
+          type: "fail",
+          requestId,
+          message: error.message,
+          code: "client_timeout",
+          retryable: true,
+        });
         return;
       }
 
@@ -410,27 +473,84 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
           error instanceof ChatApiError
             ? error.message
             : "The message could not be sent. Please try again.",
+        code: error instanceof ChatApiError ? `http_${error.status}` : "network_error",
+        retryable: error instanceof ChatApiError ? isRetryableHttpStatus(error.status) : true,
       });
     } finally {
-      if (abortRef.current === controller) {
+      if (isCurrent()) {
         abortRef.current = null;
+        activeRequestIdRef.current = null;
+        cancelRequestedRef.current = false;
         sendingRef.current = false;
+    reconcilingRef.current = false;
         void refreshConversations(authToken);
       }
     }
   }
 
+  function handleCancelActive() {
+    if (!abortRef.current || !activeRequestIdRef.current) {
+      return;
+    }
+    cancelRequestedRef.current = true;
+    abortRef.current.abort();
+  }
+
+  async function retryMessage(authToken: string, attempt: PendingSend) {
+    if (sendingRef.current || reconcilingRef.current || loadingHistory || loadingHistoryRef.current) {
+      return;
+    }
+
+    const shouldReconcile =
+      !attempt.optimistic.optimistic ||
+      chat.status === "interrupted" ||
+      chat.errorCode === "generation_timeout" ||
+      chat.errorCode === "client_timeout" ||
+      chat.errorCode === "network_error";
+
+    const version = conversationVersion.current;
+    const requestIdAtStart = chat.activeRequestId;
+    reconcilingRef.current = true;
+    let outcome: "reconciled" | "retry" | "aborted" = "retry";
+    try {
+      outcome = await reconcileInterruptedSend({
+        token: authToken,
+        conversationId: attempt.conversationId,
+        requestId: requestIdAtStart,
+        clientMessageId: attempt.optimistic.client_message_id,
+        userMessageId: attempt.optimistic.id,
+        shouldReconcile,
+        pageSize: PAGE_SIZE,
+        fetchMessages: getMessages,
+        isCurrent: () =>
+          conversationVersion.current === version &&
+          selectedIdRef.current === attempt.conversationId &&
+          activeRequestIdRef.current === null,
+        dispatch,
+      });
+    } finally {
+      reconcilingRef.current = false;
+    }
+
+    if (outcome !== "retry") {
+      return;
+    }
+
+    await sendMessage(authToken, attempt);
+  }
+
   async function handleFeedback(messageId: string, rating: FeedbackRating) {
-    if (!token) {
+    if (!token || pendingFeedbackIds[messageId]) {
       return;
     }
 
     const version = conversationVersion.current;
     setFeedbackError(null);
+    setPendingFeedbackIds((prev) => ({ ...prev, [messageId]: true }));
 
     try {
       const result = await setFeedback(token, messageId, rating);
-      if (conversationVersion.current !== version) {
+      if (conversationVersion.current !== version || result.message_id !== messageId) {
         return;
       }
       dispatch({
@@ -447,13 +567,22 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
           ? error.message
           : "Feedback could not be saved.",
       );
+    } finally {
+      setPendingFeedbackIds((prev) => {
+        if (!prev[messageId]) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
     }
   }
 
   function handleNewConversation() {
     leaveConversation();
-    clearOrder(null);
     selectedIdRef.current = null;
+    savedConversationRef.current = null;
+    clearOrder();
+    clearProduct();
 
     setSelectedId(null);
     setHistoryTotal(0);
@@ -478,6 +607,8 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
           chat.error ??
           "The connection ended before the answer completed."
         );
+      case "cancelled":
+        return chat.error ?? "Request cancelled.";
       default:
         return "";
     }
@@ -485,6 +616,21 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
   const awaitingAnswer = chat.status === "sending" || chat.status === "streaming";
   const hasOlderMessages = historyTotal > chat.messages.filter((message) => !message.optimistic).length;
+  const repliedUserIds = new Set(
+    chat.messages
+      .filter((m) => m.role === "assistant" && m.reply_to_message_id !== null)
+      .map((m) => m.reply_to_message_id as string),
+  );
+  const lastUserMessage = [...chat.messages].reverse().find((m) => m.role === "user");
+  const hasAffectedUserMessage =
+    (chat.status === "error" || chat.status === "interrupted" || chat.status === "cancelled") &&
+    chat.messages.some(
+      (message) =>
+        message.role === "user" &&
+        ((chat.failedClientMessageId !== null &&
+          message.client_message_id === chat.failedClientMessageId) ||
+          (chat.failedClientMessageId === null && lastUserMessage?.id === message.id)),
+    );
   return (
     <main className="sp-main">
       <header className="flex flex-wrap items-start justify-between gap-3">
@@ -529,7 +675,7 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
           {workspaceNotices.length > 0 && (
             <div role="status" className="space-y-2 border-b border-[var(--line)] p-4 text-sm">
               {workspaceNotices.map((notice) => <p key={notice}>{notice}</p>)}
-              <button type="button" className="sp-button" onClick={() => clearOrder(selectedId)}>Clear selection</button>
+              <button type="button" className="sp-button" onClick={() => { clearOrder(); clearProduct(); }}>Clear selection</button>
             </div>
           )}
           {order && (
@@ -539,9 +685,21 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
                   <Link href={`/orders/${order.id}`} prefetch={false} className="font-medium text-[var(--accent)] [overflow-wrap:anywhere] hover:underline">Order {order.id}</Link>
                   <span className="sp-badge" data-status={order.status}>{statusLabel(order.status)}</span>
                 </div>
-                <button type="button" className="sp-button" onClick={() => clearOrder(selectedId)}>Clear order</button>
+                <button type="button" className="sp-button" onClick={clearOrder}>Clear order</button>
               </div>
               <p className="sp-muted">The assistant can answer questions about store policies and look up saved order records. It cannot inspect live orders, track shipments, or modify orders.</p>
+            </section>
+          )}
+          {product && (
+            <section aria-label="Selected product" className="space-y-2 border-b border-[var(--line)] p-4 text-sm">
+              <div className="sp-actions justify-between">
+                <div className="sp-actions min-w-0">
+                  <Link href={`/products/${product.id}`} prefetch={false} className="font-medium text-[var(--accent)] [overflow-wrap:anywhere] hover:underline">{product.name}</Link>
+                  <span className="sp-badge">SKU: {product.sku}</span>
+                </div>
+                <button type="button" className="sp-button" onClick={clearProduct}>Clear product</button>
+              </div>
+              <p className="sp-muted">Questions about stock, price, or details will use this product automatically unless you ask about another item.</p>
             </section>
           )}
 
@@ -570,6 +728,29 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
 
             {chat.messages.map((message) => {
               const createdAt = Date.parse(message.created_at);
+              const isAffectedInSession =
+                message.role === "user" &&
+                (chat.status === "error" || chat.status === "interrupted" || chat.status === "cancelled") &&
+                ((chat.failedClientMessageId !== null &&
+                  message.client_message_id === chat.failedClientMessageId) ||
+                  (chat.failedClientMessageId === null && lastUserMessage?.id === message.id));
+              const isUnansweredPersisted =
+                message.role === "user" &&
+                !message.optimistic &&
+                !repliedUserIds.has(message.id) &&
+                !(awaitingAnswer && lastUserMessage?.id === message.id) &&
+                !isAffectedInSession;
+              const messageError = isAffectedInSession
+                ? chat.error
+                : isUnansweredPersisted
+                  ? "No assistant response was saved for this message."
+                  : null;
+              const canRetryMessage =
+                Boolean(token) &&
+                !awaitingAnswer &&
+                !ticketDraft &&
+                message.client_message_id !== null &&
+                ((isAffectedInSession && chat.errorRetryable) || isUnansweredPersisted);
               return (
                 <article key={message.id}
                   className={`w-fit max-w-[min(92%,43rem)] rounded-xl border border-[var(--line)] px-3 py-2 text-sm ${
@@ -581,20 +762,48 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
                       <time dateTime={message.created_at}>{messageTime.format(createdAt)} UTC</time>}
                   </div>
                   <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+                  {messageError && (
+                    <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--line)] pt-2 text-xs text-red-800">
+                      <span>{messageError}</span>
+                      {canRetryMessage && token && selectedId && message.client_message_id && (
+                        <button
+                          type="button"
+                          className="sp-button !text-xs"
+                          onClick={() => {
+                            void retryMessage(token, {
+                              conversationId: selectedId,
+                              optimistic: {
+                                ...message,
+                                client_message_id: message.client_message_id as string,
+                              },
+                            });
+                          }}
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {message.citations.length > 0 && (
                     <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 text-xs">
                       <p className="font-semibold">Sources</p>
                       <ol className="sp-muted list-decimal space-y-1 pl-4 [overflow-wrap:anywhere]">
-                        {message.citations.map((citation) => <li key={citation.chunk_id}>{citation.document_title}</li>)}
+                        {message.citations.map((citation) => (
+                          <li key={`${citation.chunk_id}-${citation.number}`} value={citation.number}>
+                            {citation.document_title}
+                          </li>
+                        ))}
                       </ol>
                     </div>
                   )}
                   {message.role === "assistant" && !message.optimistic && (
                     <div className="sp-actions mt-2">
                       <button type="button" aria-label="Helpful answer" aria-pressed={message.feedback_rating === 1}
+                        disabled={Boolean(pendingFeedbackIds[message.id])}
                         onClick={() => handleFeedback(message.id, 1)}
                         className="sp-button !text-xs aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">Helpful</button>
                       <button type="button" aria-label="Unhelpful answer" aria-pressed={message.feedback_rating === -1}
+                        disabled={Boolean(pendingFeedbackIds[message.id])}
                         onClick={() => handleFeedback(message.id, -1)}
                         className="sp-button !text-xs aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">Not helpful</button>
                     </div>
@@ -628,19 +837,31 @@ export function ChatClient({ accountId, initialOrder, initialConversation, expli
                 </Link>
               </p>
             )}
-            <p role="status" className={`text-xs ${
-              chat.status === "error" || chat.status === "interrupted" ? "text-red-800" : "sp-muted"
-            }`}>
-              {statusText}
-            </p>
+            {(!hasAffectedUserMessage && statusText) && (
+              <p role="status" className={`text-xs ${
+                chat.status === "error" || chat.status === "interrupted" || chat.status === "cancelled" ? "text-red-800" : "sp-muted"
+              }`}>
+                {statusText}
+              </p>
+            )}
 
-            {!ticketDraft && (chat.status === "interrupted" || chat.status === "error") && (
+            {awaitingAnswer && (
+              <button
+                type="button"
+                className="sp-button"
+                onClick={handleCancelActive}
+              >
+                Cancel
+              </button>
+            )}
+
+            {!hasAffectedUserMessage && !ticketDraft && (chat.status === "interrupted" || chat.status === "cancelled" || (chat.status === "error" && chat.errorRetryable)) && (
               <button
                 type="button"
                 className="sp-button"
                 onClick={() => {
                   if (token && lastSend.current) {
-                    void sendMessage(token, lastSend.current);
+                    void retryMessage(token, lastSend.current);
                   }
                 }}
               >

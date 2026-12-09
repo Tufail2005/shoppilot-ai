@@ -3,10 +3,35 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 OrderStatus = Literal["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "refunded"]
+
+
+class OrderCreateItemIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: uuid.UUID
+    quantity: int = Field(..., ge=1, le=1000)
+    expected_price: Decimal | None = Field(default=None, ge=0, decimal_places=2)
+
+
+class OrderCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["cart", "buy_now"] = "cart"
+    items: list[OrderCreateItemIn] = Field(..., min_length=1, max_length=100)
+    client_request_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _reject_duplicate_products(self) -> "OrderCreateIn":
+        seen: set[uuid.UUID] = set()
+        for item in self.items:
+            if item.product_id in seen:
+                raise ValueError("Duplicate product_id in order items")
+            seen.add(item.product_id)
+        return self
 
 
 class CustomerLabelOut(BaseModel):
@@ -48,6 +73,7 @@ class OrderOut(BaseModel):
     customer_id: uuid.UUID
     status: str
     total: Decimal
+    currency: str = "USD"
     created_at: datetime
 
 

@@ -168,30 +168,39 @@ DECLARE
     seeded RECORD;
     existing_sku text;
     sku_owner uuid;
+    has_currency boolean;
 BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'products'
+          AND column_name = 'currency'
+    ) INTO has_currency;
+
     FOR seeded IN
         SELECT *
         FROM (VALUES
-            ('10000000-0000-0000-0000-000000000001'::uuid, 'TSHIRT-001'::text, 'Classic Black T-Shirt'::text, 'Cotton everyday t-shirt'::text, 19.99::numeric(12, 2), 100::integer, 'Clothing'::text),
-            ('10000000-0000-0000-0000-000000000002', 'TSHIRT-002', 'Classic White T-Shirt', 'Cotton everyday t-shirt', 19.99, 120, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000003', 'JEANS-001', 'Slim Fit Jeans', 'Blue slim-fit denim', 49.99, 70, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000004', 'HOODIE-001', 'Gray Hoodie', 'Fleece hoodie', 39.99, 50, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000005', 'SHOE-001', 'Everyday Sneakers', 'Casual sneakers', 59.99, 40, 'Footwear'),
-            ('10000000-0000-0000-0000-000000000006', 'SHOE-002', 'Running Shoes', 'Lightweight running shoes', 79.99, 35, 'Footwear'),
-            ('10000000-0000-0000-0000-000000000007', 'BAG-001', 'Urban Backpack', 'Water-resistant backpack', 44.99, 60, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000008', 'CAP-001', 'Classic Cap', 'Adjustable cotton cap', 14.99, 90, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000009', 'BELT-001', 'Leather Belt', 'Genuine leather belt', 29.99, 45, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000010', 'WALLET-001', 'Slim Wallet', 'Minimal leather wallet', 24.99, 55, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000011', 'JACKET-001', 'Denim Jacket', 'Classic denim jacket', 69.99, 25, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000012', 'SHORTS-001', 'Casual Shorts', 'Lightweight summer shorts', 24.99, 65, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000013', 'SOCKS-001', 'Sport Socks', 'Pack of 3', 9.99, 200, 'Clothing'),
-            ('10000000-0000-0000-0000-000000000014', 'WATCH-001', 'Minimal Watch', 'Minimal analog watch', 89.99, 20, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000015', 'SUN-001', 'Classic Sunglasses', 'UV protected sunglasses', 34.99, 80, 'Accessories'),
-            ('10000000-0000-0000-0000-000000000016', 'PERF-001', 'Fresh Eau de Parfum', 'Fresh everyday fragrance', 54.99, 35, 'Beauty'),
-            ('10000000-0000-0000-0000-000000000017', 'CARE-001', 'Face Wash', 'Gentle daily face wash', 12.99, 100, 'Beauty'),
-            ('10000000-0000-0000-0000-000000000018', 'CARE-002', 'Moisturizer', 'Daily moisturizer', 18.99, 85, 'Beauty'),
-            ('10000000-0000-0000-0000-000000000019', 'HOME-001', 'Travel Mug', 'Insulated stainless steel mug', 22.99, 70, 'Home'),
-            ('10000000-0000-0000-0000-000000000020', 'HOME-002', 'Desk Lamp', 'LED desk lamp', 31.99, 30, 'Home')
+            ('10000000-0000-0000-0000-000000000001'::uuid, 'TSHIRT-001'::text, 'Classic Black T-Shirt'::text, 'Cotton everyday t-shirt'::text, 199.90::numeric(12, 2), 100::integer, 'Clothing'::text),
+            ('10000000-0000-0000-0000-000000000002', 'TSHIRT-002', 'Classic White T-Shirt', 'Cotton everyday t-shirt', 199.90, 120, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000003', 'JEANS-001', 'Slim Fit Jeans', 'Blue slim-fit denim', 499.90, 70, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000004', 'HOODIE-001', 'Gray Hoodie', 'Fleece hoodie', 399.90, 50, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000005', 'SHOE-001', 'Everyday Sneakers', 'Casual sneakers', 599.90, 40, 'Footwear'),
+            ('10000000-0000-0000-0000-000000000006', 'SHOE-002', 'Running Shoes', 'Lightweight running shoes', 799.90, 35, 'Footwear'),
+            ('10000000-0000-0000-0000-000000000007', 'BAG-001', 'Urban Backpack', 'Water-resistant backpack', 449.90, 60, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000008', 'CAP-001', 'Classic Cap', 'Adjustable cotton cap', 149.90, 90, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000009', 'BELT-001', 'Leather Belt', 'Genuine leather belt', 299.90, 45, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000010', 'WALLET-001', 'Slim Wallet', 'Minimal leather wallet', 249.90, 55, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000011', 'JACKET-001', 'Denim Jacket', 'Classic denim jacket', 699.90, 25, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000012', 'SHORTS-001', 'Casual Shorts', 'Lightweight summer shorts', 249.90, 65, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000013', 'SOCKS-001', 'Sport Socks', 'Pack of 3', 99.90, 200, 'Clothing'),
+            ('10000000-0000-0000-0000-000000000014', 'WATCH-001', 'Minimal Watch', 'Minimal analog watch', 899.90, 20, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000015', 'SUN-001', 'Classic Sunglasses', 'UV protected sunglasses', 349.90, 80, 'Accessories'),
+            ('10000000-0000-0000-0000-000000000016', 'PERF-001', 'Fresh Eau de Parfum', 'Fresh everyday fragrance', 549.90, 35, 'Beauty'),
+            ('10000000-0000-0000-0000-000000000017', 'CARE-001', 'Face Wash', 'Gentle daily face wash', 129.90, 100, 'Beauty'),
+            ('10000000-0000-0000-0000-000000000018', 'CARE-002', 'Moisturizer', 'Daily moisturizer', 189.90, 85, 'Beauty'),
+            ('10000000-0000-0000-0000-000000000019', 'HOME-001', 'Travel Mug', 'Insulated stainless steel mug', 229.90, 70, 'Home'),
+            ('10000000-0000-0000-0000-000000000020', 'HOME-002', 'Desk Lamp', 'LED desk lamp', 319.90, 30, 'Home')
         ) AS v (id, sku, name, description, price, stock, category)
     LOOP
         SELECT sku INTO existing_sku
@@ -237,7 +246,7 @@ BEGIN
             seeded.sku,
             seeded.name,
             seeded.description,
-            seeded.price,
+            CASE WHEN has_currency THEN seeded.price ELSE round(seeded.price / 10, 2) END,
             seeded.stock,
             seeded.category
         );

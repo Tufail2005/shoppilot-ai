@@ -93,6 +93,7 @@ def test_profile_deletion_graph_matches_the_schema(conn):
         ("ticket_messages", "sender_id"): "n",
         ("audit_logs", "actor_id"): "n",
         ("conversations", "user_id"): "c",
+        ("cart_items", "customer_id"): "c",
         ("escalations", "resolved_by"): "n",
     }
 

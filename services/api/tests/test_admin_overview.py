@@ -52,7 +52,7 @@ def test_function_acl_and_rls(queue_db):
         "where not rolsuper and rolname <> 'postgres' and has_function_privilege(oid,%s,'EXECUTE')",
         (FUNCTION,),
     ).fetchone() == (["shoppilot_api"],)
-    for schema, count in [("public", 14), ("shoppilot_ticket", 8),
+    for schema, count in [("public", 15), ("shoppilot_ticket", 8),
                           ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "
@@ -299,6 +299,7 @@ def test_counts_preview_boundaries_and_data_integrity(db):
 
 def test_disposable_query_plans(db, capsys):
     definition = db.execute("select pg_get_functiondef(%s::regprocedure)", (FUNCTION,)).fetchone()[0]
+    definition = definition.replace("\r\n", "\n")
     inner = definition.split("    return (\n", 1)[1].rsplit("\n    );", 1)[0]
     inner = inner.replace("snapshot_at", "statement_timestamp()")
     latest = inner.split("), paused as (", 1)[1].split("), documents as (", 1)[0]

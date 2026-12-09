@@ -121,7 +121,7 @@ def _ask(client, owner, conversation, question, expected, document, attempts, *,
         assert "30" in assistant["content"] and citations == {document}
     else:
         assert citations == set()
-        target = {"order": "No matching records were found.", "refund": "I can’t approve or process", "chitchat": "You’re welcome!"}
+        target = {"order": "You don't have any matching orders.", "refund": "I can’t approve or process", "chitchat": "You’re welcome!"}
         assert target[expected] in assistant["content"]
     if summary:
         assert ("summary_save", "ok") in memory and ("topic_corroborate", "ok") in memory

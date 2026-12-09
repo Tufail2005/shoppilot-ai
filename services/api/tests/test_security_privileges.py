@@ -1,4 +1,4 @@
-﻿"""Phase 6.9.2a regression tests for SEC-01..SEC-04 (SQL privilege layer).
+"""Phase 6.9.2a regression tests for SEC-01..SEC-04 (SQL privilege layer).
 
 These tests assert the client-facing database boundary directly:
 
@@ -29,6 +29,7 @@ ADMIN_DATABASE_URL = os.environ["ADMIN_DATABASE_URL"]
 
 PUBLIC_TABLES = (
     "audit_logs",
+    "cart_items",
     "conversations",
     "document_chunks",
     "documents",

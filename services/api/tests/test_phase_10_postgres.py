@@ -71,7 +71,7 @@ def test_same_send_summary_and_explicit_intent_change(
     assert first["assistant_message"]["citations"][0]["document_id"] == str(title_topic_policy[0])
     assert [operation for operation, _ in fake_providers.memory] == ["memory_summary", "memory_rewrite"]
     order = success(send(client, owner, conversation, "Show me my orders."))
-    assert order["assistant_message"]["content"] == "No matching records were found."
+    assert order["assistant_message"]["content"] == "You don't have any matching orders."
     assert order["assistant_message"]["citations"] == []
     assert len(fake_providers.embedded) == len(fake_providers.prompts) == 1
     assert len(fake_providers.memory) == 2

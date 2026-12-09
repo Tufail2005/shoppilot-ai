@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import { commerceCard, commerceMain, StatusBadge, Timestamp } from "@/app/components/commerce";
 import { requireAdmin } from "@/lib/admin-session";
 import { getAdminOrder, pageHref, uuidParam } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../../notice";
 import { WorkspaceRefresh } from "../../refresh";
 
@@ -32,8 +33,8 @@ export default async function AdministratorOrder({ params }: PageProps<"/dashboa
                 <ul className="divide-y divide-[var(--line)]">
                   {order.items.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
                     <div className="min-w-0"><p className="font-semibold wrap-anywhere">{item.product_name}</p>
-                      <p className="sp-muted wrap-anywhere">{item.product_sku} · Qty {item.quantity} · Unit price {item.price}</p></div>
-                    <p className="font-semibold tabular-nums">Line total {item.line_total}</p>
+                      <p className="sp-muted wrap-anywhere">{item.product_sku} · Qty {item.quantity} · Unit price {formatMoney(item.price, order.currency ?? "INR")}</p></div>
+                    <p className="font-semibold tabular-nums">Line total {formatMoney(item.line_total, order.currency ?? "INR")}</p>
                   </li>)}
                 </ul>}
             </section>
@@ -43,7 +44,7 @@ export default async function AdministratorOrder({ params }: PageProps<"/dashboa
                 <dl className="space-y-2 text-sm">
                   <div className="flex flex-wrap justify-between gap-2"><dt>Current status</dt><dd><StatusBadge value={order.status} /></dd></div>
                   <div className="flex flex-wrap justify-between gap-2"><dt>Created</dt><dd><Timestamp value={order.created_at} /></dd></div>
-                  <div className="flex justify-between gap-2 border-t border-[var(--line)] pt-2 font-semibold"><dt>Stored total</dt><dd className="tabular-nums">{order.total}</dd></div>
+                  <div className="flex justify-between gap-2 border-t border-[var(--line)] pt-2 font-semibold"><dt>Stored total</dt><dd className="tabular-nums">{formatMoney(order.total, order.currency ?? "INR")}</dd></div>
                 </dl>
               </section>
               <section className={commerceCard}>

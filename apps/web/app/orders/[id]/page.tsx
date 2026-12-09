@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import { CommerceFailure, StatusBadge, Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { CustomerAccessNotice, CustomerPage } from "@/app/components/customer-page";
 import { getOrder, ORDER_STEPS, statusLabel, uuidParam } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { requireCustomer } from "@/lib/customer-session";
 
 export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
@@ -45,8 +46,8 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
                           </div>
                           <div className="tabular-nums sm:text-right">
                             <p>Quantity: {item.quantity}</p>
-                            <p>Purchase price: {item.price}</p>
-                            <p className="font-medium">Line total: {item.line_total}</p>
+                            <p>Purchase price: {formatMoney(item.price, result.currency ?? "INR")}</p>
+                            <p className="font-medium">Line total: {formatMoney(item.line_total, result.currency ?? "INR")}</p>
                           </div>
                         </li>
                       ))}
@@ -75,7 +76,7 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
                 <section className={commerceCard}>
                   <h2 className="text-lg font-semibold">Order summary</h2>
                   <p className="sp-muted text-sm">{result.items.length} {result.items.length === 1 ? "line item" : "line items"}</p>
-                  <p className="border-t border-[var(--line)] pt-2 font-semibold tabular-nums">Order total: {result.total}</p>
+                  <p className="border-t border-[var(--line)] pt-2 font-semibold tabular-nums">Order total: {formatMoney(result.total, result.currency ?? "INR")}</p>
                 </section>
                 <section className={commerceCard}>
                   <h2 className="text-lg font-semibold">Need help?</h2>

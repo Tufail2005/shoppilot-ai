@@ -1,13 +1,13 @@
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response, status
 from psycopg_pool import AsyncConnectionPool
 
 from app.auth import get_current_user
 from app.db import get_db
 from app.schemas.chat_tools import CanonicalUUID
-from app.schemas.orders import OrderDetailOut, OrderListOut, OrderStatus
+from app.schemas.orders import OrderCreateIn, OrderDetailOut, OrderListOut, OrderStatus
 from app.services import orders as orders_service
 
 
@@ -81,4 +81,33 @@ async def get_order(
                 include_customer_label=include_customer_label,
             )
 
+    return order
+
+
+@router.post("", response_model=OrderDetailOut, response_model_exclude_unset=True, status_code=status.HTTP_201_CREATED)
+async def create_order(
+    payload: OrderCreateIn,
+    response: Response,
+    current_user: Annotated[
+        dict,
+        Depends(get_current_user),
+    ],
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    # Identity comes from the verified Supabase JWT.
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cursor:
+                order, replayed = await orders_service.create_order(
+                    cursor,
+                    user_id=user_id,
+                    mode=payload.mode,
+                    items=payload.items,
+                    client_request_id=payload.client_request_id,
+                )
+
+    if replayed:
+        response.status_code = status.HTTP_200_OK
     return order

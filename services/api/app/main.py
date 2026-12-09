@@ -29,6 +29,7 @@ from app.routers import (
     admin_overview,
     admin_tickets,
     admin_workspaces,
+    cart,
     chat,
     me,
     orders,
@@ -104,7 +105,7 @@ class PrivateAccountReads:
 
     async def __call__(self, scope, receive, send):
         if (scope["type"] != "http" or scope["method"] not in ("GET", "HEAD")
-                or scope["path"].split("/", 2)[1] not in ("me", "orders", "tickets", "conversations")):
+                or scope["path"].split("/", 2)[1] not in ("me", "cart", "orders", "tickets", "conversations")):
             return await self.app(scope, receive, send)
 
         async def private_response(message):
@@ -204,6 +205,7 @@ app.add_middleware(CorrelationMiddleware)
 app.add_middleware(PrivateAccountReads)
 
 app.include_router(products.router)
+app.include_router(cart.router)
 app.include_router(orders.router)
 app.include_router(tickets.router)
 app.include_router(admin.router)

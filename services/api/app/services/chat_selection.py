@@ -39,6 +39,11 @@ _ACTIONS = {
         r"(?:me )?(?:(?:a|an|the|my|this|that|real|full) )*(?:refund|return)\b"
         rf"|(?:refund|return) (?:it\b|(?:my|this|that|the|order)\b|{_UUID}\b)"
         r"|(?:give|send|get) me (?:a |my |the )?refund\b)"),
+    "purchase": re.compile(_ACTION_PREFIX +
+        r"(?:(?:buy|purchase|checkout|check out)\b"
+        r"|(?:place|create|submit|make) (?:(?:a|an|the|my|new) )*order\b"
+        r"|add .{1,80} to (?:my |the )?cart\b"
+        r"|order (?:this|that|these|those|some|a|an|[0-9]+)\b)"),
 }
 _UNAVAILABLE_ORDER = re.compile(r"\b(?:tracking(?: (?:number|link|code|details))?|eta|delivery (?:date|time|estimate)"
                                 r"|(?:when|what time) (?:will|does|did)\b.{0,100}\b(?:arrive|deliver(?:ed|y)?)\b)\b")
@@ -47,11 +52,93 @@ _UNAVAILABLE_ORDER = re.compile(r"\b(?:tracking(?: (?:number|link|code|details))
 def normalized_request(question: str) -> str:
     text = " ".join(unicodedata.normalize("NFKC", question).casefold().replace("’", "'").split())
     text = re.sub(r"^(?:hi|hello|hey|thanks|thank you|good morning|good afternoon|good evening)[ ,!.:—–-]+\s*", "", text)
-    return re.sub(r"(?:[, ]+(?:please|thanks|thank you))$", "", text.rstrip(" ?.!")).strip()
+    return re.sub(r"(?:[, ]+(?:please|thanks|thank you))$", "", text.rstrip(" ?.!।॥")).strip()
+
+
+_PRODUCT_WORDS = frozenset((
+    "stock leftover left available availability in out of inventory quantity unit units "
+    "price cost sku category detail details about it its this that product item one "
+    "how many much what what's are is does do the a an any for can could you me tell "
+    "check show there have has current currently selected now please"
+).split())
+PRODUCT_ATTRIBUTE = re.compile(
+    r"\b(?:stock|leftover|left|available|availability|inventory|quantity|units?|price|cost|how much|sku|category|details?)\b"
+)
+PRODUCT_POLICY_SUBJECT = re.compile(
+    r"\b(?:return|returns|refund|refunds|policy|policies|warranty|shipping|delivery|cancel|cancellation)\b"
+)
+PRODUCT_CLARIFICATION = "Which product do you mean? Please provide its name or SKU."
+_LABELED_SKU = re.compile(r"(?<![\w-])sku\s*[:=]\s*([a-z0-9][a-z0-9._/-]{0,79})$")
+_NAMED_PRODUCT_ATTRIBUTE = re.compile(
+    r"(?:what is|what's|(?:can you )?(?:tell me|check|show me)) (?:the )?"
+    r"(?:price|cost|stock|availability) (?:of|for) (?P<target>[\w][\w .'-]{0,159})"
+)
+_SELECTED_PRODUCT_DETAIL = re.compile(
+    r"^(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:(?:tell|show|give) me (?:everything|all(?: the)? details?|more|details|info|information)?\s*(?:about|on|for)|"
+    r"what(?:'s| is)|describe|explain|summarize)\s+"
+    r"(?:this|the|that|selected)\s+(?:product|item)$"
+    r"|^(?:product|item) (?:details|info|information|overview)$"
+)
+
+
+def generic_product_question(text: str) -> bool:
+    return bool(PRODUCT_ATTRIBUTE.search(text) and _PRODUCT_WORDS.issuperset(text.split()))
+
+
+def selected_product_detail_question(text: str) -> bool:
+    return (
+        not PRODUCT_POLICY_SUBJECT.search(text)
+        and unsupported_action(text) is None
+        and not conflicting_request(text)
+        and bool(_SELECTED_PRODUCT_DETAIL.fullmatch(text))
+    )
+
+
+def explicit_product_sku(text: str) -> str | None:
+    match = _LABELED_SKU.search(text)
+    if match and _PRODUCT_WORDS.issuperset(text[:match.start()].split()):
+        return match[1]
+    return None
+
+
+def explicit_product_name(text: str) -> str | None:
+    match = _NAMED_PRODUCT_ATTRIBUTE.fullmatch(text)
+    if match and len(match["target"].encode("utf-8")) <= 160 and not PRODUCT_POLICY_SUBJECT.search(text):
+        return match["target"]
+    return None
 
 
 def unsupported_action(text: str) -> str | None:
     return next((kind for kind, pattern in _ACTIONS.items() if pattern.match(text)), None)
+
+
+_CANCELLATION_INFO = re.compile(
+    r"^(?:how (?:do|can|could|would|should) i cancel (?:an|a|my|the) order"
+    r"|can i cancel (?:an|a|my|the) order\b.*"
+    r"|(?:what is|what's|tell me about) (?:the |your )?(?:order )?cancellation policy"
+    r"|is (?:order )?cancellation (?:allowed|supported|possible))\b"
+)
+
+
+def is_cancellation_info_question(text: str) -> bool:
+    return unsupported_action(text) is None and bool(_CANCELLATION_INFO.match(text))
+
+
+_EXPLICIT_ORDER_REF = re.compile(
+    rf"(?<![\w-]){_UUID}(?![\w-])|\b(?:my|the) (?:{_ORDINAL}|{_LATEST}) order\b|\bmy order\b"
+)
+
+
+def is_return_policy_followup(text: str, *, has_return_history: bool = False) -> bool:
+    """Match elapsed-time / return-window policy hypotheticals without personal order targets."""
+    if unsupported_action(text) is not None or conflicting_request(text) or _EXPLICIT_ORDER_REF.search(text):
+        return False
+    from app.services import rag_policy
+
+    if rag_policy._STANDALONE_ELAPSED.fullmatch(text) is not None:
+        return True
+    return has_return_history and rag_policy.is_elapsed_followup(text)
 
 
 def unavailable_order_facts(text: str) -> bool:
@@ -94,6 +181,11 @@ def list_request(text: str, kind: str, *, indirect: bool = False) -> dict | None
         if kind == "order" else
         rf"(?:do i have|have i got) (?:any |some )?(?:(?P<status>{status}) )?(?:{resource})(?P<page>{page})",
         text,
+    ) or re.fullmatch(
+        rf"(?:how many )(?:(?P<status>{status}) )?(?:{resource}) "
+        rf"(?:do i have|have i placed|have i opened|are there|are (?:my|the) (?:{resource}))(?P<page>{page})"
+        rf"|(?:how many )(?:of (?:my|the) )?(?:{resource}) are (?P<after>{status})(?P<page_after>{page})",
+        text,
     )
     if match is None:
         return None
@@ -104,7 +196,8 @@ def list_request(text: str, kind: str, *, indirect: bool = False) -> dict | None
     selected = fields.get("status") or fields.get("after")
     if selected:
         filters["status"] = selected.replace(" ", "_")
-    for name, value in re.findall(r"(limit|offset) ([0-9]+)", fields["page"]):
+    page_text = fields.get("page") or fields.get("page_after") or ""
+    for name, value in re.findall(r"(limit|offset) ([0-9]+)", page_text):
         if name in filters or len(value) > 4:
             return None
         filters[name] = int(value)
@@ -118,6 +211,27 @@ class Detail:
     include_messages: bool = False
 
 
+def explicit_read_variant(text: str) -> Detail | None:
+    """Recognize whole read-only variants without stripping arbitrary clauses."""
+    if match := re.fullmatch(
+        rf"{_POLITE}{_READ} (?P<target>.+?) without (?:changing|modifying|updating) it", text,
+    ):
+        if (target := _target(match["target"], None)) and target.selector["by"] in {"id", "latest"}:
+            return target
+
+    # shortcut: a closed Hindi/Hinglish read grammar, not a translation or mutation parser.
+    match = re.fullmatch(
+        rf"(?:कृपया )?(?:मेरा |मेरी )?"
+        rf"(?:(?:latest|नवीनतम) (?P<latest>ऑर्डर|order|टिकट|ticket)"
+        rf"|(?P<identified>ऑर्डर|order|टिकट|ticket) (?:#|id )?(?P<id>{_UUID}))"
+        r" (?:दिखाएँ|दिखाएं|दिखाओ|दिखाइए)", text,
+    )
+    if match:
+        kind = "order" if (match["latest"] or match["identified"]) in {"ऑर्डर", "order"} else "ticket"
+        return Detail(kind, {"by": "latest"} if match["latest"] else {"by": "id", "id": match["id"]})
+    return None
+
+
 def _target(value: str, kind: str | None) -> Detail | None:
     resource = r"order|ticket|support request"
     if match := re.fullmatch(rf"(?:my |the )?(?P<kind>{resource}) (?:#|id )?(?P<id>{_UUID})", value):
@@ -127,7 +241,7 @@ def _target(value: str, kind: str | None) -> Detail | None:
         return Detail("ticket" if match["kind"] == "support request" else match["kind"], {"by": "latest"})
     if re.fullmatch(r"my (?:only )?open (?:ticket|support request)", value):
         return Detail("ticket", {"by": "sole_open"})
-    if match := re.fullmatch(rf"(?:the )?(?P<number>{_ORDINAL}) (?:one|(?P<kind>{resource}))"
+    if match := re.fullmatch(rf"(?:the |my )?(?P<number>{_ORDINAL}) (?:one|(?P<kind>{resource}))"
                              r"(?: (?:from|in) (?:that|the|my) list)?", value):
         token = match["number"]
         if token in ORDINALS:
@@ -148,11 +262,14 @@ def _target(value: str, kind: str | None) -> Detail | None:
 
 
 def detail_request(text: str, *, indirect: bool = False) -> Detail | None:
+    if variant := explicit_read_variant(text):
+        return variant
     prefix = _POLITE + (_INDIRECT if indirect else "")
     pattern = (
         rf"{prefix}(?:(?:what is|what's|show(?: me)?) (?:the )?"
         r"(?:tracking (?:number|link|code)|eta|delivery (?:date|time)) (?:for|of) |"
         r"(?:what is|what's|check|show(?: me)?) (?:the )?(?:current |delivery |shipping )?status (?:of|for|on) |"
+        r"(?:what|wat|which)(?:'s|s| is| was) |give(?: me)? |check |"
         r"where is |where's |has |(?:when|what time) (?:will|does|did) |"
         rf"{_READ} (?:details (?:of|for|on) )?|tell me about )"
     )

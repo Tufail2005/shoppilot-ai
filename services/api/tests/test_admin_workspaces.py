@@ -154,7 +154,7 @@ def test_function_acl_and_rls(queue_db):
             assert not db.execute(
                 "select has_function_privilege(%s,%s,'EXECUTE')", (role, function),
             ).fetchone()[0]
-    for schema, count in [("public", 14), ("shoppilot_ticket", 8),
+    for schema, count in [("public", 15), ("shoppilot_ticket", 8),
                           ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "
@@ -914,12 +914,14 @@ def test_mixed_admin_workload(db, client, bearer_accounts, workspace_corpus, cap
         prior = pool.get_stats()
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             list(executor.map(invoke, cases, timeout=30))
-        assert monotonic() - started < 30
+        elapsed = monotonic() - started
+        assert elapsed < 30
         summary = {name: stats(values) for name, values in samples.items()}
         after = pool.get_stats()
         counters = {name: after.get(name, 0) - prior.get(name, 0) for name in ("requests_errors", "requests_queued")}
         with capsys.disabled():
-            print(f"\nPhase 16 {label}, ms: {summary}; pool counters {counters}")
+            print(f"\nPhase 16 {label}, ms: {summary}; pool counters {counters}; "
+                  f"{len(cases) / elapsed:.2f} requests/s over {elapsed:.3f} s")
         assert counters["requests_errors"] == 0
         return summary
 

@@ -39,6 +39,7 @@ export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publ
           {me?.role === "customer" ? (
             <>
               <Link href="/chat" prefetch={false}>Chat</Link>
+              <Link href="/cart" prefetch={false}>Cart</Link>
               <Link href="/orders" prefetch={false}>Orders</Link>
               <Link href="/tickets" prefetch={false}>Tickets</Link>
             </>
@@ -50,7 +51,6 @@ export function Navbar({ me = null, publicPage = false }: { me?: Me | null; publ
             </>
           ) : (
             <span className="hidden items-center gap-6 text-black/60 md:flex">
-              <Link href="/#product" className="hover:text-black">Product</Link>
               <Link href="/#workflow" className="hover:text-black">How it works</Link>
               <Link href="/#architecture" className="hover:text-black">Architecture</Link>
             </span>

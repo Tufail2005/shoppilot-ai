@@ -63,17 +63,26 @@ def server(command, *, cwd=None, env=None):
             process.wait(timeout=20)
 
 
-def wait_for(url, process, *, timeout=90):
+def wait_for(url, process, *, timeout=90, marker=None):
     deadline = time.monotonic() + timeout
     while process.poll() is None and time.monotonic() < deadline:
         try:
             response = httpx.get(url, timeout=5, trust_env=False)
-            if response.is_success or response.is_redirect:
+            if (response.is_success and (marker is None or marker in response.text)) or (
+                marker is None and response.is_redirect
+            ):
                 return
         except httpx.RequestError:
             pass
         time.sleep(0.2)
     raise RuntimeError(f"Disposable server did not become ready: {url}")
+
+
+def wait_for_web(url, process, build_id, *, timeout=90):
+    if not build_id or not all(char.isascii() and (char.isalnum() or char in "_-") for char in build_id):
+        raise RuntimeError("Invalid disposable Next build identity.")
+    wait_for(f"{url}/_next/static/{build_id}/_buildManifest.js", process, timeout=timeout,
+             marker="__BUILD_MANIFEST")
 
 
 def serve_api(port):
@@ -355,7 +364,7 @@ def verify_overview_browser(playwright, env, output):
             ).fetchone()[0]
             try:
                 vector = "[1," + ",".join(["0"] * 767) + "]"
-                match = "Customers may return an eligible product within 30 days."
+                match = "Customers may return eligible products within 30 days."
                 # Rank the internal document first for admins without changing what customers can retrieve.
                 public_vector = "[1,0.1," + ",".join(["0"] * 766) + "]"
                 for doc, embedding in [(internal, vector), (public, public_vector)]:
@@ -434,7 +443,7 @@ def _run_browser(docker_web, manual, overview, folder):
             subprocess.run([*next_cli, "build"], cwd=WEB, env=web_env, check=True)
             with server([*next_cli, "start", "--hostname", "127.0.0.1",
                          "--port", str(web_port)], cwd=WEB, env=web_env) as web:
-                wait_for(f"{web_url}/login", web)
+                wait_for_web(web_url, web, (WEB / ".next" / "BUILD_ID").read_text().strip())
                 if manual:
                     manual_phase16(env, folder)
                     return
@@ -457,15 +466,32 @@ def _run_browser(docker_web, manual, overview, folder):
             "SUPABASE_SERVER_URL": f"http://supabase_kong_{env['TEST_STACK_ID']}:8000",
             "NEXT_TELEMETRY_DISABLED": "1",
         }
-        subprocess.run(["docker", "build", "-t", image, str(WEB)], check=True)
+        build_args = [
+            arg for key in ("NEXT_PUBLIC_API_URL", "NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY")
+            for arg in ("--build-arg", key)
+        ]
+        subprocess.run(
+            ["docker", "build", "--target", "verification", *build_args, "-t", image, str(WEB)],
+            env=env | docker_env, check=True,
+        )
         try:
+            build_id = subprocess.check_output(
+                ["docker", "run", "--rm", "--network", "none", "--entrypoint", "cat", image, "/app/.next/BUILD_ID"],
+                text=True,
+            ).strip()
+            subprocess.run(
+                ["docker", "run", "--rm", "--network", "none", "--entrypoint", "node", image, "-e",
+                 "console.log(JSON.stringify(require('sharp').versions))"],
+                check=True,
+            )
+            capture_image_inventory(image, "web")
             params = [arg for key in docker_env for arg in ("-e", key)]
             with server(["docker", "run", "--rm", "--name", name,
-                         "-p", f"127.0.0.1:{web_port}:3000", "--network", f"supabase_network_{env['TEST_STACK_ID']}",
-                         *params, image, "sh", "-c", "npm run build && exec npm run start -- --hostname 0.0.0.0"],
+                          "-p", f"127.0.0.1:{web_port}:3000", "--network", f"supabase_network_{env['TEST_STACK_ID']}",
+                          *params, image],
                         env={**env, **docker_env}) as web:
                 try:
-                    wait_for(f"{web_url}/login", web, timeout=180)
+                    wait_for_web(web_url, web, build_id, timeout=180)
                     if not overview:
                         subprocess.run([*playwright, "--output", "test-results/docker", "--grep-invert",
                                         f"{TICKET_BROWSER_CASE}|Phase 13"], cwd=WEB, env=env, check=True)
@@ -477,6 +503,19 @@ def _run_browser(docker_web, manual, overview, folder):
                     web.wait(timeout=20)
         finally:
             subprocess.run(["docker", "image", "rm", image], check=False)
+
+
+def capture_image_inventory(image, component):
+    """Write candidate-only image identity and SBOM to the operator's artifact directory."""
+    target = os.environ.get("E2E_IMAGE_INVENTORY_DIR")
+    if not target:
+        return
+    directory = Path(target)
+    with (directory / f"{component}-image-id.txt").open("xb") as output:
+        subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}} {{.Os}}/{{.Architecture}}", image],
+                       stdout=output, check=True)
+    with (directory / f"{component}-sbom.json").open("xb") as output:
+        subprocess.run(["docker", "sbom", image, "--format", "syft-json"], stdout=output, check=True)
 
 
 @contextmanager
@@ -509,6 +548,8 @@ def docker_api(api_dir, *, port=None, browser_env=None):
         command = ["python", "-B", "/browser_providers.py"]
     subprocess.run(["docker", "build", "-t", image, str(api_dir)], check=True)
     try:
+        if browser_env:
+            capture_image_inventory(image, "api")
         params = [arg for key in container_env for arg in ("-e", key)]
         with server(["docker", "run", "--rm", "--name", name,
                      "--network", f"supabase_network_{stack}",

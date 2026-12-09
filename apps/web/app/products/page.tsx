@@ -5,7 +5,9 @@ import { redirect } from "next/navigation";
 
 import { CatalogPage } from "@/app/components/products/catalog-page";
 import { ProductImage } from "@/app/components/products/product-image";
+import { ProductPurchaseControls } from "@/app/components/purchase/product-purchase-controls";
 import { ApiError, getProducts } from "@/lib/api";
+import { formatMoney } from "@/lib/currency";
 import { navigationAccount } from "@/lib/customer-session";
 import { getProductImage } from "@/lib/products/images";
 
@@ -100,9 +102,12 @@ export default async function ProductsPage({ searchParams }: PageProps<"/product
                   <span className="sp-badge [overflow-wrap:anywhere]">{product.sku}</span>
                   {product.description && <p className="sp-muted text-sm [overflow-wrap:anywhere]">{product.description}</p>}
                 </div>
-                <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] pt-3">
-                  <p className="font-semibold">{product.price}</p>
-                  <p className="sp-muted text-sm">{product.stock} in stock</p>
+                <div className="mt-auto space-y-2 border-t border-[var(--line)] pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-semibold tabular-nums">{formatMoney(product.price, product.currency ?? "INR")}</p>
+                    <p className="sp-muted text-sm">{product.stock > 0 ? `${product.stock} in stock` : "Out of stock"}</p>
+                  </div>
+                  <ProductPurchaseControls product={product} me={me} compact />
                 </div>
               </article>
             ))}

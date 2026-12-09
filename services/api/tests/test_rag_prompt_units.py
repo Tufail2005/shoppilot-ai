@@ -381,6 +381,14 @@ class TestTopicCorroboration:
 
         assert _hint("return policy", [chunk]) is None
 
+    def test_explicit_return_window_corroborates_return_policy(self):
+        chunk = _topic_chunk(
+            title="Public Help Center",
+            content="Return window: Eligible items can be returned within 7 calendar days after delivery.",
+        )
+
+        assert _hint("return policy", [chunk]) == '{"referenced_topic": "return policy"}'
+
     def test_meaningful_terms_scattered_across_unrelated_passages_are_rejected(self):
         chunk = _topic_chunk(
             title="Operations",

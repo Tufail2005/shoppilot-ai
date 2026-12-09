@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import re
 import unicodedata
 import uuid
@@ -20,10 +21,10 @@ from langsmith import tracing_context
 from psycopg import Error
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
-from app.core.observability import provider_metrics
-from app.repositories import checkpoints, conversation_memory, messages
+from app.core.observability import log_stage_event, provider_metrics
+from app.repositories import checkpoints, conversation_memory, messages, products
 from app.schemas import chat_tools as tool_schema
-from app.services import chat_intent, chat_selection, chat_tools, rag
+from app.services import chat_intent, chat_selection, chat_synthesis, chat_tools, rag
 from app.services.ai_context import (
     AICapability, AIContext, AIContextError, ConversationScopeDenied, build_customer_request_context,
 )
@@ -31,8 +32,11 @@ from app.services.conversation_memory import (
     MemoryWork, classification_history, is_referential, observe, reformulate, summarize,
 )
 from app.services.generation import RagAnswer
+from app.services.rag_policy import is_general_return_question
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
 
+
+logger = logging.getLogger(__name__)
 
 _DB_ERRORS = (Error, PoolClosed, PoolTimeout, TooManyRequests)
 _CHAT_ERRORS = frozenset({
@@ -51,7 +55,7 @@ class AgentState(TypedDict):
     schema_version: Literal[2]
     user_message_id: str
     attempt_id: str
-    stage: Literal["start", "loaded", "prepared", "classified", "handled", "validated"]
+    stage: Literal["start", "loaded", "prepared", "classified", "handled", "synthesized", "validated"]
 
 
 class ReplyTemplate(Enum):
@@ -69,8 +73,13 @@ class ReplyTemplate(Enum):
     THANKS = "You’re welcome!"
     CHITCHAT = "I’m here to help with ShopPilot. What can I help you with?"
     CLARIFY = "Could you clarify the one ShopPilot question or request you’d like help with?"
+    PRODUCT_TARGET = chat_selection.PRODUCT_CLARIFICATION
     RECORD = "Which record do you mean? Specify its identifier or position in the previous result."
     REFUND_STATUS = "I don’t have access to refund status. See Orders (/orders) or contact support (/tickets/new)."
+    PURCHASE = (
+        "I can’t place orders or perform checkout in chat. "
+        "You can purchase products through the product catalogue (/products) and shopping cart (/cart)."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,18 +93,18 @@ class Abstention:
 
 
 type HandlerResponse = Grounded | Abstention | ReplyTemplate | chat_tools.BusinessResponse
-type Route = Literal["knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"]
+type Route = Literal["knowledge", "product", "order", "ticket", "refund", "purchase", "chitchat", "clarify"]
 
 _TEMPLATES = {
-    "product": {ReplyTemplate.PRODUCT},
+    "product": {ReplyTemplate.PRODUCT, ReplyTemplate.PRODUCT_TARGET},
     "order": {ReplyTemplate.ORDER, ReplyTemplate.CLARIFY, ReplyTemplate.RECORD},
     "ticket": {ReplyTemplate.TICKET, ReplyTemplate.CLARIFY, ReplyTemplate.RECORD},
     "refund": {ReplyTemplate.REFUND, ReplyTemplate.REFUND_STATUS, ReplyTemplate.CLARIFY, ReplyTemplate.RECORD},
+    "purchase": {ReplyTemplate.PURCHASE},
     "chitchat": {ReplyTemplate.GREETING, ReplyTemplate.THANKS, ReplyTemplate.CHITCHAT},
-    "clarify": {ReplyTemplate.CLARIFY},
+    "clarify": {ReplyTemplate.CLARIFY, ReplyTemplate.PRODUCT_TARGET},
 }
 
-# A classifier mistake must not turn a catalog lookup into a RAG answer.
 # shortcut: only explicit generic care and sizing questions qualify; expand with a product evaluation set.
 _GENERAL_PRODUCT_QUESTION = re.compile(
     r"(?:how (?:do|should|can) (?:i|you) (?:wash|clean|care for|dry|store) "
@@ -127,10 +136,12 @@ class Execution:
     decision: chat_intent.Decision | None = None
     route: Route | None = None
     response: HandlerResponse | None = None
+    synthesized_text: str | None = None
     business_evidence: chat_tools.Evidence | None = None
     business_reference_kind: str | None = None
     business_reference_ids: tuple[uuid.UUID, ...] = ()
     attempt_id: uuid.UUID | None = None
+    selected_product_id: uuid.UUID | None = None
 
 
 def _observe_checkpoint(stage):
@@ -252,29 +263,185 @@ async def prepare_conversational_context(state: AgentState, runtime: Runtime[Exe
                     history = json.loads(execution.classifier_history)
                     history["verified_reference_kind"] = execution.reference_kind
                     execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+        if execution.work.product_id is not None:
+            try:
+                async with asyncio.timeout(.75), execution.pool.connection() as conn, conn.cursor() as cursor:
+                    product_row = await products.get_product_by_id(
+                        cursor, product_id=execution.work.product_id,
+                    )
+            except (TimeoutError, *_DB_ERRORS):
+                observe("memory_load", "fallback")
+            else:
+                if product_row is not None:
+                    execution.selected_product_id = product_row["id"]
+                    history = json.loads(execution.classifier_history)
+                    history["selected_product"] = {
+                        "sku": product_row["sku"],
+                        "name": product_row["name"],
+                    }
+                    execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
     return {"stage": "prepared"}
+
+
+def _has_return_policy_history(work: MemoryWork) -> bool:
+    history_texts = [turn.question for turn in work.recent] + list(work.topics)
+    return any(re.search(r"\breturns?\b", item, re.IGNORECASE) for item in history_texts)
+
+
+def _deterministic_intent_fallback(
+    execution: Execution,
+    text: str,
+    action: str | None,
+) -> tuple[Route, chat_intent.Decision] | None:
+    """Fallback to deterministic routing only for clearly identifiable, authorized reads."""
+    if action:
+        if action in {"order", "ticket", "refund"}:
+            return action, chat_intent.SupportDecision(intent=action)
+        if action == "purchase":
+            return "purchase", chat_intent.SupportDecision(intent=None)
+        return None
+
+    if chat_selection.conflicting_request(text):
+        return None
+
+    work = execution.work
+    explicit_sku = chat_selection.explicit_product_sku(text)
+    generic = chat_selection.generic_product_question(text)
+    selected_detail = chat_selection.selected_product_detail_question(text)
+    explicit_name = None if (generic or selected_detail) else chat_selection.explicit_product_name(text)
+
+    if explicit := explicit_sku or explicit_name:
+        proposed = tool_schema.ProductSearch(query=explicit)
+        if chat_tools.corroborates(proposed, work.question):
+            return "product", chat_intent.CatalogOperation(
+                intent="product", product_scope="catalog", tool="search_products", arguments=proposed,
+            )
+    if (generic or selected_detail) and execution.selected_product_id is not None:
+        return "product", chat_intent.CatalogOperation(
+            intent="product", product_scope="catalog", tool="search_products",
+            arguments=tool_schema.ProductSearch(limit=1),
+        )
+
+    if chat_selection.list_request(text, "order", indirect=True) is not None:
+        return "order", chat_intent.SupportDecision(intent="order")
+    if chat_selection.list_request(text, "ticket", indirect=True) is not None:
+        return "ticket", chat_intent.SupportDecision(intent="ticket")
+
+    detail = chat_selection.detail_request(text, indirect=True)
+    if detail is not None:
+        if detail.kind == "order" and detail.selector.get("by") in {"id", "latest"}:
+            return "order", chat_intent.SupportDecision(intent="order")
+        if detail.kind == "ticket" and detail.selector.get("by") in {"id", "latest", "sole_open"}:
+            return "ticket", chat_intent.SupportDecision(intent="ticket")
+
+    if chat_selection.is_cancellation_info_question(text) or is_general_return_question(work.question):
+        return "knowledge", chat_intent.SupportDecision(intent="knowledge")
+
+    if (
+        execution.reference_kind not in {"order", "order_list"}
+        and chat_selection.is_return_policy_followup(
+            text, has_return_history=_has_return_policy_history(work),
+        )
+    ):
+        return "knowledge", chat_intent.SupportDecision(intent="knowledge")
+
+    return None
 
 
 @_safe_node
 async def classify_intent(state: AgentState, runtime: Runtime[Execution]):
     execution = runtime.context
     work = execution.work
+    text = chat_selection.normalized_request(work.question)
+    action = chat_selection.unsupported_action(text)
+    if not action and not chat_selection.conflicting_request(text):
+        explicit_sku = chat_selection.explicit_product_sku(text)
+        generic = chat_selection.generic_product_question(text)
+        selected_detail = chat_selection.selected_product_detail_question(text)
+        explicit_name = None if (generic or selected_detail) else chat_selection.explicit_product_name(text)
+        arguments = None
+        if explicit := explicit_sku or explicit_name:
+            proposed = tool_schema.ProductSearch(query=explicit)
+            if chat_tools.corroborates(proposed, work.question):
+                arguments = proposed
+        elif (generic or selected_detail) and execution.selected_product_id is not None:
+            arguments = tool_schema.ProductSearch(limit=1)
+        if arguments is not None or generic:
+            if arguments is not None:
+                execution.route = "product"
+                execution.decision = chat_intent.CatalogOperation(
+                    intent="product", product_scope="catalog", tool="search_products",
+                    arguments=arguments,
+                )
+            else:
+                execution.route = "clarify"
+                execution.decision = chat_intent.SupportDecision(intent=None)
+            chat_intent.observe_classification("fast_path")
+            return {"stage": "classified"}
     if execution.fast_social is not None:
         decision = chat_intent.SupportDecision(intent="chitchat")
         chat_intent.observe_classification("fast_path")
     else:
-        decision = await chat_intent.classify(
-            work.provider, work.limiters, question=work.question,
-            history=execution.classifier_history, deadline_at=work.deadline_at,
-        )
+        try:
+            decision = await chat_intent.classify(
+                work.provider, work.limiters, question=work.question,
+                history=execution.classifier_history, deadline_at=work.deadline_at,
+            )
+        except HTTPException as exc:
+            if exc.status_code not in {503, 504}:
+                raise
+            fallback = _deterministic_intent_fallback(execution, text, action)
+            if fallback is None:
+                raise
+            execution.route, execution.decision = fallback
+            log_stage_event(
+                logger,
+                stage="classify_intent",
+                operation="intent_classification",
+                outcome="deterministic_fallback",
+                kind=f"http_{exc.status_code}",
+                level=logging.WARNING,
+            )
+            return {"stage": "classified"}
     execution.decision = decision
     execution.route = decision.intent if decision.intent is not None else "clarify"
-    text = chat_selection.normalized_request(work.question)
-    action = chat_selection.unsupported_action(text)
     if chat_selection.conflicting_request(text, action or decision.intent):
         execution.route = "clarify"
     elif action:
         execution.route = action
+    elif (
+        chat_selection.is_cancellation_info_question(text)
+        and execution.route in {"order", "clarify"}
+    ):
+        execution.route = "knowledge"
+        execution.decision = chat_intent.SupportDecision(intent="knowledge")
+    elif (
+        execution.route in {"clarify", "refund", "order"}
+        and execution.reference_kind not in {"order", "order_list"}
+        and chat_selection.is_return_policy_followup(
+            text, has_return_history=_has_return_policy_history(work),
+        )
+    ):
+        execution.route = "knowledge"
+        execution.decision = chat_intent.SupportDecision(intent="knowledge")
+    elif (
+        chat_selection.PRODUCT_ATTRIBUTE.search(text)
+        and not chat_selection.PRODUCT_POLICY_SUBJECT.search(text)
+        and (
+            execution.route in {"clarify", "knowledge"}
+            or (
+                isinstance(decision, chat_intent.CatalogOperation)
+                and not any((
+                    decision.arguments.query,
+                    decision.arguments.category,
+                    decision.arguments.min_price,
+                    decision.arguments.max_price,
+                ))
+            )
+        )
+    ):
+        execution.route = "clarify"
+        execution.decision = chat_intent.SupportDecision(intent=None)
     return {"stage": "classified"}
 
 
@@ -341,6 +508,7 @@ async def _execute_operation(execution: Execution, tool: str, arguments):
         intent=execution.route, scope=execution.scope, message_id=execution.message_id,
         attempt_id=execution.attempt_id, cutoff=execution.work.cutoff,
         question=execution.work.question, deadline_at=execution.work.deadline_at,
+        selected_product_id=getattr(execution, "selected_product_id", None),
     )
 
 
@@ -438,6 +606,8 @@ async def handle_product(execution: Execution):
         return await _answer_with_secured_rag(execution)
     if isinstance(decision, chat_intent.CatalogOperation):
         return await _execute_operation(execution, decision.tool, decision.arguments)
+    if chat_selection.PRODUCT_ATTRIBUTE.search(question) and not chat_selection.PRODUCT_POLICY_SUBJECT.search(question):
+        return ReplyTemplate.PRODUCT_TARGET
     return ReplyTemplate.PRODUCT
 
 
@@ -457,6 +627,11 @@ async def handle_refund(execution: Execution):
 
 
 @_handler
+async def handle_purchase(execution: Execution):
+    return ReplyTemplate.PURCHASE
+
+
+@_handler
 async def handle_chitchat(execution: Execution):
     if execution.fast_social == "greeting":
         return ReplyTemplate.GREETING
@@ -468,13 +643,20 @@ async def handle_chitchat(execution: Execution):
 @_handler
 async def handle_clarification(execution: Execution):
     _require(execution, AICapability.REQUEST_CLARIFICATION)
+    text = chat_selection.normalized_request(execution.work.question)
+    if (
+        chat_selection.PRODUCT_ATTRIBUTE.search(text)
+        and not chat_selection.PRODUCT_POLICY_SUBJECT.search(text)
+        and not chat_selection.conflicting_request(text)
+    ):
+        return ReplyTemplate.PRODUCT_TARGET
     return ReplyTemplate.CLARIFY
 
 
 _HANDLERS = {
     "knowledge": handle_knowledge, "product": handle_product, "order": handle_order,
-    "ticket": handle_ticket, "refund": handle_refund, "chitchat": handle_chitchat,
-    "clarify": handle_clarification,
+    "ticket": handle_ticket, "refund": handle_refund, "purchase": handle_purchase,
+    "chitchat": handle_chitchat, "clarify": handle_clarification,
 }
 
 
@@ -483,6 +665,35 @@ def select_handler(state: AgentState, runtime: Runtime[Execution]) -> Route:
     if route not in _HANDLERS:
         raise RuntimeError("Invalid chat route")
     return route
+
+
+@_safe_node
+async def synthesize_response(state: AgentState, runtime: Runtime[Execution]):
+    execution = runtime.context
+    if isinstance(execution.response, chat_tools.BusinessResponse):
+        work = execution.work
+        unavailable_facts = (
+            execution.response.tool is chat_tools.Tool.GET_ORDER
+            and execution.response.result.outcome == "ok"
+            and chat_selection.unavailable_order_facts(chat_selection.normalized_request(work.question))
+        )
+        context_data = {}
+        if execution.classifier_history:
+            try:
+                context_data = json.loads(execution.classifier_history)
+            except ValueError:
+                context_data = {}
+        execution.synthesized_text = await chat_synthesis.synthesize_business_response(
+            work.provider,
+            work.limiters,
+            question=work.question,
+            conversation_context=context_data,
+            route=execution.route,
+            response=execution.response,
+            deadline_at=work.deadline_at,
+            unavailable_order_facts=unavailable_facts,
+        )
+    return {"stage": "synthesized"}
 
 
 @_safe_node
@@ -501,17 +712,25 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
             execution.answer = response.answer
             outcome = "grounded"
     elif rag_route and isinstance(response, Abstention):
-        execution.answer = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
+        if chat_selection.is_cancellation_info_question(chat_selection.normalized_request(execution.work.question)):
+            execution.answer = RagAnswer(
+                "I don't have enough information about order cancellation in the available ShopPilot documents, "
+                "and order cancellation is not currently supported in chat.",
+                (),
+            )
+        else:
+            execution.answer = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
         outcome = "abstained"
     elif isinstance(response, chat_tools.BusinessResponse):
-        text, kind, ids = chat_tools.render(response, route)
-        if (response.tool is chat_tools.Tool.GET_ORDER and response.result.outcome == "ok"
-                and chat_selection.unavailable_order_facts(chat_selection.normalized_request(execution.work.question))):
-            note = "Tracking details, delivery timestamps, and arrival estimates aren’t available in chat.\n"
-            text = note + text
-            if len(text.encode("utf-8")) > 8192:
-                text = text.encode("utf-8")[:8100].decode("utf-8", errors="ignore").rsplit("\n", 1)[0]
-                text += "\nMore records are available; this result is partial."
+        _, kind, ids = chat_tools.render(response, route)
+        unavailable_facts = (
+            response.tool is chat_tools.Tool.GET_ORDER
+            and response.result.outcome == "ok"
+            and chat_selection.unavailable_order_facts(chat_selection.normalized_request(execution.work.question))
+        )
+        text = execution.synthesized_text or chat_synthesis.deterministic_fallback(
+            response, execution.work.question, unavailable_order_facts=unavailable_facts,
+        )
         execution.answer = RagAnswer(text, ())
         execution.business_evidence = response.evidence if ids else None
         execution.business_reference_kind = kind
@@ -538,13 +757,15 @@ class ChatGraph:
             builder.add_node(node.__name__, node)
             builder.add_edge(previous, node.__name__)
             previous = node.__name__
+        builder.add_node("synthesize_response", synthesize_response)
         builder.add_node("validate_response", validate_response)
         for handler in _HANDLERS.values():
             builder.add_node(handler.__name__, handler)
-            builder.add_edge(handler.__name__, "validate_response")
+            builder.add_edge(handler.__name__, "synthesize_response")
         builder.add_conditional_edges(
             previous, select_handler, {route: handler.__name__ for route, handler in _HANDLERS.items()},
         )
+        builder.add_edge("synthesize_response", "validate_response")
         builder.add_edge("validate_response", END)
         self.graph = builder.compile(
             checkpointer=ChatSaver(

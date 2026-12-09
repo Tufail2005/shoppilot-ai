@@ -12,6 +12,16 @@ from typing import Protocol
 from app.services import retrieval as retrieval_service
 from app.services.embeddings import EmbeddingProvider
 from app.services.rag_output import MAX_OUTPUT_TOKENS, RESPONSE_FORMAT, parse_model_answer
+from app.services.rag_policy import (
+    elapsed_comparator,
+    elapsed_return_policy,
+    extract_return_window,
+    format_elapsed_return_answer,
+    has_topic_mismatch,
+    needs_elapsed_answer,
+    return_time_claim,
+    supports_return_time,
+)
 from app.services.rag_prompt import (
     INSUFFICIENT_EVIDENCE_MESSAGE,
     RagPrompt,
@@ -19,7 +29,7 @@ from app.services.rag_prompt import (
     build_rag_prompt,
 )
 from app.core.config import get_settings
-from app.core.observability import provider_metrics
+from app.core.observability import log_stage_event, provider_metrics
 from app.core.provider_concurrency import (
     ADMISSION_DEADLINE_MARGIN_SECONDS,
     ProviderLimiters,
@@ -35,6 +45,7 @@ from app.core.provider_retry import (
     ProviderCallError,
     RetryPolicy,
     call_with_retries,
+    provider_outcome_of,
 )
 from app.core.provider_timeouts import validate_timeout_seconds
 from google.genai.interactions import TextContent
@@ -193,7 +204,7 @@ class GeminiGenerationProvider:
     ) -> str:
         return self._generate_structured(
             [TextContent(text=payload)], instruction, response_format, max_tokens,
-            operation=operation, policy=RetryPolicy(max_attempts=1),
+            operation=operation, policy=self._retry_policy,
             cancel_event=cancel_event, deadline_at=deadline_at,
         )
 
@@ -204,7 +215,18 @@ class GeminiGenerationProvider:
         return self._generate_structured(
             [TextContent(text=question), TextContent(text=history)],
             instruction, response_format, max_tokens,
-            operation="intent_classification", policy=RetryPolicy(max_attempts=1),
+            operation="intent_classification", policy=self._retry_policy,
+            cancel_event=cancel_event, deadline_at=deadline_at,
+        )
+
+    def synthesize_response(
+        self, instruction: str, payload: str, response_format: dict,
+        max_tokens: int, *, cancel_event=None, deadline_at: float | None = None,
+    ) -> str:
+        return self._generate_structured(
+            [TextContent(text=payload)],
+            instruction, response_format, max_tokens,
+            operation="response_synthesis", policy=self._retry_policy,
             cancel_event=cancel_event, deadline_at=deadline_at,
         )
 
@@ -242,6 +264,7 @@ class GeminiGenerationProvider:
                     _attempt, input_bytes=input_bytes, deadline_at=deadline_at, cancel_event=cancel_event,
                 )
 
+        started_at = time.monotonic()
         try:
             response = call_with_retries(
                 attempt,
@@ -253,6 +276,14 @@ class GeminiGenerationProvider:
         except ProviderCallAborted:
             # Must reach the admission layer unwrapped so it maps to a
             # sanitized shutdown 503 instead of an unknown 500.
+            log_stage_event(
+                logger,
+                stage="provider_call",
+                operation=operation,
+                outcome="cancelled",
+                duration_seconds=time.monotonic() - started_at,
+                level=logging.WARNING,
+            )
             raise
         except ProviderCallError as exc:
             logger.error(
@@ -260,6 +291,17 @@ class GeminiGenerationProvider:
                 type(exc.__cause__).__name__,
                 exc.kind,
                 exc.attempts,
+            )
+            log_stage_event(
+                logger,
+                stage="provider_call",
+                operation=operation,
+                outcome="failed",
+                kind=exc.kind,
+                attempts=exc.attempts,
+                duration_seconds=time.monotonic() - started_at,
+                error_type=type(exc.__cause__).__name__ if exc.__cause__ is not None else type(exc).__name__,
+                level=logging.ERROR,
             )
 
             if exc.kind == KIND_TIMEOUT:
@@ -293,7 +335,15 @@ class GeminiGenerationProvider:
                 stage="generation_request",
             ) from exc
 
-        return self._extract_answer_text(response)
+        text = self._extract_answer_text(response)
+        log_stage_event(
+            logger,
+            stage="provider_call",
+            operation=operation,
+            outcome="succeeded",
+            duration_seconds=time.monotonic() - started_at,
+        )
+        return text
 
     @staticmethod
     def _original_cause(exc: ProviderCallError) -> BaseException:
@@ -348,6 +398,10 @@ class Citation:
     document_title: str
     chunk_index: object
 
+    @classmethod
+    def from_source(cls, source: SourceReference) -> "Citation":
+        return cls(source.number, source.chunk_id, source.document_id, source.document_title, source.chunk_index)
+
 
 # Normalize width variants before detecting numeric or explicitly named
 # citation markup. The renderer alone supplies numbered markers.
@@ -376,6 +430,46 @@ _ACTION_REPORT = re.compile(
 
 def _claim_values(text: str) -> set[str]:
     return set(_CLAIM_VALUE.findall(unicodedata.normalize("NFKC", text).casefold()))
+
+
+_UNAVAILABLE_CANCEL_UI_CLAIM = re.compile(
+    r"\b(?:choose|select|click)\s+cancel\s+order\b"
+    r"|\bopen\s+my\s+orders\b.{0,80}\bcancel\s+order\b",
+    re.IGNORECASE,
+)
+_CANCEL_CAPABILITY_NOTE = (
+    "Self-service order cancellation is not available in the ShopPilot app. "
+    "If you need help cancelling an order, please contact support using Create ticket or the support form."
+)
+
+
+def _apply_cancellation_capability_boundary(
+    question: str,
+    answer_text: str,
+    citations: tuple[Citation, ...],
+) -> tuple[str, tuple[Citation, ...]]:
+    """Never instruct customers to use unimplemented self-service Cancel Order UI."""
+    if not re.search(r"\b(?:cancel|cancelling|canceled|cancelled|cancellation)\b", question, re.IGNORECASE):
+        return answer_text, citations
+    if not citations or not _UNAVAILABLE_CANCEL_UI_CLAIM.search(answer_text):
+        return answer_text, citations
+
+    kept_lines: list[str] = []
+    kept_numbers: set[int] = set()
+    for line in answer_text.splitlines():
+        if _UNAVAILABLE_CANCEL_UI_CLAIM.search(line):
+            continue
+        kept_lines.append(line)
+        for group in re.findall(r"\[([0-9,\s]+)\]\s*$", line):
+            for num in group.split(","):
+                num = num.strip()
+                if num.isdigit():
+                    kept_numbers.add(int(num))
+
+    filtered_citations = tuple(c for c in citations if c.number in kept_numbers)
+    if kept_lines:
+        return "\n".join(kept_lines) + "\n" + _CANCEL_CAPABILITY_NOTE, filtered_citations
+    return _CANCEL_CAPABILITY_NOTE, ()
 
 
 def validate_citations(
@@ -408,6 +502,7 @@ def validate_citations(
 
         claim_numbers: dict[int, None] = {}
         supported_values: set[str] = set()
+        unsupported_windows = set(return_time_claim(claim.text))
         for item in claim.support:
             source = allowed.get(item.source_number)
             quote = item.quote.strip()
@@ -422,16 +517,14 @@ def validate_citations(
 
             claim_numbers[source.number] = None
             supported_values.update(_claim_values(item.quote))
+            unsupported_windows = {
+                window for window in unsupported_windows
+                if not supports_return_time(window, item.quote, source.content)
+            }
             if source.number not in citations:
-                citations[source.number] = Citation(
-                    number=source.number,
-                    chunk_id=source.chunk_id,
-                    document_id=source.document_id,
-                    document_title=source.document_title,
-                    chunk_index=source.chunk_index,
-                )
+                citations[source.number] = Citation.from_source(source)
 
-        if not _claim_values(claim.text) <= supported_values:
+        if unsupported_windows or not _claim_values(claim.text) <= supported_values:
             record_guardrail_outcome("unsupported_output")
             return INSUFFICIENT_EVIDENCE_MESSAGE, ()
         markers = ", ".join(str(number) for number in claim_numbers)
@@ -501,23 +594,101 @@ async def generate_rag_answer(
 
     # The provider is synchronous and makes a network call: offload to
     # a worker thread exactly like the Phase 5.6/6.1 embedding calls.
-    if limiters is None:
-        answer_text = await asyncio.to_thread(
-            generation_provider.generate,
-            prompt,
+    try:
+        if limiters is None:
+            answer_text = await asyncio.to_thread(generation_provider.generate, prompt)
+        else:
+            answer_text = await run_bounded(
+                "generation",
+                limiters,
+                generation_provider.generate,
+                prompt,
+                deadline_at=deadline_at,
+                margin=ADMISSION_DEADLINE_MARGIN_SECONDS,
+                operation="rag_generation",
+            )
+    except GenerationError as exc:
+        kind = provider_outcome_of(exc)
+        if not chat_scope or kind not in {"timeout", "transient", "rate_limited"}:
+            raise
+        if scenario := elapsed_return_policy(prompt, topic_hint):
+            elapsed, fact, source, standalone = scenario
+            log_stage_event(
+                logger, stage="rag_generation", operation="rag_generation",
+                outcome="extractive_fallback", kind=kind, level=logging.WARNING,
+            )
+            return RagAnswer(
+                format_elapsed_return_answer(
+                    elapsed, fact, source, standalone=standalone,
+                    comp=elapsed_comparator(prompt.question),
+                ),
+                (Citation.from_source(source),),
+            )
+        excerpt = extract_return_window(prompt)
+        if excerpt is None:
+            raise
+        text, source = excerpt
+        log_stage_event(
+            logger, stage="rag_generation", operation="rag_generation",
+            outcome="extractive_fallback", kind=kind, level=logging.WARNING,
         )
-    else:
-        answer_text = await run_bounded(
-            "generation",
-            limiters,
-            generation_provider.generate,
-            prompt,
-            deadline_at=deadline_at,
-            margin=ADMISSION_DEADLINE_MARGIN_SECONDS,
-            operation="rag_generation",
+        return RagAnswer(
+            f"Return window (excerpt): {text} [{source.number}]",
+            (Citation.from_source(source),),
         )
 
-    answer_text, citations = validate_citations(answer_text, prompt.sources)
+    raw = answer_text
+    answer_text, citations = validate_citations(raw, prompt.sources)
+
+    if citations:
+        proposal = parse_model_answer(raw)
+        by_number = {item.number: item for item in prompt.sources}
+        cited_sources = [by_number[c.number] for c in citations if c.number in by_number]
+        if has_topic_mismatch(
+            prompt.question,
+            [c.text for c in proposal.claims],
+            cited_sources,
+            chat_scope=chat_scope,
+            has_topic_hint=prompt.topic_hint is not None,
+        ):
+            record_guardrail_outcome("unsupported_output")
+            answer_text, citations = INSUFFICIENT_EVIDENCE_MESSAGE, ()
+
+    if scenario := elapsed_return_policy(prompt, topic_hint):
+        elapsed, fact, source, standalone = scenario
+        proposal = parse_model_answer(raw)
+        by_number = {item.number: item for item in prompt.sources}
+        if proposal.outcome == "abstain" or (
+            bool(proposal.claims)
+            and not any(
+                _ACTION_REPORT.match(
+                    " ".join(unicodedata.normalize("NFKC", claim.text).replace("’", "'").split())
+                )
+                for claim in proposal.claims
+            )
+            and any(
+                (
+                    needs_elapsed_answer(claim.text, elapsed, fact)
+                    or (not citations and bool(return_time_claim(claim.text)))
+                )
+                and all(
+                    (quoted := by_number.get(item.source_number)) is not None
+                    and item.quote in quoted.content and supports_return_time(fact, item.quote, quoted.content)
+                    for item in claim.support
+                )
+                for claim in proposal.claims
+            )
+        ):
+            answer_text = format_elapsed_return_answer(
+                elapsed, fact, source, standalone=standalone,
+                comp=elapsed_comparator(prompt.question),
+            )
+            citations = (Citation.from_source(source),)
+
+    if chat_scope:
+        answer_text, citations = _apply_cancellation_capability_boundary(
+            prompt.question, answer_text, citations,
+        )
 
     logger.info(
         "RAG generation produced %d citation(s).",

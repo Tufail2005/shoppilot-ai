@@ -47,11 +47,12 @@ button:disabled { cursor: not-allowed; }
   color: var(--ink); background: var(--surface); transition: background-color 150ms, border-color 150ms;
 }
 .sp-button:hover:not(:disabled) { background: #f0f4fc; border-color: #c1cce0; }
+.sp-button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .sp-primary { background: var(--accent); border-color: var(--accent); color: white; }
 .sp-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
 .sp-button:disabled, .sp-primary:disabled { opacity: .6; }
 .sp-input {
-  min-height: 2.5rem; max-width: 100%; border: 1px solid #cdd8e6; border-radius: .52rem;
+  min-height: 2.5rem; max-width: 100%; border: 1px solid #8492a6; border-radius: .52rem;
   background: var(--surface); color: var(--ink); padding: .48rem .65rem; font-size: .875rem;
 }
 .sp-input::placeholder { color: #586881; }

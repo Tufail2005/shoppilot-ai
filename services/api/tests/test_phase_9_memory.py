@@ -206,7 +206,7 @@ def test_real_jwt_follow_up_restart_replay_and_isolation(client, customers, poli
             "SELECT checkpoint, metadata FROM shoppilot_checkpoint.checkpoints WHERE thread_id=%s", (thread,),
         ).fetchall()
         assert rows and all(row[0]["v"] == 4 for row in rows)
-        assert len(rows) <= 8
+        assert len(rows) <= 9
         assert {row[0]["channel_values"]["stage"] for row in rows
                 if "stage" in row[0]["channel_values"]} >= {"validated"}
         serialized = repr(rows).encode()
@@ -876,9 +876,9 @@ def test_checkpoint_storage_stays_bounded_across_sends(client, customers, fake_p
                 (thread,) * 5,
             ).fetchone())
     print(f"Chat v2 checkpoint growth checkpoints/blobs/writes/bytes: {measurements}")
-    # The additional graph step adds two fixed bookkeeping writes. Pin their
-    # count and require a steady footprint after the initial compaction.
-    assert all(checkpoints <= 8 and blobs <= 8 and writes == 14
+    # Synthesis adds one stage and two bookkeeping writes to the fixed graph.
+    # Require a steady footprint after the initial compaction.
+    assert all(checkpoints <= 9 and blobs <= 8 and writes == 16
                for checkpoints, blobs, writes, _ in measurements)
     assert measurements[1:] == [measurements[1]] * 5
     assert max(size for *_, size in measurements) <= 16 * 1024

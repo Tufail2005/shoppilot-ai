@@ -24,9 +24,9 @@ export type Product = {
   sku: string;
   name: string;
   description: string | null;
-  // The backend serializes Decimal as a 2-decimal string (e.g. "19.99");
-  // no currency convention is documented, so this value is not formatted further.
+  // The backend serializes Decimal as a 2-decimal string (e.g. "790.00").
   price: string;
+  currency?: string;
   stock: number;
   category: string | null;
   created_at: string; // ISO datetime
@@ -43,7 +43,7 @@ export type ProductList = {
 export class ApiError extends Error {
   readonly status: number;
 
-  constructor(status: number, readonly detail?: string) {
+  constructor(status: number, readonly detail?: string, readonly payload?: unknown) {
     super(`API error ${status}`);
     this.name = "ApiError";
     this.status = status;
@@ -126,7 +126,14 @@ export async function authenticatedJson<T>(
   if (!response.ok) {
     const body = readErrorDetail && response.status < 500
       ? await response.json().catch(() => null) : null;
-    throw new ApiError(response.status, typeof body?.detail === "string" ? body.detail : undefined);
+    const rawDetail = body?.detail;
+    const detail =
+      typeof rawDetail === "string"
+        ? rawDetail
+        : rawDetail && typeof rawDetail === "object" && typeof rawDetail.message === "string"
+          ? rawDetail.message
+          : undefined;
+    throw new ApiError(response.status, detail, rawDetail);
   }
 
   return response.json() as Promise<T>;

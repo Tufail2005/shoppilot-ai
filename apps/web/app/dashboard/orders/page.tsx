@@ -3,6 +3,7 @@ import { Filter, PackageSearch } from "lucide-react";
 import { commerceMain, Pagination, StatusBadge, Timestamp } from "@/app/components/commerce";
 import { requireAdmin } from "@/lib/admin-session";
 import { listAdminOrders, orderFilters, orderStatuses, pageHref, parseOffset, statusLabel, type OrderSummary } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../notice";
 import { WorkspaceRefresh } from "../refresh";
 
@@ -65,7 +66,7 @@ export default async function AdministratorOrders({ searchParams }: PageProps<"/
                         {order.item_summary && <div className="sp-muted text-xs">{order.item_summary.line_count} lines</div>}</td>
                       <td><StatusBadge value={order.status} /></td>
                       <td><Timestamp value={order.created_at} /></td>
-                      <td className="tabular-nums">{order.total}</td>
+                      <td className="tabular-nums">{formatMoney(order.total, order.currency ?? "INR")}</td>
                       <td><OrderLink order={order} /></td>
                     </tr>
                   ))}</tbody>
@@ -74,7 +75,7 @@ export default async function AdministratorOrders({ searchParams }: PageProps<"/
               <ul className="divide-y divide-[var(--line)] lg:hidden">
                 {result.items.map((order) => <li key={order.id} className="grid gap-2 p-4 text-sm">
                   <div className="flex flex-wrap justify-between gap-2"><StatusBadge value={order.status} />
-                    <span className="font-semibold tabular-nums">Total {order.total}</span></div>
+                    <span className="font-semibold tabular-nums">Total {formatMoney(order.total, order.currency ?? "INR")}</span></div>
                   <p className="font-semibold wrap-anywhere">{order.id}</p>
                   <p className="sp-muted wrap-anywhere">{order.customer_label?.display_name || order.customer_id}</p>
                   {order.item_summary?.first_product_name && <p>{order.item_summary.first_product_name} · {order.item_summary.line_count} lines</p>}

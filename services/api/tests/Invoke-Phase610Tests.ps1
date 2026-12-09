@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -156,7 +156,8 @@ try {
     $env:TICKET_LIVE = '0'
     $env:PHASE13_LIVE = '0'
     $env:PHASE14_LIVE = '0'
-    if ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback')) {
+    if ($Mode -in @('Phase18Upgrade', 'Phase18Rollback') -or
+        ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback'))) {
         $env:GEMINI_API_KEY = ''
         $env:GEMINI_SHARED_BUDGET = 'false'
     }
@@ -249,7 +250,9 @@ try {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
         Invoke-IsolatedSupabase migration up --local
     }
-    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback')) { '--retain-reservation' }
+    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback')) {
+        '--retain-reservation'
+    }
     Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot @retention
     $handoffSnapshot = Join-Path $scratch 'before-phase13-handoff.json'
     Invoke-TestPython -B $prep before-phase13-handoff --snapshot $handoffSnapshot
@@ -268,7 +271,7 @@ try {
         } finally { Pop-Location }
     }
     $phase14Migrations = $migrations | Where-Object { $_.Name -gt $phase13Clarification }
-    if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback')) {
+    if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade')) {
         $phase14Migrations = $phase14Migrations | Where-Object { $_.Name -le '20261202100000_phase_14_guardrails.sql' }
     }
     if ($phase14Migrations) {
@@ -284,7 +287,7 @@ try {
         } finally { Pop-Location }
         return
     }
-    if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback')) {
+    if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade')) {
         $overviewSnapshot = Join-Path $scratch 'before-phase16.json'
         Invoke-TestPython -B $prep before-phase16 --snapshot $overviewSnapshot
         $overviewMigration = '20261202110000_phase_16_admin_overview.sql'
@@ -300,6 +303,13 @@ try {
             Push-Location -LiteralPath $apiDir
             try { Invoke-TestPython -B -m tests.phase13_rollback --phase16 }
             finally { Pop-Location }
+        }
+        if ($Mode -eq 'Phase18Upgrade') {
+            $commerceSnapshot = Join-Path $scratch 'before-phase18.json'
+            Invoke-TestPython -B $prep before-phase18 --snapshot $commerceSnapshot
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261206120000_phase_18a_commerce_customer_labels.sql') -Destination $scratchMigrations
+            Invoke-IsolatedSupabase migration up --local
+            Invoke-TestPython -B $prep after-phase18 --snapshot $commerceSnapshot
         }
         return
     }
@@ -386,6 +396,11 @@ try {
             Invoke-TestPython -B -m tests.phase13_rollback --phase14
             return
         }
+        if ($Mode -eq 'Phase18Rollback') {
+            $env:E2E_ANON_KEY = $stack.ANON_KEY
+            Invoke-TestPython -B -m tests.phase13_rollback --phase18
+            return  # Preserve authoritative synthetic records until owned stack teardown.
+        }
         if ($Mode -eq 'Phase14Live') {
             $env:PHASE14_LIVE = '1'
             if ($TestPath) {
@@ -434,6 +449,7 @@ try {
             $security = @(
                 'tests/test_api_authorization_jwt.py', 'tests/test_api_role_privileges.py',
                 'tests/test_admin_overview.py',
+                'tests/test_phase18a_commerce_reads.py',
                 'tests/test_admin_workspaces.py::test_function_acl_and_rls',
                 'tests/test_admin_workspaces.py::test_legacy_commerce_rechecks_issued_bearers',
                 'tests/test_admin_workspaces.py::test_active_account_boolean',

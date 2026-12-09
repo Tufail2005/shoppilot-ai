@@ -12,7 +12,7 @@ import re
 
 import pytest
 from fastapi import HTTPException
-from pypdf import PdfReader, PdfWriter
+from pypdf import PageObject, PdfReader, PdfWriter
 from starlette.datastructures import Headers, UploadFile
 
 from app.services import documents
@@ -63,7 +63,7 @@ def _build_pdf(page_texts: list[str]) -> bytes:
     objects: list[tuple[int, str | bytes]] = [
         (1, "<< /Type /Catalog /Pages 2 0 R >>"),
         (2, f"<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"),
-        (3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        (3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
     ]
 
     for index, page_text in enumerate(page_texts):
@@ -239,14 +239,32 @@ _MARKER_THREE = "Page three marker"
 
 
 class TestExtractText:
-    @pytest.mark.parametrize(("limit", "message"), [
-        ("_MAX_PDF_PAGES", "page limit"),
-        ("_MAX_EXTRACTED_UTF8_BYTES", "extracted text limit"),
-    ])
-    def test_extraction_rejects_over_budget_pdf(self, monkeypatch, limit, message):
-        monkeypatch.setattr(documents, limit, 1)
-        with pytest.raises(PDFExtractionError, match=message):
-            extract_text(_build_pdf([_MARKER_ONE, _MARKER_TWO]))
+    def test_page_limit_rejects_before_extracting_any_page(self, monkeypatch):
+        extract_page = PageObject.extract_text
+        calls = []
+
+        def count(page):
+            calls.append(page)
+            return extract_page(page)
+
+        monkeypatch.setattr(PageObject, "extract_text", count)
+        pages = ["valid text"] * 500
+        assert extract_text(_build_pdf(pages)) == "\n".join(pages)
+        assert len(calls) == 500
+
+        calls.clear()
+        with pytest.raises(PDFExtractionError, match="page limit"):
+            extract_text(_build_pdf([*pages, "extra page"]))
+        assert calls == []
+
+    def test_extracted_text_budget_counts_utf8_and_interpage_newline(self, monkeypatch):
+        data = _build_pdf(["\xe9", "\xe9"])
+        monkeypatch.setattr(documents, "_MAX_EXTRACTED_UTF8_BYTES", 5)
+        assert extract_text(data) == "\xe9\n\xe9"
+
+        monkeypatch.setattr(documents, "_MAX_EXTRACTED_UTF8_BYTES", 4)
+        with pytest.raises(PDFExtractionError, match="extracted text limit"):
+            extract_text(data)
 
     def test_single_page_pdf_returns_extractable_text(self):
         text = "ShopPilot handbook: internal return policy notes"

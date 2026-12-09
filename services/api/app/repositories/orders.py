@@ -1,4 +1,5 @@
 import uuid
+from decimal import Decimal
 
 from psycopg import AsyncCursor
 
@@ -8,6 +9,7 @@ _ORDER_COLUMNS = """
     customer_id,
     status,
     total,
+    currency,
     created_at
 """
 
@@ -161,7 +163,7 @@ async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
                              status: str | None, limit: int, offset: int) -> list[dict]:
     await cursor.execute(
         """
-        SELECT id, status, total, created_at FROM public.orders
+        SELECT id, status, total, currency, created_at FROM public.orders
         WHERE customer_id = %s AND (%s::public.order_status IS NULL OR status = %s)
         ORDER BY created_at DESC, id ASC LIMIT %s OFFSET %s
         """,
@@ -169,3 +171,86 @@ async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
     )
     columns = [column.name for column in cursor.description]
     return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
+
+
+async def count_customer_orders(cursor: AsyncCursor, *, customer_id: uuid.UUID, status: str | None) -> int:
+    await cursor.execute(
+        """
+        SELECT COUNT(*) FROM public.orders
+        WHERE customer_id = %s AND (%s::public.order_status IS NULL OR status = %s)
+        """,
+        (customer_id, status, status),
+    )
+    row = await cursor.fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+async def get_order_by_creation_key(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    client_request_id: uuid.UUID,
+) -> dict | None:
+    await cursor.execute(
+        f"""
+        SELECT {_ORDER_COLUMNS}, creation_fingerprint
+        FROM public.orders
+        WHERE customer_id = %s AND client_request_id = %s
+        """,
+        [customer_id, client_request_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def insert_order(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    total: Decimal,
+    currency: str = "INR",
+    client_request_id: uuid.UUID | None,
+    creation_fingerprint: bytes | None,
+) -> dict | None:
+    await cursor.execute(
+        f"""
+        INSERT INTO public.orders (
+            customer_id,
+            status,
+            total,
+            currency,
+            client_request_id,
+            creation_fingerprint
+        )
+        VALUES (%s, 'pending', %s, %s, %s, %s)
+        ON CONFLICT (customer_id, client_request_id)
+        WHERE client_request_id IS NOT NULL
+        DO NOTHING
+        RETURNING {_ORDER_COLUMNS}
+        """,
+        [customer_id, total, currency, client_request_id, creation_fingerprint],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def insert_order_items(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    items: list[tuple[uuid.UUID, int, Decimal]],
+) -> None:
+    for product_id, quantity, price in items:
+        await cursor.execute(
+            """
+            INSERT INTO public.order_items (order_id, product_id, quantity, price)
+            VALUES (%s, %s, %s, %s)
+            """,
+            [order_id, product_id, quantity, price],
+        )

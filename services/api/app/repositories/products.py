@@ -1,3 +1,4 @@
+import uuid
 from decimal import Decimal
 
 from psycopg import AsyncCursor
@@ -9,6 +10,7 @@ _PRODUCT_COLUMNS = """
     name,
     description,
     price,
+    currency,
     stock,
     category,
     created_at,
@@ -78,23 +80,79 @@ async def get_product_by_id(
 async def search_catalog(cursor: AsyncCursor, *, query: str | None, category: str | None,
                          minimum: Decimal | None, maximum: Decimal | None,
                          lower_inclusive: bool, upper_inclusive: bool,
-                         limit: int, offset: int) -> list[dict]:
+                         limit: int, offset: int, product_id: uuid.UUID | None = None,
+                         exact_sku: bool = False, prefer_sku: bool = False) -> list[dict]:
     lower_operator = ">=" if lower_inclusive else ">"
     upper_operator = "<=" if upper_inclusive else "<"
     cursor.row_factory = dict_row
     await cursor.execute(
         f"""
-        SELECT id, left(sku, 81) AS sku, left(name, 201) AS name, price, stock,
+        SELECT id, left(sku, 81) AS sku, left(name, 201) AS name, price, currency, stock,
                left(category, 81) AS category
         FROM public.products
-        WHERE (%(query)s::text IS NULL OR strpos(lower(name), lower(%(query)s)) > 0
-               OR strpos(lower(sku), lower(%(query)s)) > 0)
+        WHERE (%(product_id)s::uuid IS NULL OR id = %(product_id)s)
+          AND CASE
+                WHEN %(exact_sku)s OR (%(prefer_sku)s AND EXISTS (
+                    SELECT 1 FROM public.products WHERE lower(sku) = lower(%(query)s)
+                ))
+                    THEN lower(sku) = lower(%(query)s)
+                ELSE %(query)s::text IS NULL OR strpos(lower(name), lower(%(query)s)) > 0
+                     OR strpos(lower(sku), lower(%(query)s)) > 0
+              END
           AND (%(category)s::text IS NULL OR category = %(category)s)
           AND (%(minimum)s::numeric IS NULL OR price {lower_operator} %(minimum)s)
           AND (%(maximum)s::numeric IS NULL OR price {upper_operator} %(maximum)s)
         ORDER BY created_at DESC, id ASC
         LIMIT %(limit)s OFFSET %(offset)s
         """,
-        dict(query=query, category=category, minimum=minimum, maximum=maximum, limit=limit, offset=offset),
+        dict(query=query, category=category, minimum=minimum, maximum=maximum, limit=limit, offset=offset,
+             product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku),
     )
     return await cursor.fetchall()
+
+
+async def lock_products_for_update(
+    cursor: AsyncCursor,
+    *,
+    product_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, dict]:
+    """Lock products in deterministic UUID order to prevent deadlocks and overselling."""
+    if not product_ids:
+        return {}
+    sorted_ids = sorted(set(product_ids))
+    await cursor.execute(
+        """
+        SELECT id, sku, name, price, currency, stock
+        FROM public.products
+        WHERE id = ANY(%s)
+        ORDER BY id ASC
+        FOR UPDATE
+        """,
+        [sorted_ids],
+    )
+    rows = await cursor.fetchall()
+    columns = [desc.name for desc in cursor.description]
+    result: dict[uuid.UUID, dict] = {}
+    for row in rows:
+        item = dict(zip(columns, row, strict=True))
+        result[item["id"]] = item
+    return result
+
+
+async def deduct_product_stock(
+    cursor: AsyncCursor,
+    *,
+    product_id: uuid.UUID,
+    quantity: int,
+) -> int | None:
+    await cursor.execute(
+        """
+        UPDATE public.products
+        SET stock = stock - %s, updated_at = now()
+        WHERE id = %s AND stock >= %s
+        RETURNING stock
+        """,
+        [quantity, product_id, quantity],
+    )
+    row = await cursor.fetchone()
+    return row[0] if row is not None else None

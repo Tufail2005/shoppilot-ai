@@ -3,6 +3,7 @@ import Link from "next/link";
 import { CommerceFailure, Pagination, StatusBadge, Timestamp, commerceMain } from "@/app/components/commerce";
 import { CustomerAccessNotice, CustomerPage } from "@/app/components/customer-page";
 import { listOrders, orderFilters, orderStatuses, pageHref, parseOffset, statusLabel } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { requireCustomer } from "@/lib/customer-session";
 
 export default async function OrdersPage({ searchParams }: PageProps<"/orders">) {
@@ -82,7 +83,7 @@ export default async function OrdersPage({ searchParams }: PageProps<"/orders">)
                       </td>
                       <td className="hidden sm:table-cell"><Timestamp value={order.created_at} /></td>
                       <td><StatusBadge value={order.status} /></td>
-                      <td className="tabular-nums">{order.total}</td>
+                      <td className="tabular-nums">{formatMoney(order.total, order.currency ?? "INR")}</td>
                       <td className="hidden lg:table-cell">
                         <Link href={`/chat?order=${order.id}`} prefetch={false}
                           aria-label={`Ask AI about order ${order.id}`} className="text-[var(--accent)] hover:underline">Ask AI</Link>

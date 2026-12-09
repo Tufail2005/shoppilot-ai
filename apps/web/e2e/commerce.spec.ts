@@ -82,7 +82,7 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await page.locator("#chat-message").fill(hostile);
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(page.getByText("Too many requests. Try again shortly.")).toBeVisible();
-    await page.getByRole("button", { name: "Retry last message" }).click();
+    await page.getByRole("button", { name: "Retry", exact: true }).click();
     const message = page.getByRole("article").filter({ hasText: hostile });
     await expect(message).toHaveCount(1);
     await expect(message.locator("img, script, a")).toHaveCount(0);
@@ -107,30 +107,38 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
       await visit(page, "/chat", owner);
       const editor = page.locator("#chat-message");
       const send = page.getByRole("button", { name: "Send", exact: true });
-      const answers = page.getByRole("article").filter({ hasText: "The return window is 30 days." });
+      const initialAnswers = page.getByRole("article").filter({ hasText: "The return window is 30 days." });
+      const followupAnswers = page.getByRole("article").filter({ hasText: /35 days/i }).filter({ hasText: /30-day/i });
       await editor.fill("What is the return policy?");
       await send.click();
-      await expect(answers).toHaveCount(1);
+      await expect(initialAnswers).toHaveCount(1);
+      await expect(initialAnswers.first()).toContainText("[1]");
       await expect(page).toHaveURL(/\/chat\?c=[a-f0-9-]{36}$/);
       await page.reload();
-      await expect(answers).toHaveCount(1);
+      await expect(initialAnswers).toHaveCount(1);
       await editor.fill("What if it has been 35 days?");
       await send.click();
-      await expect(answers).toHaveCount(2);
+      await expect(followupAnswers).toHaveCount(1);
+      await expect(followupAnswers.first()).toContainText(/outside|not eligible|no,/i);
+      await expect(followupAnswers.first()).toContainText("[1]");
+      await expect(followupAnswers.first()).not.toContainText(/your order|approved|submitted/i);
+      await expect(initialAnswers).toHaveCount(1);
       await editor.fill("Show me my orders.");
       await send.click();
       await expect(page.getByRole("article").filter({
-        hasText: `Order ${owned.id}`,
-      })).toBeVisible();
-      await expect(answers).toHaveCount(2);
+        hasText: "Here are your recent orders: 1. delivered order placed",
+      }).filter({ hasText: "USD 71.03" })).toBeVisible();
+      await expect(initialAnswers).toHaveCount(1);
+      await expect(followupAnswers).toHaveCount(1);
       await page.reload();
       await editor.fill("Show me the first one.");
       await send.click();
       await expect(page.getByRole("article").filter({
-        hasText: `Order ${owned.id}`,
-      })).toHaveCount(2);
+        hasText: "currently delivered with a total of USD 71.03",
+      })).toHaveCount(1);
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
-      await expect(answers).toHaveCount(0);
+      await expect(initialAnswers).toHaveCount(0);
+      await expect(followupAnswers).toHaveCount(0);
       await editor.fill("What if it has been 35 days?");
       await send.click();
       await expect(page.getByRole("article").filter({ hasText: "I don't have enough information." })).toBeVisible();
@@ -156,9 +164,9 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await expect(page.getByRole("heading", { name: "My orders" })).toBeVisible();
     await expect(page.getByText(foreign.id)).toHaveCount(0);
     await page.getByRole("link", { name: `Order ${ownOrder.id}` }).click();
-    await expect(page.getByText("Purchase price: 3.01", { exact: false })).toBeVisible();
-    await expect(page.getByText("Line total: 6.02", { exact: false })).toBeVisible();
-    await expect(page.getByText("Order total: 71.03")).toBeVisible();
+    await expect(page.getByText("Purchase price: USD 3.01", { exact: false })).toBeVisible();
+    await expect(page.getByText("Line total: USD 6.02", { exact: false })).toBeVisible();
+    await expect(page.getByText("Order total: USD 71.03")).toBeVisible();
     await expect(page.locator("ol time")).toHaveCount(0);
     await page.getByRole("link", { name: "Ask AI about this order" }).click();
     const card = page.getByRole("region", { name: "Selected order" });
@@ -301,7 +309,7 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await expect(page.getByText("Private ticket")).toHaveCount(0);
   });
 
-  test("customer pagination and messages never include another account or internal evidence", async ({ page }) => {
+  test("customer pagination and messages never include another account or internal evidence", async ({ page }, testInfo) => {
     const owner = await customer();
     const foreign = await customer();
     const orders = await Promise.all(Array.from({ length: 21 }, () => order(owner)));
@@ -327,7 +335,21 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await expect(selector.locator("option")).toHaveCount(2);
     const option = await selector.locator("option").last().getAttribute("value");
     expect(orders.some(({ id }) => id === option)).toBe(true);
-    await selector.selectOption(option!);
+    const started = performance.now();
+    const checkpoints: { step: string; elapsedMs: number }[] = [];
+    const record = (step: string) => checkpoints.push({ step, elapsedMs: Math.round(performance.now() - started) });
+    try {
+      record("picker-ready");
+      await refreshDisposableSession(page, owner);
+      record("same-account-refresh-delivered");
+      await expect(page.getByRole("heading", { name: "Welcome back" })).toHaveCount(0);
+      await selector.selectOption(option!, { timeout: 5_000 });
+      record("order-selected");
+    } catch (error) {
+      record(new URL(page.url()).pathname === "/login" ? "login-visible" : "picker-interrupted");
+      await testInfo.attach("session-checkpoints", { body: JSON.stringify(checkpoints), contentType: "application/json" });
+      throw error;
+    }
     await expect(page.getByRole("button", { name: "Remove order" })).toBeVisible();
     await page.goto(`/tickets/${ticket.id}`);
     await expect(page.getByText("Waiting customer", { exact: true })).toBeVisible();

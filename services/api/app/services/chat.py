@@ -44,7 +44,7 @@ from psycopg import AsyncCursor
 from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from app.core import admission as durable_admission
-from app.core.observability import log_dependency_failure
+from app.core.observability import log_dependency_failure, log_stage_event
 from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
@@ -270,6 +270,7 @@ class PreparedChat:
     is_new_user_message: bool
     context: AIContext
     lease: ChatLease
+    product_id: uuid.UUID | None = None
 
 
 def derive_title(message: str) -> str:
@@ -535,6 +536,7 @@ async def prepare_chat(
                         is_new_user_message=True,
                         context=context,
                         lease=lease,
+                        product_id=payload.product_id,
                     )
     except HTTPException:
         await _release_quietly(lease)
@@ -945,6 +947,7 @@ async def stream_chat(
     phase = "preparing"
     terminal = False
     lease = prepared.lease
+    stream_started = time.monotonic()
 
     try:
         conversation = prepared.conversation
@@ -991,6 +994,7 @@ async def stream_chat(
             deadline_at=deadline_at - 5,
             limiters=limiters,
             provider=generation_provider,
+            product_id=prepared.product_id,
         )
         execution = Execution(pool, embedding_provider, scope, prepared.user_message["id"], work)
         task = asyncio.create_task(_run_graph(graph, execution))
@@ -1077,24 +1081,46 @@ async def stream_chat(
         )
         terminal = True
         observation.finish(OUTCOME_SUCCEEDED)
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome=OUTCOME_SUCCEEDED, duration_seconds=time.monotonic() - stream_started,
+        )
     except asyncio.CancelledError:
-        observation.finish(
+        outcome = (
             OUTCOME_DELIVERY_FAILED
             if phase == "delivering"
             else OUTCOME_CANCELLED
         )
+        observation.finish(outcome)
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome=outcome, kind=phase, duration_seconds=time.monotonic() - stream_started,
+            level=logging.WARNING,
+        )
         raise
     except HTTPException as exc:
         code = _sse_code_for_http(exc)
-        observation.finish(_outcome_for_http(exc))
+        outcome = _outcome_for_http(exc)
+        observation.finish(outcome)
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome=outcome, kind=code, duration_seconds=time.monotonic() - stream_started,
+            level=logging.WARNING,
+        )
         if not terminal:
             yield sse_event(
                 "error",
                 {"code": code, "message": SSE_ERROR_MESSAGES[code]},
             )
             terminal = True
-    except (CheckpointUnavailable, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests):
+    except (CheckpointUnavailable, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests) as exc:
         observation.finish(OUTCOME_FAILED)
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome=OUTCOME_FAILED, kind=SSE_ERROR_DATABASE_UNAVAILABLE,
+            duration_seconds=time.monotonic() - stream_started, error_type=type(exc).__name__,
+            level=logging.ERROR,
+        )
         yield sse_event(
             "error",
             {
@@ -1108,6 +1134,11 @@ async def stream_chat(
     except TimeoutError:
         observation.finish(OUTCOME_FAILED)
         observe("graph" if phase == "generating" else "reconcile", "timeout")
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome="timeout", kind=phase, duration_seconds=time.monotonic() - stream_started,
+            level=logging.WARNING,
+        )
         yield sse_event("error", {
             "code": SSE_ERROR_GENERATION_TIMEOUT,
             "message": SSE_ERROR_MESSAGES[SSE_ERROR_GENERATION_TIMEOUT],
@@ -1116,6 +1147,12 @@ async def stream_chat(
     except Exception as exc:
         log_dependency_failure(logger, "chat_stream", exc)
         observation.finish(OUTCOME_FAILED)
+        log_stage_event(
+            logger, stage="chat_stream", operation="chat_stream",
+            outcome=OUTCOME_FAILED, kind=SSE_ERROR_INTERNAL,
+            duration_seconds=time.monotonic() - stream_started, error_type=type(exc).__name__,
+            level=logging.ERROR,
+        )
         yield sse_event(
             "error",
             {

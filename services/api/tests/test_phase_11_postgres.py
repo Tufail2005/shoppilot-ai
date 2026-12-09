@@ -114,25 +114,30 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
     catalog = ask(f"Find {nonce} %_ under 22", "product", "search_products", {
         "query": nonce + " %_", "max_price": {"amount": "22", "comparison": "lt"},
     })
-    assert str(product) in catalog and str(equal_price) not in catalog and "recorded stock: 4" in catalog
+    assert catalog == f"{nonce} %_ (SKU: {nonce}) is priced at 21.00 with 4 in stock."
+    assert str(product) not in catalog and str(equal_price) not in catalog
     orders = ask("List my orders", "order", "list_orders", {})
-    assert orders.index(str(newer)) < orders.index(str(older)) and str(foreign) not in orders
+    assert orders.index("delivered order placed 2026-11-25 (total: 19.99)") < orders.index(
+        "shipped order placed 2026-11-24 (total: 19.99)"
+    )
+    assert str(foreign) not in orders and "confirmed" not in orders
     key = uuid4()
     detail = ask("Show me the second one", "order", "get_order",
                  {"selector": {"by": "reference", "position": 2}}, key=key)
-    assert str(older) in detail and "historical unit price: 1.23" in detail and "3.69" in detail
+    assert str(older) not in detail and "shipped" in detail and "1.23 each (3.69 for the line)" in detail
     counts = len(calls)
     assert success(send(client, owner, conversation, "Show me the second one", key=key))["assistant_message"]["content"] == detail
     assert len(calls) == counts
     refund = ask("How much could I get back for it?", "refund", "calculate_refund", {"selector": {"by": "reference"}})
-    assert "19.99" in refund and "Historical merchandise subtotal: 3.69" in refund and "refundable amount is undetermined" in refund
+    assert "19.99" in refund and "historical merchandise subtotal is 3.69" in refund
+    assert "final refundable amount cannot be determined" in refund
     policy = ask("Can I return my latest order?", "refund", "check_return_policy", {"selector": {"by": "latest"}})
-    assert str(newer) in policy and "eligibility is undetermined" in policy
+    assert str(newer) not in policy and "delivered" in policy and "Return eligibility cannot be determined" in policy
     listed = ask("List my open tickets", "ticket", "list_tickets", {"status": "open"})
-    assert str(ticket) in listed and "Synthetic support" in listed and "visible next" not in listed
+    assert str(ticket) not in listed and "Synthetic support" in listed and "visible next" not in listed
     visible = ask("Show my open ticket messages", "ticket", "get_ticket",
                   {"selector": {"by": "sole_open"}, "include_messages": True})
-    assert str(ticket) in visible and "visible next" in visible and "PRIVATE_SENTINEL" not in visible
+    assert str(ticket) not in visible and "visible next" in visible and "PRIVATE_SENTINEL" not in visible
     for identifier in (foreign, uuid4()):
         assert ask(f"Show order {identifier}", "order", "get_order", {
             "selector": {"by": "id", "id": str(identifier)},
@@ -256,14 +261,15 @@ def test_retry_resolves_original_cutoff_and_reauthorizes_transferred_order(
                             list_args if text == "List my orders" else older_reference,
                         ))
     listing = success(send(client, owner, conversation, "List my orders", key=reply_key))["assistant_message"]["content"]
-    assert str(older) in listing and str(newer) in listing and str(foreign) not in listing
+    assert "shipped order placed 2026-11-24" in listing and "delivered order placed 2026-11-25" in listing
+    assert str(foreign) not in listing and "confirmed" not in listing
     question = "Show me the second one"
     with database() as conn:
         conn.execute("INSERT INTO public.messages(conversation_id,role,content,client_message_id) "
                      "VALUES (%s,'user',%s,%s)", (conversation, question, retry_key))
     success(send(client, owner, conversation, "Thank you"))
     retry = success(send(client, owner, conversation, question, key=retry_key))["assistant_message"]["content"]
-    assert str(older) in retry and str(newer) not in retry
+    assert "shipped" in retry and "2026-11-24" in retry and "2026-11-25" not in retry
     success(send(client, owner, conversation, "Thank you"))
     lost = success(send(client, owner, conversation, question))["assistant_message"]["content"]
     assert "Which record do you mean?" in lost
@@ -309,7 +315,7 @@ def test_final_visibility_check_and_failed_logging(client, customers, commerce, 
                             (first["id"],)).fetchone() == (None, None)
     monkeypatch.setattr(chat_tools, "execute_read", original)
     second = success(send(client, owner, conversation, "Show messages on my latest ticket"))["assistant_message"]["content"]
-    assert str(ticket) in second and "visible next" not in second and "PRIVATE_SENTINEL" not in second
+    assert "Synthetic support" in second and "visible next" not in second and "PRIVATE_SENTINEL" not in second
 
 
 def test_lost_confirmation_acknowledgement_reconciles_without_duplicate(client, customers):
@@ -367,7 +373,8 @@ def test_product_search_bounded_on_populated_catalog(client, customers, fake_pro
         started = time.monotonic()
         text = success(send(client, owner, uuid4(), f"Find {nonce} target limit 3"))["assistant_message"]["content"]
         elapsed = time.monotonic() - started
-        assert text.count("Product ") == 3 and "partial" in text and "recorded price: 5000.00" in text
+        assert text.count(f"{nonce} target (") == 3 and "More products are available" in text
+        assert all(f"{price:.2f}, 1 in stock" in text for price in (5000, 4980, 4960))
         assert elapsed < 4, f"Populated catalog chat lookup took {elapsed:.3f}s"
         print(f"5,000-row catalog chat lookup: {elapsed:.3f}s")
     finally:

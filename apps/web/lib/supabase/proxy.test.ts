@@ -1,18 +1,74 @@
 import { AuthApiError, AuthRetryableFetchError, AuthSessionMissingError } from "@supabase/supabase-js";
+import type { SetAllCookies } from "@supabase/ssr";
 import { NextRequest } from "next/server";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { proxy } from "../../proxy";
 
-const { getUser } = vi.hoisted(() => ({ getUser: vi.fn() }));
+const { getUser, captureCookies } = vi.hoisted(() => ({ getUser: vi.fn(), captureCookies: vi.fn() }));
 vi.mock("@supabase/ssr", () => ({
-  createServerClient: () => ({ auth: { getUser } }),
+  createServerClient: (_url: string, _key: string, options: { cookies: { setAll: SetAllCookies } }) => {
+    captureCookies(options.cookies.setAll);
+    return { auth: { getUser } };
+  },
 }));
 vi.mock("./env", () => ({
   getSupabaseServerConfig: () => ({}),
 }));
 
-afterEach(() => getUser.mockReset());
+afterEach(() => {
+  getUser.mockReset();
+  captureCookies.mockReset();
+});
+
+const authHeaders = {
+  "Cache-Control": "private, no-cache, no-store, must-revalidate, max-age=0",
+  Expires: "0",
+  Pragma: "no-cache",
+};
+
+function authCookieWrites() {
+  const setAll: SetAllCookies = captureCookies.mock.lastCall![0];
+  setAll([{ name: "auth.0", value: "test", options: { path: "/", httpOnly: true } }], authHeaders);
+  setAll([{ name: "auth.1", value: "", options: { path: "/", maxAge: 0 } }], {});
+}
+
+it.each(["/products", "/account"])("keeps refreshed cookies and their cache policy on %s", async (path) => {
+  getUser.mockImplementation(() => {
+    authCookieWrites();
+    return { data: { user: { id: "test-customer" } }, error: null };
+  });
+  const response = await proxy(new NextRequest(`http://localhost${path}`));
+  expect(response.cookies.getAll().map(({ name }) => name)).toEqual(["auth.0", "auth.1"]);
+  for (const [name, value] of Object.entries(authHeaders)) expect(response.headers.get(name)).toBe(value);
+  getUser.mockResolvedValue({ data: { user: null }, error: new AuthSessionMissingError() });
+  const anonymous = await proxy(new NextRequest("http://localhost/products"));
+  expect(anonymous.cookies.getAll()).toEqual([]);
+  expect(anonymous.headers.get("cache-control")).toBeNull();
+});
+
+it("keeps cleared cookies and cache headers on a replacement redirect", async () => {
+  getUser.mockImplementation(() => {
+    authCookieWrites();
+    return { data: { user: null }, error: new AuthSessionMissingError() };
+  });
+  const response = await proxy(new NextRequest("http://localhost/chat"));
+  expect(response.status).toBe(307);
+  expect(response.cookies.get("auth.1")?.maxAge).toBe(0);
+  expect(response.headers.get("pragma")).toBe("no-cache");
+  expect(response.headers.get("cache-control")).toBe(authHeaders["Cache-Control"]);
+});
+
+it("does not forward staged cookie changes on a protected auth outage", async () => {
+  getUser.mockImplementation(() => {
+    authCookieWrites();
+    return { data: { user: null }, error: new AuthRetryableFetchError("offline", 0) };
+  });
+  const response = await proxy(new NextRequest("http://localhost/chat"));
+  expect(response.status).toBe(503);
+  expect(response.cookies.getAll()).toEqual([]);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+});
 
 it.each(["/account", "/account/settings", "/orders/123", "/tickets/new", "/tickets/123"])(
   "protects %s and preserves the query in the login return path",

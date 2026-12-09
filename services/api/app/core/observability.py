@@ -126,6 +126,44 @@ def log_dependency_failure(
     )
 
 
+def log_stage_event(
+    logger: logging.Logger,
+    *,
+    stage: str,
+    outcome: str,
+    operation: str | None = None,
+    kind: str | None = None,
+    duration_seconds: float | None = None,
+    wait_seconds: float | None = None,
+    attempts: int | None = None,
+    error_type: str | None = None,
+    level: int = logging.INFO,
+) -> None:
+    """Emit a sanitized, request-correlated structured log for one execution stage."""
+    request_id = current_request_id()
+    obs: dict[str, object] = {"stage": stage, "outcome": outcome}
+    if operation is not None:
+        obs["operation"] = operation
+    if kind is not None:
+        obs["kind"] = kind
+    if duration_seconds is not None:
+        obs["duration_seconds"] = duration_seconds
+    if wait_seconds is not None:
+        obs["wait_seconds"] = wait_seconds
+    if attempts is not None:
+        obs["attempts"] = attempts
+    if error_type is not None:
+        obs["error_type"] = error_type
+    logger.log(
+        level,
+        "Stage event: stage=%s outcome=%s request_id=%s",
+        stage,
+        outcome,
+        request_id,
+        extra={"request_id": request_id, "obs": obs},
+    )
+
+
 class CorrelationMiddleware:
     """Pure ASGI correlation middleware (one request ID per HTTP request).
 

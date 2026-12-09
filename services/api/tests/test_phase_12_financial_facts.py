@@ -252,3 +252,165 @@ def test_order_lock_serializes_reservations_and_fact_import(queue_db,import_firs
             admin.execute("delete from public.audit_logs where metadata->>'ticket_id'=any(%s) "
                           "or metadata->>'order_id'=%s or metadata->>'policy_id'=%s or metadata->>'environment_marker'=%s",
                           ([str(ticket) for ticket in tickets],str(order),str(policy),os.environ["TEST_STACK_ID"]))
+
+
+def test_inr_order_rejected_under_usd_refund_policy(queue_db):
+    admin, _ = queue_db
+    with admin.transaction(force_rollback=True):
+        now = admin.execute("select clock_timestamp()").fetchone()[0]
+        admin.execute(
+            "select shoppilot_ticket.enable_synthetic(%s,'Approved USD fixture')",
+            (os.environ["TEST_STACK_ID"],),
+        )
+        policy = admin.execute("select shoppilot_ticket.publish_policy(%s)", (Jsonb({
+            "origin": "synthetic", "version": 1, "currency": "USD", "timezone_name": "UTC",
+            "effective_from": (now - timedelta(days=15)).isoformat(),
+            "effective_until": (now + timedelta(days=15)).isoformat(),
+            "window_days": 30, "eligible_status": "delivered", "scope": "whole_order",
+            "exclude_final_sale": True, "require_condition": True, "require_packaging": True,
+            "include_tax": True, "include_shipping": False, "auto_approval_limit": "50.00",
+            "approval_ref": "phase-12-synthetic-demo", "approval_digest": "\\x" + "ab" * 32,
+        }),)).fetchone()[0]
+        product = admin.execute(
+            "insert into public.products(sku,name,price,currency) "
+            "values('P19-INR','INR Jacket',790.00,'INR') returning id"
+        ).fetchone()[0]
+        order = admin.execute(
+            "insert into public.orders(customer_id,status,total,currency) "
+            "values(%s,'delivered',790.00,'INR') returning id",
+            (CUSTOMER_ID,),
+        ).fetchone()[0]
+        admin.execute(
+            "insert into public.order_items(order_id,product_id,quantity,price) values(%s,%s,1,790.00)",
+            (order, product),
+        )
+        identity = admin.execute("select shoppilot_ticket.order_items_identity(%s)", (order,)).fetchone()[0]
+        admin.execute("select shoppilot_ticket.append_order_facts(%s,%s)", (order, Jsonb({
+            "origin": "synthetic", "revision": 1, "source_ref": "inr-order-r1",
+            "policy_id": str(policy), "purchased_at": (now - timedelta(days=3)).isoformat(),
+            "delivered_at": (now - timedelta(days=1)).isoformat(), "delivery_source": "synthetic",
+            "delivery_event_ref": "carrier-inr", "item_count": 1, "item_digest": "\\x" + identity["digest"],
+            "any_final_sale": False, "condition_ok": True, "packaging_ok": True, "inspection_ref": "inspection-inr",
+            "prior_return_count": 0, "return_history_ref": "return-inr", "currency": "INR",
+        })))
+
+        evaluated = admin.execute(
+            "select shoppilot_ticket.evaluate_return_refund(%s,clock_timestamp())", (order,),
+        ).fetchone()[0]
+        assert evaluated["eligibility"] == "undetermined"
+        assert evaluated["reason"] == "policy_scope_mismatch"
+        assert evaluated["amount"] is None
+
+        enqueue_refund_ticket(admin, order, "I request a full refund for my linked order")
+        outcome = complete_refund(admin, refund_claim(admin))
+        assert outcome["status"] == "escalated"
+        assert outcome["refund_decision_id"] is None
+        assert admin.execute(
+            "select count(*) from shoppilot_ticket.refund_decisions where order_id=%s", (order,),
+        ).fetchone()[0] == 0
+
+        # Settled INR amounts are also blocked by the USD-only order_facts constraint (conflicting=true).
+        admin.execute("select shoppilot_ticket.append_order_facts(%s,%s)", (order, Jsonb({
+            "origin": "synthetic", "revision": 2, "source_ref": "inr-order-r2",
+            "policy_id": str(policy), "purchased_at": (now - timedelta(days=3)).isoformat(),
+            "delivered_at": (now - timedelta(days=1)).isoformat(), "delivery_source": "synthetic",
+            "delivery_event_ref": "carrier-inr", "item_count": 1, "item_digest": "\\x" + identity["digest"],
+            "any_final_sale": False, "condition_ok": True, "packaging_ok": True, "inspection_ref": "inspection-inr",
+            "prior_return_count": 0, "return_history_ref": "return-inr", "currency": "INR",
+            "payment_state": "settled", "payment_ref": "charge-inr", "settled_amount": "790.00",
+            "gross_merchandise": "790.00", "discount": "0", "tax": "0", "shipping": "0",
+            "completed_external_refunds": "0", "external_reservations": "0",
+            "ledger_complete_at": now.isoformat(), "ledger_ref": "ledger-inr",
+        })))
+        conflicted = admin.execute(
+            "select shoppilot_ticket.evaluate_return_refund(%s,clock_timestamp())", (order,),
+        ).fetchone()[0]
+        assert conflicted["eligibility"] == "undetermined"
+        assert conflicted["reason"] == "conflicting_facts"
+        assert conflicted["amount"] is None
+
+
+def test_inr_order_with_usd_facts_and_usd_policy_is_rejected(queue_db):
+    admin, _ = queue_db
+    with admin.transaction(force_rollback=True):
+        now = admin.execute("select clock_timestamp()").fetchone()[0]
+        admin.execute(
+            "select shoppilot_ticket.enable_synthetic(%s,'Approved USD fixture')",
+            (os.environ["TEST_STACK_ID"],),
+        )
+        policy = admin.execute("select shoppilot_ticket.publish_policy(%s)", (Jsonb({
+            "origin": "synthetic", "version": 1, "currency": "USD", "timezone_name": "UTC",
+            "effective_from": (now - timedelta(days=15)).isoformat(),
+            "effective_until": (now + timedelta(days=15)).isoformat(),
+            "window_days": 30, "eligible_status": "delivered", "scope": "whole_order",
+            "exclude_final_sale": True, "require_condition": True, "require_packaging": True,
+            "include_tax": True, "include_shipping": False, "auto_approval_limit": "50.00",
+            "approval_ref": "phase-12-synthetic-demo", "approval_digest": "\\x" + "ab" * 32,
+        }),)).fetchone()[0]
+        product = admin.execute(
+            "insert into public.products(sku,name,price,currency) "
+            "values('P19-INR-USD-FACTS','INR Shirt',199.90,'INR') returning id"
+        ).fetchone()[0]
+        order = admin.execute(
+            "insert into public.orders(customer_id,status,total,currency) "
+            "values(%s,'delivered',199.90,'INR') returning id",
+            (CUSTOMER_ID,),
+        ).fetchone()[0]
+        admin.execute(
+            "insert into public.order_items(order_id,product_id,quantity,price) values(%s,%s,1,199.90)",
+            (order, product),
+        )
+        identity = admin.execute("select shoppilot_ticket.order_items_identity(%s)", (order,)).fetchone()[0]
+        # Otherwise valid USD facts and USD policy attached to an authoritative INR order.
+        admin.execute("select shoppilot_ticket.append_order_facts(%s,%s)", (order, Jsonb({
+            "origin": "synthetic", "revision": 1, "source_ref": "inr-order-usd-facts-r1",
+            "policy_id": str(policy), "purchased_at": (now - timedelta(days=3)).isoformat(),
+            "delivered_at": (now - timedelta(days=1)).isoformat(), "delivery_source": "synthetic",
+            "delivery_event_ref": "carrier-inr-usd", "item_count": 1, "item_digest": "\\x" + identity["digest"],
+            "any_final_sale": False, "condition_ok": True, "packaging_ok": True, "inspection_ref": "inspection-inr-usd",
+            "prior_return_count": 0, "return_history_ref": "return-inr-usd", "currency": "USD",
+            "payment_state": "settled", "payment_ref": "charge-inr-usd", "settled_amount": "25.00",
+            "gross_merchandise": "25.00", "discount": "0", "tax": "0", "shipping": "0",
+            "completed_external_refunds": "0", "external_reservations": "0",
+            "ledger_complete_at": now.isoformat(), "ledger_ref": "ledger-inr-usd",
+        })))
+
+        evaluated = admin.execute(
+            "select shoppilot_ticket.evaluate_return_refund(%s,clock_timestamp())", (order,),
+        ).fetchone()[0]
+        assert evaluated["eligibility"] == "undetermined"
+        assert evaluated["reason"] == "policy_scope_mismatch"
+        assert evaluated["amount"] is None
+
+        enqueue_refund_ticket(admin, order, "I request a full refund for my linked order")
+        outcome = complete_refund(admin, refund_claim(admin))
+        assert outcome["status"] == "escalated"
+        assert outcome["refund_decision_id"] is None
+        assert admin.execute(
+            "select count(*) from shoppilot_ticket.refund_decisions where order_id=%s", (order,),
+        ).fetchone()[0] == 0
+
+        # Missing financial currency metadata on a USD order is also rejected for refund calculation.
+        usd_order = admin.execute(
+            "insert into public.orders(customer_id,status,total,currency) "
+            "values(%s,'delivered',25.00,'USD') returning id",
+            (CUSTOMER_ID,),
+        ).fetchone()[0]
+        admin.execute(
+            "insert into public.order_items(order_id,product_id,quantity,price) values(%s,%s,1,25.00)",
+            (usd_order, product),
+        )
+        usd_identity = admin.execute("select shoppilot_ticket.order_items_identity(%s)", (usd_order,)).fetchone()[0]
+        admin.execute("select shoppilot_ticket.append_order_facts(%s,%s)", (usd_order, Jsonb({
+            "origin": "synthetic", "revision": 1, "source_ref": "usd-order-null-currency-r1",
+            "policy_id": str(policy), "purchased_at": (now - timedelta(days=3)).isoformat(),
+            "delivered_at": (now - timedelta(days=1)).isoformat(), "delivery_source": "synthetic",
+            "delivery_event_ref": "carrier-usd-null", "item_count": 1, "item_digest": "\\x" + usd_identity["digest"],
+            "any_final_sale": False, "condition_ok": True, "packaging_ok": True, "inspection_ref": "inspection-usd-null",
+            "prior_return_count": 0, "return_history_ref": "return-usd-null",
+        })))
+        missing_currency_eval = admin.execute(
+            "select shoppilot_ticket.evaluate_return_refund(%s,clock_timestamp())", (usd_order,),
+        ).fetchone()[0]
+        assert missing_currency_eval["finance_reason"] == "unknown_financial_basis"
+        assert missing_currency_eval["amount"] is None

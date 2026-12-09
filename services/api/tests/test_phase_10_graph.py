@@ -233,11 +233,14 @@ def test_compiled_routes_run_one_closed_handler(compiled, monkeypatch, question,
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("question", [
-    "What does this cost?", "Are black jackets in stock?", "Is SKU 456 available?",
-    "Which shoes are better, A or B?", "How do I clean shoes, and what's the price?",
+@pytest.mark.parametrize(("question", "template", "classifications"), [
+    ("What does this cost?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 0),
+    ("Are black jackets in stock?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
+    ("Is SKU 456 available?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
+    ("Which shoes are better, A or B?", chat_graph.ReplyTemplate.PRODUCT, 1),
+    ("How do I clean shoes, and what's the price?", chat_graph.ReplyTemplate.PRODUCT_TARGET, 1),
 ])
-def test_wrong_general_product_classification_cannot_reach_rag(compiled, monkeypatch, question):
+def test_wrong_general_product_classification_cannot_reach_rag(compiled, monkeypatch, question, template, classifications):
     run, _, _ = compiled
 
     async def forbidden(*args, **kwargs):
@@ -245,9 +248,9 @@ def test_wrong_general_product_classification_cannot_reach_rag(compiled, monkeyp
 
     monkeypatch.setattr(chat_graph, "_answer_with_secured_rag", forbidden)
     execution, provider, answer = asyncio.run(run(question, '{"intent":"product","product_scope":"general_information"}'))
-    assert execution.response is chat_graph.ReplyTemplate.PRODUCT
+    assert execution.response is template
     assert answer.citations == ()
-    assert len(provider.calls) == 1
+    assert len(provider.calls) == classifications
 
 
 @pytest.mark.parametrize(("question", "decision"), [

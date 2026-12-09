@@ -88,8 +88,12 @@ export function parseMessage(value: unknown): ChatMessage | null {
   if (
     !isRecord(value) ||
     typeof value.id !== "string" ||
+    !value.id ||
     (value.role !== "user" && value.role !== "assistant") ||
-    typeof value.content !== "string"
+    typeof value.content !== "string" ||
+    typeof value.created_at !== "string" ||
+    (value.client_message_id !== null && typeof value.client_message_id !== "string") ||
+    (value.reply_to_message_id !== null && typeof value.reply_to_message_id !== "string")
   ) {
     return null;
   }
@@ -104,17 +108,10 @@ export function parseMessage(value: unknown): ChatMessage | null {
     role: value.role,
     content: value.content,
     citations: parseCitations(value.citations),
-    created_at:
-      typeof value.created_at === "string" ? value.created_at : "",
+    created_at: value.created_at,
     feedback_rating: rating,
-    client_message_id:
-      typeof value.client_message_id === "string"
-        ? value.client_message_id
-        : null,
-    reply_to_message_id:
-      typeof value.reply_to_message_id === "string"
-        ? value.reply_to_message_id
-        : null,
+    client_message_id: value.client_message_id,
+    reply_to_message_id: value.reply_to_message_id,
   };
 }
 
@@ -212,7 +209,8 @@ export type ChatStatus =
   | "streaming"
   | "done"
   | "error"
-  | "interrupted";
+  | "interrupted"
+  | "cancelled";
 
 export type ChatState = {
   activeRequestId: string | null;
@@ -220,6 +218,9 @@ export type ChatState = {
   messages: ChatMessage[];
   status: ChatStatus;
   error: string | null;
+  errorCode: string | null;
+  errorRetryable: boolean;
+  failedClientMessageId: string | null;
   terminal: boolean;
 };
 
@@ -229,8 +230,28 @@ export const initialChatState: ChatState = {
   messages: [],
   status: "idle",
   error: null,
+  errorCode: null,
+  errorRetryable: false,
+  failedClientMessageId: null,
   terminal: false,
 };
+
+const RETRYABLE_SSE_CODES = new Set([
+  "generation_timeout",
+  "generation_unavailable",
+  "provider_capacity",
+  "database_unavailable",
+  "persistence_failed",
+  "internal_error",
+]);
+
+export function isRetryableSseCode(code: string): boolean {
+  return RETRYABLE_SSE_CODES.has(code);
+}
+
+export function isRetryableHttpStatus(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
 
 export type ChatAction =
   | {
@@ -241,7 +262,22 @@ export type ChatAction =
     }
   | { type: "event"; requestId: string; event: ChatEvent }
   | { type: "eof"; requestId: string }
-  | { type: "fail"; requestId: string; message: string }
+  | {
+      type: "fail";
+      requestId: string;
+      message: string;
+      code?: string;
+      retryable?: boolean;
+    }
+  | { type: "cancel"; requestId: string; message?: string }
+  | {
+      type: "reconcile";
+      requestId: string | null;
+      conversationId: string;
+      clientMessageId: string | null;
+      userMessageId: string;
+      assistantMessageId: string;
+    }
   | {
       type: "history";
       conversationId: string;
@@ -254,6 +290,73 @@ export type ChatAction =
       rating: FeedbackRating;
     }
   | { type: "reset" };
+
+export type ReconcileResult = "reconciled" | "retry" | "aborted";
+
+export async function reconcileInterruptedSend(options: {
+  token: string;
+  conversationId: string;
+  requestId: string | null;
+  clientMessageId: string | null;
+  userMessageId: string;
+  shouldReconcile: boolean;
+  pageSize: number;
+  fetchMessages: (
+    token: string,
+    conversationId: string,
+    query: { limit: number; offset: number },
+  ) => Promise<{ items: ChatMessage[] }>;
+  isCurrent: () => boolean;
+  dispatch: (action: ChatAction) => void;
+}): Promise<ReconcileResult> {
+  if (!options.shouldReconcile) {
+    return "retry";
+  }
+
+  try {
+    const latest = await options.fetchMessages(options.token, options.conversationId, {
+      limit: options.pageSize,
+      offset: 0,
+    });
+    if (!options.isCurrent()) {
+      return "aborted";
+    }
+    options.dispatch({
+      type: "history",
+      conversationId: options.conversationId,
+      messages: latest.items,
+      append: false,
+    });
+    const persistedUser = latest.items.find(
+      (m) =>
+        m.role === "user" &&
+        !m.optimistic &&
+        (m.id === options.userMessageId ||
+          (options.clientMessageId !== null &&
+            m.client_message_id === options.clientMessageId)),
+    );
+    const persistedReply = persistedUser
+      ? latest.items.find(
+          (m) => m.role === "assistant" && m.reply_to_message_id === persistedUser.id,
+        )
+      : undefined;
+    if (persistedUser && persistedReply) {
+      options.dispatch({
+        type: "reconcile",
+        requestId: options.requestId,
+        conversationId: options.conversationId,
+        clientMessageId: persistedUser.client_message_id ?? options.clientMessageId,
+        userMessageId: persistedUser.id,
+        assistantMessageId: persistedReply.id,
+      });
+      return "reconciled";
+    }
+  } catch {
+    // Proceed to idempotent retry with the same client_message_id if reconciliation fails.
+  }
+
+  return "retry";
+}
 
 function upsertMessage(
   messages: ChatMessage[],
@@ -335,7 +438,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       // At most one *active* logical send. A second start while a
       // request is live is ignored, never merged; a request that has
       // already reached a terminal state no longer blocks a new one.
-      if (state.activeRequestId !== null && !state.terminal) {
+      if (
+        (state.activeRequestId !== null && !state.terminal) ||
+        (state.conversationId !== null && state.conversationId !== action.conversationId)
+      ) {
         return state;
       }
 
@@ -345,6 +451,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         messages: upsertMessage(state.messages, action.optimistic),
         status: "sending",
         error: null,
+        errorCode: null,
+        errorRetryable: false,
+        failedClientMessageId: null,
         terminal: false,
       };
     }
@@ -362,10 +471,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
 
       switch (event.type) {
         case "conversation":
-          return {
-            ...state,
-            conversationId: event.conversation.id,
-          };
+          return state;
 
         case "user_message":
         case "assistant_message":
@@ -384,15 +490,23 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
             status: "done",
             terminal: true,
             error: null,
+            errorCode: null,
+            errorRetryable: false,
+            failedClientMessageId: null,
           };
 
-        case "error":
+        case "error": {
+          const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
           return {
             ...state,
             status: "error",
             terminal: true,
             error: event.message,
+            errorCode: event.code,
+            errorRetryable: isRetryableSseCode(event.code),
+            failedClientMessageId: lastUser?.client_message_id ?? null,
           };
+        }
       }
 
       return state;
@@ -406,12 +520,16 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         return state;
       }
 
+      const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
       return {
         ...state,
         status: "interrupted",
         terminal: true,
         error:
-          "The connection ended before the answer completed. Reload to see the saved history.",
+          "The connection ended before the answer completed. Retry the last message to recover a saved answer, or reload to see saved history.",
+        errorCode: "eof",
+        errorRetryable: true,
+        failedClientMessageId: lastUser?.client_message_id ?? null,
       };
     }
 
@@ -423,15 +541,92 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         return state;
       }
 
+      const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
       return {
         ...state,
         status: "error",
         terminal: true,
         error: action.message,
+        errorCode: action.code ?? "request_failed",
+        errorRetryable: action.retryable ?? true,
+        failedClientMessageId: lastUser?.client_message_id ?? null,
+      };
+    }
+
+    case "cancel": {
+      if (
+        state.activeRequestId !== action.requestId ||
+        state.terminal
+      ) {
+        return state;
+      }
+
+      const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
+      return {
+        ...state,
+        status: "cancelled",
+        terminal: true,
+        error: action.message ?? "Request cancelled.",
+        errorCode: "cancelled",
+        errorRetryable: true,
+        failedClientMessageId: lastUser?.client_message_id ?? null,
+      };
+    }
+
+    case "reconcile": {
+      if (state.conversationId !== action.conversationId) {
+        return state;
+      }
+      if (state.activeRequestId !== null && state.activeRequestId !== action.requestId) {
+        return state;
+      }
+      if (
+        state.status !== "interrupted" &&
+        state.status !== "error" &&
+        state.status !== "cancelled" &&
+        !(state.status === "idle" && state.activeRequestId === null)
+      ) {
+        return state;
+      }
+      if (
+        state.failedClientMessageId !== null &&
+        action.clientMessageId !== state.failedClientMessageId
+      ) {
+        return state;
+      }
+      const persistedUser = state.messages.find(
+        (m) =>
+          m.role === "user" &&
+          !m.optimistic &&
+          m.id === action.userMessageId &&
+          (action.clientMessageId === null || m.client_message_id === action.clientMessageId),
+      );
+      const persistedReply = persistedUser
+        ? state.messages.find(
+            (m) =>
+              m.role === "assistant" &&
+              m.id === action.assistantMessageId &&
+              m.reply_to_message_id === persistedUser.id,
+          )
+        : undefined;
+      if (!persistedUser || !persistedReply) {
+        return state;
+      }
+      return {
+        ...state,
+        status: "done",
+        terminal: true,
+        error: null,
+        errorCode: null,
+        errorRetryable: false,
+        failedClientMessageId: null,
       };
     }
 
     case "history":
+      if (state.conversationId !== null && state.conversationId !== action.conversationId) {
+        return state;
+      }
       return {
         ...state,
         conversationId: action.conversationId,
@@ -560,11 +755,20 @@ export async function setFeedback(
   fetchImpl: FetchLike = fetch,
 ): Promise<{ message_id: string; rating: FeedbackRating }> {
   return requestJson(
-    `/messages/${messageId}/feedback`,
+    `/messages/${encodeURIComponent(messageId)}/feedback`,
     token,
     { method: "POST", body: JSON.stringify({ rating }) },
     fetchImpl,
   );
+}
+
+export const DEFAULT_CHAT_TIMEOUT_MS = 90_000;
+
+export class ChatTimeoutError extends Error {
+  constructor(message = "The request exceeded its time limit") {
+    super(message);
+    this.name = "ChatTimeoutError";
+  }
 }
 
 export type StreamChatOptions = {
@@ -572,33 +776,59 @@ export type StreamChatOptions = {
   conversationId: string;
   clientMessageId: string;
   message: string;
+  productId?: string | null;
   signal?: AbortSignal;
+  timeoutMs?: number;
   fetchImpl?: FetchLike;
 };
 
 /**
- * POST one chat send and yield typed events until the stream ends.
- *
- * The caller owns the request identity; this generator only transports
- * frames. It never decides success: an EOF without a terminal event is
- * reported by the reducer as interrupted.
+ * Yield only frames bound to this POST. The user and assistant frames
+ * carry no conversation ID, so bind them through the ordered commit chain.
  */
 export async function* streamChat(
   options: StreamChatOptions,
 ): AsyncGenerator<ChatEvent> {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const response = await fetchImpl(
-    `${CHAT_API_URL}/conversations/${options.conversationId}/messages`,
-    {
-      method: "POST",
-      headers: authHeaders(options.token),
-      body: JSON.stringify({
-        client_message_id: options.clientMessageId,
-        message: options.message,
-      }),
-      cache: "no-store",
-      signal: options.signal,
-    },
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS;
+  const deadlineAt = timeoutMs > 0 ? Date.now() + timeoutMs : null;
+
+  const withTimeout = async <T>(promise: Promise<T>): Promise<T> => {
+    if (deadlineAt === null) {
+      return promise;
+    }
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      throw new ChatTimeoutError();
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new ChatTimeoutError()), remaining);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  };
+
+  const response = await withTimeout(
+    fetchImpl(
+      `${CHAT_API_URL}/conversations/${options.conversationId}/messages`,
+      {
+        method: "POST",
+        headers: authHeaders(options.token),
+        body: JSON.stringify({
+          client_message_id: options.clientMessageId,
+          message: options.message,
+          ...(options.productId ? { product_id: options.productId } : {}),
+        }),
+        cache: "no-store",
+        signal: options.signal,
+      },
+    ),
   );
 
   if (!response.ok) {
@@ -611,10 +841,14 @@ export async function* streamChat(
 
   const reader = response.body.getReader();
   const parser = new SseParser();
+  let conversationSeen = false;
+  let userId: string | null = null;
+  let assistantId: string | null = null;
+  let statusSeen = false;
 
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await withTimeout(reader.read());
 
       if (done) {
         break;
@@ -626,10 +860,47 @@ export async function* streamChat(
 
       for (const raw of parser.push(value)) {
         const event = parseChatEvent(raw);
+        if (event === null) continue;
 
-        if (event !== null) {
-          yield event;
+        switch (event.type) {
+          case "conversation":
+            if (conversationSeen || event.conversation.id !== options.conversationId) continue;
+            conversationSeen = true;
+            break;
+          case "user_message":
+            if (
+              !conversationSeen || userId !== null ||
+              event.message.client_message_id !== options.clientMessageId ||
+              event.message.content !== options.message ||
+              event.message.reply_to_message_id !== null
+            ) continue;
+            userId = event.message.id;
+            break;
+          case "status":
+            if (userId === null || assistantId !== null || statusSeen) continue;
+            statusSeen = true;
+            break;
+          case "assistant_message":
+            if (
+              userId === null || assistantId !== null || event.message.id === userId ||
+              event.message.client_message_id !== null ||
+              event.message.reply_to_message_id !== userId
+            ) continue;
+            assistantId = event.message.id;
+            break;
+          case "done":
+            if (
+              assistantId === null ||
+              event.conversation_id !== options.conversationId ||
+              event.user_message_id !== userId ||
+              event.assistant_message_id !== assistantId
+            ) continue;
+            break;
+          case "error":
+            break;
         }
+        yield event;
+        if (event.type === "done" || event.type === "error") return;
       }
     }
 

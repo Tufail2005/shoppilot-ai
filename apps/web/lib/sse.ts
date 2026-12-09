@@ -23,22 +23,43 @@ export class SseProtocolError extends Error {
 export const MAX_SSE_BUFFER_BYTES = 256 * 1024;
 
 export class SseParser {
-  private readonly decoder = new TextDecoder("utf-8", { fatal: false });
-  private readonly maxBuffer: number;
-  private buffer = "";
+  private readonly decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  private line: number[] = [];
+  private frameBytes = 0;
+  private afterCR = false;
+  private firstLine = true;
   private eventName = "";
   private dataLines: string[] = [];
 
-  constructor(maxBuffer = MAX_SSE_BUFFER_BYTES) {
-    this.maxBuffer = maxBuffer;
-  }
+  constructor(private readonly maxBuffer = MAX_SSE_BUFFER_BYTES) {}
 
-  /** Feed one raw chunk; returns every event completed by it. */
-  push(chunk: Uint8Array): SseEvent[] {
-    this.buffer += this.decoder.decode(chunk, { stream: true });
-    this.assertBounded();
+  /** Yield complete frames before inspecting any following bytes. */
+  *push(chunk: Uint8Array): IterableIterator<SseEvent> {
+    for (const byte of chunk) {
+      if (this.afterCR) {
+        this.afterCR = false;
+        if (byte === 10) {
+          // Charge the LF of a CRLF unless it was the blank separator.
+          if (this.frameBytes !== 0) this.countByte();
+          continue;
+        }
+      }
 
-    return this.drainLines();
+      if (byte !== 10 && byte !== 13) {
+        this.countByte();
+        this.line.push(byte);
+        continue;
+      }
+
+      if (this.line.length !== 0) this.countByte();
+      let line = this.decoder.decode(Uint8Array.from(this.line));
+      if (this.firstLine) line = line.replace(/^\uFEFF/, "");
+      this.firstLine = false;
+      this.line = [];
+      this.afterCR = byte === 13;
+      const event = this.consumeLine(line);
+      if (event !== null) yield event;
+    }
   }
 
   /**
@@ -47,62 +68,19 @@ export class SseParser {
    * successful one.
    */
   end(): SseEvent[] {
-    this.buffer = "";
+    this.line = [];
+    this.frameBytes = 0;
+    this.afterCR = false;
+    this.firstLine = true;
     this.eventName = "";
     this.dataLines = [];
     return [];
   }
 
-  private assertBounded(): void {
-    if (this.buffer.length > this.maxBuffer) {
+  private countByte(): void {
+    if (++this.frameBytes > this.maxBuffer) {
       throw new SseProtocolError("SSE frame exceeded the size limit");
     }
-  }
-
-  private drainLines(): SseEvent[] {
-    const events: SseEvent[] = [];
-
-    while (true) {
-      const lineEnd = this.findLineEnd();
-      if (lineEnd === null) {
-        break;
-      }
-
-      const { index, length } = lineEnd;
-      const line = this.buffer.slice(0, index);
-      this.buffer = this.buffer.slice(index + length);
-
-      const event = this.consumeLine(line);
-      if (event !== null) {
-        events.push(event);
-      }
-    }
-
-    return events;
-  }
-
-  /**
-   * SSE accepts CRLF, LF and lone CR. A CR always ends its line; if the
-   * following byte is the LF half of a split CRLF it is consumed too, so
-   * a CRLF split across chunks can never leak an extra blank line.
-   */
-  private findLineEnd(): { index: number; length: number } | null {
-    for (let index = 0; index < this.buffer.length; index += 1) {
-      const char = this.buffer[index];
-
-      if (char === "\n") {
-        return { index, length: 1 };
-      }
-
-      if (char === "\r") {
-        return {
-          index,
-          length: this.buffer[index + 1] === "\n" ? 2 : 1,
-        };
-      }
-    }
-
-    return null;
   }
 
   private consumeLine(line: string): SseEvent | null {
@@ -137,6 +115,7 @@ export class SseParser {
 
     this.eventName = "";
     this.dataLines = [];
+    this.frameBytes = 0;
 
     if (dataLines.length === 0) {
       return null;

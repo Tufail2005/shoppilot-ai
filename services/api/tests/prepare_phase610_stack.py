@@ -15,6 +15,18 @@ LEGACY_USERS = (
     ("d7cc6c41-6dee-4ae0-a9a1-e1997c2ac6fe", "bob@gmail.com", "Bob Smith"),
 )
 CLAIM_COLUMNS = ("ingestion_attempt", "ingestion_expires_at")
+PHASE18_LABELS = "shoppilot_ticket.admin_commerce_customer_labels(uuid,text,uuid[])"
+PHASE18_TABLES = {
+    "public": ("audit_logs", "conversations", "document_chunks", "documents", "escalations",
+               "feedback", "messages", "order_items", "orders", "products", "profiles", "tickets",
+               "ticket_messages", "tool_runs"),
+    "shoppilot_checkpoint": ("checkpoint_blobs", "checkpoint_migrations", "checkpoint_writes",
+                             "checkpoints", "threads"),
+    "shoppilot_guardrail": ("concurrency_policy", "provider_budget", "provider_permits",
+                           "queue_policy", "request_leases", "request_policy", "request_windows"),
+    "shoppilot_ticket": ("escalation_decisions", "jobs", "knowledge_answers", "order_facts",
+                         "refund_decisions", "return_policies", "synthetic_activation", "ticket_operations"),
+}
 
 
 def privilege_snapshot(conn):
@@ -318,7 +330,7 @@ def prepare_legacy_users(conn, stack_id):
             )
 
 
-def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
+def check_clean_database(conn, *, audit_count=len(LEGACY_USERS), expected_public_tables=14):
     with conn.transaction():
         conn.execute("SET TRANSACTION READ ONLY")
         counts = conn.execute(
@@ -341,7 +353,7 @@ def check_clean_database(conn, *, audit_count=len(LEGACY_USERS)):
             "WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p')"
         ).fetchone()
         print(f"Disposable documents/chunks/objects/audit rows/orphans/conversations/messages/feedback: {counts}. RLS: {rls}.")
-        if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (14, 14):
+        if counts != (0, 0, 0, audit_count, 0, 0, 0, 0) or rls != (expected_public_tables, expected_public_tables):
             raise SystemExit("Disposable database has fixture residue or unexpected RLS state.")
         if conn.execute("select to_regnamespace('shoppilot_ticket')").fetchone()[0]:
             private_tables = [
@@ -839,7 +851,7 @@ def phase13_decisions_upgrade(conn, stage, path, *, retain_reservation=False):
             if conversation:
                 conn.execute("delete from public.conversations where id=%s", (conversation,))
         if retain_reservation:
-            print("Verified the 24-to-25 upgrade; retained the synthetic historical reservation for Phase 16.")
+            print("Verified the 24-to-25 upgrade; retained the synthetic historical reservation for the rehearsal.")
             return
         conn.execute("delete from shoppilot_ticket.refund_decisions where id=%s", (decision,))
         conn.execute("delete from public.ticket_messages where id=%s", (message,))
@@ -1109,6 +1121,151 @@ def phase16_workspaces_upgrade(conn, path):
           "workspace projections and account-state probe have API-only runtime EXECUTE.")
 
 
+def check_phase18_catalog(conn, *, version_count=31, include_cart=False):
+    migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
+    expected_tables = {
+        schema: (names + ("cart_items",) if schema == "public" and include_cart else names)
+        for schema, names in PHASE18_TABLES.items()
+    }
+    if include_cart:
+        expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql"))
+        versions = conn.execute("select version from supabase_migrations.schema_migrations order by version").fetchall()
+        assert len(expected) == 34 and versions == [(version,) for version in expected]
+        expected_table_count = 35
+    else:
+        expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql")
+                          if path.name[:14] <= "20261206120000")
+        versions = conn.execute("select version from supabase_migrations.schema_migrations order by version").fetchall()
+        assert len(expected) == 31 and versions == [(version,) for version in expected[:version_count]]
+        expected_table_count = 34
+    tables = conn.execute(
+        "select nspname,relname,relrowsecurity from pg_class join pg_namespace on pg_namespace.oid=relnamespace "
+        "where nspname = any(%s) and relkind in ('r','p') order by 1,2", ([*expected_tables, "private"],),
+    ).fetchall()
+    assert tables == sorted((schema, table, True) for schema, names in expected_tables.items() for table in names)
+    assert len(tables) == expected_table_count
+    routines = conn.execute(
+        """
+        select p.oid = to_regprocedure(%s), p.prosecdef,p.provolatile,p.proconfig,pg_get_userbyid(p.proowner),
+               array(select format('%%s:%%s:%%s:%%s', a.grantor::regrole, a.grantee::regrole,
+                                   a.privilege_type, a.is_grantable)
+                     from aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a order by 1),
+               array(select rolname from pg_roles
+                     where not rolsuper and rolname <> 'postgres' and has_function_privilege(oid,p.oid,'EXECUTE')
+                     order by rolname)
+        from pg_proc p where p.pronamespace = 'shoppilot_ticket'::regnamespace
+          and p.proname = 'admin_commerce_customer_labels'
+        """, (PHASE18_LABELS,),
+    ).fetchall()
+    assert routines == ([] if version_count == 30 else [
+        (True, True, "s", ['search_path=""'], "postgres",
+         ["postgres:postgres:EXECUTE:f", "postgres:shoppilot_api:EXECUTE:f"], ["shoppilot_api"]),
+    ]), routines
+    assert not conn.execute(
+        "select has_column_privilege('shoppilot_api','public.profiles','full_name','SELECT')"
+    ).fetchone()[0]
+
+
+def phase18_catalog_snapshot(conn, *, exclude_labels=False):
+    schemas = [*PHASE18_TABLES, "private"]
+    return {
+        name: [row[0] for row in conn.execute(query, params)]
+        for name, query, params in (
+            ("relations", "select to_jsonb(q)::text from (select nspname,relname,relkind,relowner,relacl,"
+             "relrowsecurity,relforcerowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace "
+             "where nspname=any(%s)) q order by 1", (schemas,)),
+            ("columns", "select to_jsonb(q)::text from (select nspname,relname,attname,attacl "
+             "from pg_attribute a join pg_class c on a.attrelid=c.oid "
+             "join pg_namespace n on n.oid=c.relnamespace where nspname=any(%s) and attacl is not null) q order by 1",
+             (schemas,)),
+            ("schemas", "select to_jsonb(n)::text from pg_namespace n where nspname=any(%s) order by 1", (schemas,)),
+            ("policies", "select to_jsonb(p)::text from pg_policies p where schemaname=any(%s) order by 1", (schemas,)),
+            ("functions", "select to_jsonb(q)::text from (select p.oid::regprocedure::text as signature,proowner,proacl,"
+             "pg_get_functiondef(p.oid) as definition from pg_proc p join pg_namespace n on n.oid=p.pronamespace "
+             "where nspname=any(%s) and p.prokind in ('f','p','w') "
+             "and (not %s or p.oid is distinct from to_regprocedure(%s))) q order by 1",
+             (schemas, exclude_labels, PHASE18_LABELS)),
+            ("defaults", "select to_jsonb(a)::text from pg_default_acl a order by 1", ()),
+            ("roles", "select to_jsonb(r)::text from pg_roles r order by 1", ()),
+            ("memberships", "select to_jsonb(m)::text from pg_auth_members m order by 1", ()),
+        )
+    }
+
+
+def phase18_records(conn, *, rollback=False):
+    def records(schema, table):
+        rows = [row[0] for row in conn.execute(
+            sql.SQL("select to_jsonb(t)::text from {} t order by 1").format(sql.Identifier(schema, table))
+        )]
+        if rollback and (schema, table) == ("public", "tool_runs"):
+            # Replaying an idempotent create is recorded for observability; it changes no business record.
+            rows = [row for row in rows if json.loads(row)["result"].get("outcome") != "replayed"]
+        return rows
+
+    return {
+        f"{schema}.{table}": records(schema, table)
+        for schema, names in (PHASE18_TABLES | {"storage": ("buckets", "objects")}).items() for table in names
+        # Request admission legitimately charges replay/denial attempts without changing business records.
+        if not (rollback and schema == "shoppilot_guardrail" and table == "request_windows")
+    }
+
+
+def phase18_upgrade(conn, stage, path):
+    before = stage == "before-phase18"
+    check_phase18_catalog(conn, version_count=30 if before else 31)
+    actor = "4447a78a-8b83-4982-8e1e-18f894115645"
+    with conn.transaction():
+        if before:
+            conversation = conn.execute(
+                "select id from public.conversations where title='Upgrade checkpoint'"
+            ).fetchone()[0]
+            question = conn.execute(
+                "insert into public.messages(conversation_id,role,content,client_message_id) "
+                "values (%s,'user','Historical commerce question',gen_random_uuid()) returning id",
+                (conversation,),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into public.messages(conversation_id,role,content,reply_to_message_id) "
+                "values (%s,'assistant','Historical commerce answer',%s)", (conversation, question),
+            )
+            escalation, fingerprint = conn.execute(
+                "select id,shoppilot_ticket.escalation_review_facts(id)->>'fingerprint' "
+                "from public.escalations"
+            ).fetchone()
+            receipt = conn.execute(
+                "select shoppilot_ticket.decide_escalation(%s,%s,'reject',%s,gen_random_uuid(),'Migration fixture')",
+                (actor, escalation, fingerprint),
+            ).fetchone()[0]
+            assert receipt["outcome"] == "rejected"
+
+        state = {"records": phase18_records(conn), "catalog": phase18_catalog_snapshot(conn, exclude_labels=True)}
+        if before:
+            for table in ("public.order_items", "public.messages", "public.audit_logs", "public.ticket_messages",
+                          "shoppilot_ticket.jobs", "shoppilot_ticket.ticket_operations",
+                          "shoppilot_ticket.escalation_decisions", "shoppilot_ticket.refund_decisions",
+                          "shoppilot_checkpoint.checkpoints", "shoppilot_guardrail.provider_permits"):
+                assert state["records"][table], table
+            path.write_text(json.dumps(state), encoding="utf-8")
+            return
+        expected = json.loads(path.read_text(encoding="utf-8"))
+        for section, snapshot in state.items():
+            assert snapshot.keys() == expected[section].keys()
+            assert not [key for key, value in snapshot.items() if value != expected[section][key]], section
+        with connect(os.environ["TEST_DATABASE_URL"], connect_timeout=5) as api:
+            for resource, table in (("order", "orders"), ("ticket", "tickets")):
+                row = conn.execute(sql.SQL(
+                    "select t.id,t.customer_id,p.full_name from {} t join public.profiles p on p.id=t.customer_id "
+                    "where p.full_name is not null order by t.id limit 1"
+                ).format(sql.Identifier("public", table))).fetchone()
+                assert row is not None
+                assert api.execute(
+                    "select * from shoppilot_ticket.admin_commerce_customer_labels(%s,%s,%s)",
+                    (actor, resource, [row[0]]),
+                ).fetchall() == [row]
+    print("Populated 30-to-31 migration preserved authoritative rows and catalog boundaries; "
+          "exactly 34 application tables enforce RLS and only the approved label function was added.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
@@ -1119,6 +1276,7 @@ def main():
         "before-phase13", "after-phase13", "before-phase13-decisions", "after-phase13-decisions",
         "before-phase13-handoff", "after-phase13-handoff", "check-final-phase13",
         "before-phase16", "after-phase16", "after-phase16-workspaces",
+        "before-phase18", "after-phase18",
     ))
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--retain-reservation", action="store_true")
@@ -1160,7 +1318,9 @@ def main():
             check_phase11_schema(conn)
             check_phase13_schema(conn, decisions=True, handoff=True)
             check_final_phase13(conn, fresh_replay=True)
-            check_clean_database(conn, audit_count=0)
+            check_clean_database(conn, audit_count=0, expected_public_tables=15)
+            check_phase18_catalog(conn, include_cart=True)
+            print("Fresh Phase 18+ catalog: exact 35 application tables with RLS; commerce function ACL verified.")
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:
             parser.error("Disposable database marker does not match this stage.")
@@ -1186,6 +1346,8 @@ def main():
             phase16_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-phase16-workspaces":
             phase16_workspaces_upgrade(conn, args.snapshot)
+        elif args.stage in ("before-phase18", "after-phase18"):
+            phase18_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "
@@ -1200,7 +1362,9 @@ def main():
             )
             check_clean_database(conn)
         else:
-            check_clean_database(conn)
+            check_clean_database(conn, expected_public_tables=15)
+            check_phase18_catalog(conn, include_cart=True)
+            print("Phase 18+ catalog: exact 35 application tables with RLS; commerce function ACL verified.")
 
 
 if __name__ == "__main__":

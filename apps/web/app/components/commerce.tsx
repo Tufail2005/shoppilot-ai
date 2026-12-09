@@ -4,7 +4,7 @@ import { notFound, redirect } from "next/navigation";
 import { ApiError } from "@/lib/api";
 import { pageHref, statusLabel, type Page } from "@/lib/commerce";
 import { safeRedirect } from "@/lib/login-redirect";
-import { CustomerAccessNotice } from "./customer-page";
+import { CustomerAccessNotice } from "./customer-access-notice";
 
 const timestamp = new Intl.DateTimeFormat("en", {
   dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
@@ -38,7 +38,7 @@ export function Pagination({ page, path, param, filters }: {
   return (
     <nav aria-label="Pagination" className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line)] px-3 py-3 text-sm">
       {offset > 0 && (
-        <Link href={pageHref(path, Math.min(offset - limit, Math.floor((total - 1) / limit) * limit), param, filters)}
+        <Link href={pageHref(path, Math.max(0, Math.min(offset - limit, Math.floor((total - 1) / limit) * limit)), param, filters)}
           prefetch={false} className="sp-button">Previous</Link>
       )}
       <span>{items.length ? `${offset + 1}–${offset + items.length} of ${total}` : "No results on this page"}</span>

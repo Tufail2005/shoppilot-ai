@@ -1,13 +1,19 @@
 import { expect, test } from "@playwright/test";
 
 const sections = [
-  ["Product", "product"],
   ["How it works", "workflow"],
   ["Architecture", "architecture"],
 ] as const;
 
-test("catalog navigation lands on each restored home section", async ({ page }) => {
+test("catalog navigation lands on products and each restored home section", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto("/");
+  const productsLink = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: "Products", exact: true });
+  await expect(productsLink).toHaveAttribute("href", "/products");
+  await productsLink.click();
+  await expect(page).toHaveURL(/\/products$/);
+  await expect(page.getByRole("heading", { name: "Products", level: 1 })).toBeVisible();
+
   for (const [label, id] of sections) {
     await page.goto("/products");
     const link = page.getByRole("navigation", { name: "Main" }).getByRole("link", { name: label, exact: true });
@@ -49,9 +55,23 @@ for (const [width, height] of [[1440, 960], [390, 844]]) {
     await expect(page).toHaveURL(/\/login$/);
     await expect(page.getByRole("heading", { name: "Welcome back", level: 1 })).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign in" })).toBeEnabled();
-    await expect(page.getByRole("button", { name: "Forgot password?" })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
     await page.getByRole("link", { name: "Back to home" }).click();
     await expect(page).toHaveURL(/\/$/);
   });
 }
+
+test("public keyboard focus stays visible and reduced-motion visitors get a static landing page", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/");
+  await expect(page.getByRole("link", { name: "See how it works" })).toHaveCSS("transition-duration", "0s");
+  await expect(page.locator("footer .animate-ping")).toHaveCSS("animation-name", "none");
+  await page.goto("/login");
+  const email = page.getByLabel("Email");
+  await email.focus();
+  await page.keyboard.press("Tab");
+  const password = page.getByLabel("Password", { exact: true });
+  await expect(password).toBeFocused();
+  await expect(password).toHaveCSS("outline-style", "solid");
+  await expect(password).toHaveCSS("outline-width", "2px");
+});

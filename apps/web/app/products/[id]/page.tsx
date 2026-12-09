@@ -5,8 +5,11 @@ import { notFound } from "next/navigation";
 
 import { CatalogPage } from "@/app/components/products/catalog-page";
 import { ProductImage } from "@/app/components/products/product-image";
+import { ProductPurchaseControls } from "@/app/components/purchase/product-purchase-controls";
 import { ApiError, getProduct } from "@/lib/api";
+import { chatHref } from "@/lib/chat-location";
 import { uuidParam } from "@/lib/commerce";
+import { formatMoney } from "@/lib/currency";
 import { navigationAccount } from "@/lib/customer-session";
 import { getProductImage } from "@/lib/products/images";
 
@@ -40,14 +43,15 @@ export default async function ProductDetailPage({ params }: { params: Promise<{ 
             </header>
             {result.product.description && <p className="sp-muted whitespace-pre-line">{result.product.description}</p>}
             <dl className="flex flex-wrap gap-x-8 gap-y-2 border-t border-[var(--line)] pt-4">
-              <div><dt className="sp-muted text-sm">Price</dt><dd className="text-xl font-semibold">{result.product.price}</dd></div>
+              <div><dt className="sp-muted text-sm">Unit price</dt><dd className="text-xl font-semibold tabular-nums">{formatMoney(result.product.price, result.product.currency ?? "INR")}</dd></div>
               <div><dt className="sp-muted text-sm">Availability</dt><dd className="font-semibold">{result.product.stock > 0 ? `${result.product.stock} in stock` : "Out of stock"}</dd></div>
             </dl>
+            <ProductPurchaseControls product={result.product} me={me} />
             {me?.role !== "admin" && (
               <section aria-labelledby="product-help" className="space-y-3 rounded-lg bg-[var(--canvas)] p-4">
                 <h2 id="product-help" className="font-semibold">Questions before you buy?</h2>
                 <p className="sp-muted text-sm">Ask support chat about shipping or return policies. Mention SKU {result.product.sku} for context.</p>
-                <Link href="/chat" prefetch={false} className="sp-primary">
+                <Link href={chatHref(null, null, result.product.id)} prefetch={false} className="sp-primary">
                   <MessageSquare size={16} aria-hidden /> {me ? "Open support chat" : "Sign in to chat"}
                 </Link>
               </section>

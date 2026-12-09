@@ -5,7 +5,7 @@ import { MAX_SSE_BUFFER_BYTES, SseParser, SseProtocolError } from "./sse";
 const encoder = new TextEncoder();
 
 function feed(parser: SseParser, text: string) {
-  return parser.push(encoder.encode(text));
+  return [...parser.push(encoder.encode(text))];
 }
 
 describe("SseParser", () => {
@@ -31,10 +31,11 @@ describe("SseParser", () => {
   it("keeps a CRLF split across two chunks together", () => {
     const parser = new SseParser();
 
-    // The CR that ends the data line is split from its LF; the LF then
-    // forms the blank line and dispatches exactly one event.
+    // The split LF is not a blank line on its own.
     expect(feed(parser, 'event: done\r\ndata: {}\r')).toEqual([]);
-    expect(feed(parser, "\n\r\n")).toEqual([{ event: "done", data: "{}" }]);
+    expect(feed(parser, "\n")).toEqual([]);
+    expect(feed(parser, "\r")).toEqual([{ event: "done", data: "{}" }]);
+    expect(feed(parser, "\n")).toEqual([]);
   });
 
   it("splits a multi-byte code point across chunks", () => {
@@ -43,8 +44,8 @@ describe("SseParser", () => {
     // Split inside the two-byte é.
     const split = bytes.indexOf(0xc3) + 1;
 
-    expect(parser.push(bytes.slice(0, split))).toEqual([]);
-    expect(parser.push(bytes.slice(split))).toEqual([
+    expect([...parser.push(bytes.slice(0, split))]).toEqual([]);
+    expect([...parser.push(bytes.slice(split))]).toEqual([
       { event: "status", data: '{"x":"héllo 👋"}' },
     ]);
   });
@@ -105,6 +106,23 @@ describe("SseParser", () => {
     expect(() => feed(parser, "data: " + "a".repeat(64))).toThrow(
       SseProtocolError,
     );
+  });
+
+  it("bounds the whole raw frame across chunks, including split CRLF and multibyte data", () => {
+    const parser = new SseParser(17);
+    expect(feed(parser, "data: é\r")).toEqual([]);
+    expect(feed(parser, "\ndata: ")).toEqual([]);
+    expect(() => feed(parser, "é")).toThrow(SseProtocolError);
+  });
+
+  it("bounds non-data lines without counting bytes from other frames in the chunk", () => {
+    const parser = new SseParser(8);
+    expect(feed(parser, "data: a\n\ndata: b\n\n")).toEqual([
+      { event: "message", data: "a" },
+      { event: "message", data: "b" },
+    ]);
+    expect(feed(parser, ": a\n")).toEqual([]);
+    expect(() => feed(parser, "id: b\n")).toThrow(SseProtocolError);
   });
 
   it("discards an unterminated event at EOF", () => {
