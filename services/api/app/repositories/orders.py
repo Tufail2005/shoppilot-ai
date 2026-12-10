@@ -222,10 +222,11 @@ async def insert_order(
             status,
             total,
             currency,
+            expires_at,
             client_request_id,
             creation_fingerprint
         )
-        VALUES (%s, 'pending', %s, %s, %s, %s)
+        VALUES (%s, 'pending', %s, %s, pg_catalog.now() + interval '30 minutes', %s, %s)
         ON CONFLICT (customer_id, client_request_id)
         WHERE client_request_id IS NOT NULL
         DO NOTHING
@@ -254,3 +255,24 @@ async def insert_order_items(
             """,
             [order_id, product_id, quantity, price],
         )
+
+
+async def admin_advance_order_status(
+    cursor: AsyncCursor,
+    *,
+    actor_id: uuid.UUID,
+    order_id: uuid.UUID,
+    target_status: str,
+) -> dict:
+    await cursor.execute(
+        f"""
+        SELECT {_ORDER_COLUMNS}
+        FROM public.admin_advance_order_status(%s::uuid, %s::uuid, %s::public.order_status)
+        """,
+        (actor_id, order_id, target_status),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise RuntimeError("admin_advance_order_status returned no row")
+    column_names = [column.name for column in cursor.description]
+    return dict(zip(column_names, row, strict=True))

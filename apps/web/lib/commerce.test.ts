@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createTicket, getAdminOrder, getOrder, getTicket, listAdminOrders, listOrders, listTicketMessages, listTickets, orderFilters, pageHref, parseOffset, prepareTicketAttempt, ticketFilters, uuidParam, validateTicketFields } from "./commerce";
+import { advanceAdminOrderStatus, createTicket, getAdminOrder, getOrder, getTicket, listAdminOrders, listOrders, listTicketMessages, listTickets, nextFulfilmentAction, orderFilters, pageHref, parseOffset, prepareTicketAttempt, ticketFilters, uuidParam, validateTicketFields } from "./commerce";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -72,4 +72,27 @@ it("freezes the normalized fields and keeps the same retry key and JSON payload"
   });
   expect(validateTicketFields({ ...fields, subject: "  ab " })).toMatch(/3 to 200/);
   expect(validateTicketFields({ ...fields, description: "a".repeat(5001) })).toMatch(/5,000/);
+});
+
+it("exposes only the permitted next fulfilment action for each order status", () => {
+  expect(nextFulfilmentAction("confirmed")?.label).toBe("Mark as Processing");
+  expect(nextFulfilmentAction("confirmed")?.targetStatus).toBe("processing");
+  expect(nextFulfilmentAction("processing")?.label).toBe("Mark as Shipped");
+  expect(nextFulfilmentAction("processing")?.targetStatus).toBe("shipped");
+  expect(nextFulfilmentAction("shipped")?.label).toBe("Mark as Delivered");
+  expect(nextFulfilmentAction("shipped")?.targetStatus).toBe("delivered");
+
+  for (const terminalOrUnpaid of ["pending", "delivered", "cancelled", "refunded", "unknown"]) {
+    expect(nextFulfilmentAction(terminalOrUnpaid)).toBeNull();
+  }
+});
+
+it("submits strict target status payload to POST /admin/orders/{id}/status", async () => {
+  const fetch = vi.fn().mockImplementation(() => Response.json({ id: "order-1", status: "processing" }));
+  vi.stubGlobal("fetch", fetch);
+  const result = await advanceAdminOrderStatus("admin-token", "order-1", "processing");
+  expect(result.status).toBe("processing");
+  expect(new URL(fetch.mock.calls[0][0]).pathname).toBe("/admin/orders/order-1/status");
+  expect(fetch.mock.calls[0][1].method).toBe("POST");
+  expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ status: "processing" });
 });

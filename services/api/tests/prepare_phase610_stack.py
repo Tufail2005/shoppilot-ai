@@ -1124,14 +1124,18 @@ def phase16_workspaces_upgrade(conn, path):
 def check_phase18_catalog(conn, *, version_count=31, include_cart=False):
     migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
     expected_tables = {
-        schema: (names + ("cart_items",) if schema == "public" and include_cart else names)
+        schema: (
+            names + ("cart_items", "payments", "pending_confirmations", "returns")
+            if schema == "public" and include_cart
+            else names
+        )
         for schema, names in PHASE18_TABLES.items()
     }
     if include_cart:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql"))
         versions = conn.execute("select version from supabase_migrations.schema_migrations order by version").fetchall()
-        assert len(expected) == 34 and versions == [(version,) for version in expected]
-        expected_table_count = 35
+        assert len(expected) == 38 and versions == [(version,) for version in expected]
+        expected_table_count = 38
     else:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql")
                           if path.name[:14] <= "20261206120000")
@@ -1266,6 +1270,187 @@ def phase18_upgrade(conn, stage, path):
           "exactly 34 application tables enforce RLS and only the approved label function was added.")
 
 
+def _phase23_snapshot(conn, *, include_lifecycle: bool = False):
+    order_cols = (
+        "id::text, customer_id::text, status::text, total::text, currency, created_at::text"
+        + (", expires_at::text, stock_restored_at::text" if include_lifecycle else "")
+    )
+    return {
+        "orders": conn.execute(
+            f"select {order_cols} from public.orders order by id"
+        ).fetchall(),
+        "products": conn.execute(
+            "select id::text, sku, price::text, stock, currency from public.products order by id"
+        ).fetchall(),
+        "tickets": conn.execute(
+            "select id::text, customer_id::text, order_id::text, status::text, subject "
+            "from public.tickets order by id"
+        ).fetchall(),
+        "refund_decisions": conn.execute(
+            "select id::text, ticket_id::text, job_id::text, order_id::text, currency, "
+            "calculated_amount::text, disposition, reason, reserved_amount::text, settlement "
+            "from shoppilot_ticket.refund_decisions order by id"
+        ).fetchall(),
+        "return_policies": conn.execute(
+            "select id::text, origin, version, currency, auto_approval_limit::text "
+            "from shoppilot_ticket.return_policies order by id"
+        ).fetchall(),
+        "conversations": conn.execute(
+            "select id::text, user_id::text, title from public.conversations order by id"
+        ).fetchall(),
+    }
+
+
+def phase23_upgrade(conn, stage, path):
+    customer = LEGACY_USERS[0][0]
+    if stage == "before-phase23":
+        with conn.transaction():
+            conn.execute(
+                "insert into public.orders (customer_id, status, total, currency) values "
+                "(%s, 'pending', 29.99, 'USD'), "
+                "(%s, 'pending', 199.90, 'INR'), "
+                "(%s, 'delivered', 790.00, 'INR')",
+                (customer, customer, customer),
+            )
+            # Expired pending INR order with verified reservation provenance (stock deducted + order.created audit)
+            tshirt_id, tshirt_price = conn.execute(
+                "update public.products set stock = stock - 2 where sku = 'TSHIRT-001' returning id, price"
+            ).fetchone()
+            verified_expired_id = conn.execute(
+                "insert into public.orders (customer_id, status, total, currency, created_at) "
+                "values (%s, 'pending', %s, 'INR', pg_catalog.now() - interval '2 hours') returning id",
+                (customer, tshirt_price * 2),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into public.order_items (order_id, product_id, quantity, price) values (%s, %s, 2, %s)",
+                (verified_expired_id, tshirt_id, tshirt_price),
+            )
+            conn.execute(
+                "insert into public.audit_logs (actor_id, actor_type, action, resource, metadata) "
+                "values (%s, 'customer', 'order.created', 'public.orders', %s::jsonb)",
+                (
+                    customer,
+                    json.dumps(
+                        {
+                            "order_id": str(verified_expired_id),
+                            "status": "pending",
+                            "mode": "cart",
+                            "item_count": 1,
+                        }
+                    ),
+                ),
+            )
+            # Expired legacy pending USD order without reservation provenance (stock not deducted)
+            legacy_expired_id = conn.execute(
+                "insert into public.orders (customer_id, status, total, currency, created_at) "
+                "values (%s, 'pending', 49.99, 'USD', pg_catalog.now() - interval '3 hours') returning id",
+                (customer,),
+            ).fetchone()[0]
+            inr_delivered = conn.execute(
+                "select id from public.orders where customer_id = %s and currency = 'INR' and status = 'delivered' limit 1",
+                (customer,),
+            ).fetchone()[0]
+            conn.execute(
+                "insert into public.tickets (customer_id, order_id, subject) "
+                "values (%s, %s, 'Phase 23 populated-upgrade INR ticket')",
+                (customer, inr_delivered),
+            )
+        snap = _phase23_snapshot(conn)
+        assert len(snap["orders"]) >= 6 and len(snap["products"]) >= 20
+        assert len(snap["tickets"]) >= 2 and len(snap["refund_decisions"]) >= 1
+        assert len(snap["return_policies"]) >= 1 and len(snap["conversations"]) >= 1
+        payload = {
+            **{k: [list(r) for r in v] for k, v in snap.items()},
+            "verified_expired_order_id": str(verified_expired_id),
+            "legacy_expired_order_id": str(legacy_expired_id),
+            "verified_product_id": str(tshirt_id),
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        print(
+            "Before Phase 23 upgrade snapshot: "
+            f"orders={len(snap['orders'])}, products={len(snap['products'])}, "
+            f"tickets={len(snap['tickets'])}, refund_decisions={len(snap['refund_decisions'])}, "
+            f"return_policies={len(snap['return_policies'])}, conversations={len(snap['conversations'])}."
+        )
+        return
+
+    before = json.loads(path.read_text(encoding="utf-8"))
+    verified_expired_id = before["verified_expired_order_id"]
+    legacy_expired_id = before["legacy_expired_order_id"]
+    verified_product_id = before["verified_product_id"]
+    after = {k: [list(r) for r in v] for k, v in _phase23_snapshot(conn).items()}
+    after_lifecycle = {k: [list(r) for r in v] for k, v in _phase23_snapshot(conn, include_lifecycle=True).items()}
+
+    # Non-reconciled orders must match before-snapshot 1:1; reconciled expired orders transition pending -> cancelled
+    reconciled_ids = {verified_expired_id, legacy_expired_id}
+    before_orders = {r[0]: r for r in before["orders"]}
+    after_orders = {r[0]: r for r in after["orders"]}
+    assert set(before_orders) == set(after_orders)
+    for oid, b_row in before_orders.items():
+        a_row = after_orders[oid]
+        if oid in reconciled_ids:
+            assert b_row[2] == "pending" and a_row[2] == "cancelled", (oid, b_row, a_row)
+            assert (a_row[0], a_row[1], a_row[3], a_row[4], a_row[5]) == (
+                b_row[0], b_row[1], b_row[3], b_row[4], b_row[5]
+            ), (oid, b_row, a_row)
+        else:
+            assert a_row == b_row, f"Unexpected order modification for {oid}: before={b_row} after={a_row}"
+
+    # Only verified_product_id stock changes (+2 restored); all other products unchanged
+    before_products = {r[0]: r for r in before["products"]}
+    after_products = {r[0]: r for r in after["products"]}
+    assert set(before_products) == set(after_products)
+    for pid, b_prod in before_products.items():
+        a_prod = after_products[pid]
+        if pid == verified_product_id:
+            assert a_prod[3] == b_prod[3] + 2, (b_prod, a_prod)
+            assert (a_prod[0], a_prod[1], a_prod[2], a_prod[4]) == (b_prod[0], b_prod[1], b_prod[2], b_prod[4])
+        else:
+            assert a_prod == b_prod, f"Unexpected product modification for {pid}: before={b_prod} after={a_prod}"
+
+    for key in ("tickets", "refund_decisions", "return_policies", "conversations"):
+        assert after[key] == before[key], f"Phase 23 upgrade altered {key}: before={before[key]} after={after[key]}"
+
+    # Lifecycle invariants on orders
+    for oid, _cid, ostatus, _total, _curr, created_at, expires_at, restored_at in after_lifecycle["orders"]:
+        if oid in reconciled_ids:
+            assert ostatus == "cancelled"
+            assert expires_at is not None
+            if oid == verified_expired_id:
+                assert restored_at is not None
+            else:
+                assert restored_at is None
+        elif ostatus == "pending":
+            assert expires_at is not None and restored_at is None
+        else:
+            assert expires_at is None and restored_at is None
+
+    reconciled_audits = conn.execute(
+        "select metadata->>'order_id', actor_type::text, actor_id, (metadata->>'stock_restored')::boolean "
+        "from public.audit_logs where action = 'order.expired_reconciled' order by created_at, id"
+    ).fetchall()
+    assert len(reconciled_audits) == 2, f"Expected 2 reconciled audit logs, got {reconciled_audits}"
+    assert {(r[0], r[1], r[2], r[3]) for r in reconciled_audits} == {
+        (verified_expired_id, "system", None, True),
+        (legacy_expired_id, "system", None, False),
+    }
+
+    touched_refunds = conn.execute(
+        "select count(*) from shoppilot_ticket.refund_decisions "
+        "where settled_at is not null or settlement_ref is not null or settlement <> 'not_settled'"
+    ).fetchone()[0]
+    assert touched_refunds == 0, f"Expected 0 fabricated settlement events, got {touched_refunds}"
+    check_phase18_catalog(conn, include_cart=True)
+    print(
+        "Populated 34-to-38 Phase 23 upgrade verified: "
+        f"orders={len(after['orders'])} (2 expired pending reconciled to cancelled, 4 non-expired pending backfilled with 30m expiry, "
+        f"all non-pending preserved), products={len(after['products'])} (+2 stock restored on verified order only), "
+        f"tickets={len(after['tickets'])}, refund_decisions={len(after['refund_decisions'])}, "
+        f"return_policies={len(after['return_policies'])}, conversations={len(after['conversations'])}; "
+        "2 system audit events; 0 fabricated settlements; 38/38 application tables with RLS."
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(
@@ -1277,6 +1462,7 @@ def main():
         "before-phase13-handoff", "after-phase13-handoff", "check-final-phase13",
         "before-phase16", "after-phase16", "after-phase16-workspaces",
         "before-phase18", "after-phase18",
+        "before-phase23", "after-phase23",
     ))
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--retain-reservation", action="store_true")
@@ -1318,9 +1504,9 @@ def main():
             check_phase11_schema(conn)
             check_phase13_schema(conn, decisions=True, handoff=True)
             check_final_phase13(conn, fresh_replay=True)
-            check_clean_database(conn, audit_count=0, expected_public_tables=15)
+            check_clean_database(conn, audit_count=0, expected_public_tables=18)
             check_phase18_catalog(conn, include_cart=True)
-            print("Fresh Phase 18+ catalog: exact 35 application tables with RLS; commerce function ACL verified.")
+            print("Fresh Phase 18+ catalog: exact 38 application tables with RLS; commerce function ACL verified.")
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:
             parser.error("Disposable database marker does not match this stage.")
@@ -1348,6 +1534,8 @@ def main():
             phase16_workspaces_upgrade(conn, args.snapshot)
         elif args.stage in ("before-phase18", "after-phase18"):
             phase18_upgrade(conn, args.stage, args.snapshot)
+        elif args.stage in ("before-phase23", "after-phase23"):
+            phase23_upgrade(conn, args.stage, args.snapshot)
         elif args.stage == "after-migrations":
             events = conn.execute(
                 "SELECT count(*) FROM public.audit_logs "
@@ -1362,9 +1550,9 @@ def main():
             )
             check_clean_database(conn)
         else:
-            check_clean_database(conn, expected_public_tables=15)
+            check_clean_database(conn, expected_public_tables=18)
             check_phase18_catalog(conn, include_cart=True)
-            print("Phase 18+ catalog: exact 35 application tables with RLS; commerce function ACL verified.")
+            print("Phase 18+ catalog: exact 38 application tables with RLS; commerce function ACL verified.")
 
 
 if __name__ == "__main__":

@@ -179,6 +179,7 @@ def test_read_variants_use_real_registry_and_owned_adapter(monkeypatch, prompt, 
             question=prompt.format(id=key),
             deadline_at=asyncio.get_running_loop().time() + 20,
             cutoff=None,
+            product_id=None,
             limiters=limiters,
             provider=provider,
         )

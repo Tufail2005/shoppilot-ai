@@ -479,7 +479,8 @@ def test_rag_citations_are_preserved_without_redundant_synthesis(monkeypatch):
     assert synth_res == {"stage": "synthesized"}
     assert execution.synthesized_text is None
     val_res = asyncio.run(chat_graph.validate_response({"stage": "synthesized"}, runtime))
-    assert val_res == {"stage": "validated"}
+    assert val_res["stage"] == "validated"
+    assert val_res["active_topic"] == "return policy"
     assert execution.answer == cited_answer
 
 
@@ -1067,7 +1068,7 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
             pool=None, embedding_provider=provider, scope={}, message_id=uuid4(), work=work,
             authorization=auth, fast_social=chat_intent.social_reply(question),
             attempt_id=uuid4(), selected_product_id=product_id if selected_product else None,
-            reference_kind=ref_kind, reference_count=ref_count, previous_reference=prev_ref,
+            reference_kind=ref_kind, previous_reference=prev_ref,
         )
         runtime = SimpleNamespace(context=execution)
         await chat_graph.plan_and_resolve({}, runtime)

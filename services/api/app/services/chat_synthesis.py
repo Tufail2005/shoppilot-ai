@@ -259,6 +259,9 @@ def deterministic_fallback(
     """Produce a concise, question-aware fallback without exposing raw DB records."""
     result = response.result
     q = chat_selection.normalized_request(question)
+    if response.tool is chat_tools.Tool.SEARCH_PRODUCTS and response.total_count is not None:
+        count = response.total_count
+        return f"There {'is' if count == 1 else 'are'} {count} matching catalogue product{'s' if count != 1 else ''}."
 
     if isinstance(result, schema.NoData):
         if (
@@ -348,9 +351,12 @@ def deterministic_fallback(
             msg_info = f" Visible messages: {excerpts}"
         if payload.has_more_visible_messages:
             msg_info += " More messages are available."
+        date = (f"created {payload.created_at.date().isoformat()}" if re.search(
+            r"\b(?:creat(?:e|ed|ion)|opened|filed|submitted)\b", q,
+        ) else f"last updated {payload.updated_at.date().isoformat()}")
         return (
             f"Your support ticket \"{payload.subject}\" is currently {status_text} "
-            f"(last updated {payload.updated_at.date().isoformat()}).{msg_info}"
+            f"({date}).{msg_info}"
         )
 
     if isinstance(payload, schema.TicketCreated):

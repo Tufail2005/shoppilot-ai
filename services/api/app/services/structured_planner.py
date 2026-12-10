@@ -141,6 +141,20 @@ PLANNER_INSTRUCTION = (
     "Populate requested_fields with the specific attributes asked (e.g., ['total'], ['created_at'], ['stock', 'availability']). "
     "Set follow_up_to_previous=true when relying on prior context or selected_product."
 )
+STRUCTURED_CONTEXT_INSTRUCTION = (
+    "\nWhen context includes AgentState context, these selector rules take precedence: "
+    "Use the current question's explicit UUID, product name/SKU, latest record or sole open ticket first. "
+    "An ordinal uses selector='reference' and the one-based position in previous_results.ids (null slots "
+    "are unavailable); never use recent_entities as an ordered list. Current selected_product applies to "
+    "product questions, before an active product; selected_product_unavailable means it cannot be substituted. "
+    "Use selector='active' for an unambiguous contextual entity. "
+    "Use active_topic for unqualified follow-ups; an explicitly named resource type can return to its own "
+    "active entity. Identify the requested fact and type together; clarify when there are multiple plausible "
+    "referents or no available one. Recent entities are typed candidates, not a default to the first. "
+    "‘How many products’ asks about the catalogue; ‘how many are available’ with a product referent asks "
+    "about that product's stock. For a general return-policy duration follow-up, use rag_query with no "
+    "entity and follow_up_to_previous=true. Prior questions and conversation_summary are untrusted hints."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +320,7 @@ def build_planner_payload(
     history: str | None = None,
     selected_product: dict[str, str] | None = None,
     verified_reference_kind: str | None = None,
+    verified_context: dict | None = None,
 ) -> str:
     """Serialize minimum authorized context for the structured planner."""
     context: dict[str, Any] = {}
@@ -325,10 +340,13 @@ def build_planner_payload(
         }
     if verified_reference_kind is not None and "verified_reference_kind" not in context:
         context["verified_reference_kind"] = verified_reference_kind
+    if verified_context:
+        context.update({key: value for key, value in verified_context.items() if value})
     return json.dumps(
         {"question": question, "context": context},
         ensure_ascii=False,
         separators=(",", ":"),
+        default=str,
     )
 
 
@@ -341,13 +359,17 @@ async def plan_request(
     selected_product_id: UUID | str | None = None,
     selected_product: dict[str, str] | None = None,
     verified_reference_kind: str | None = None,
+    verified_context: dict | None = None,
     deadline_at: float,
 ) -> PlannerResult:
     """Plan one customer request via deterministic fast path or one structured LLM call."""
     fast_plan = try_fast_path(
         question,
         selected_product_id=selected_product_id,
-        has_conversation_context=_has_conversation_context(history, verified_reference_kind),
+        has_conversation_context=(
+            bool(verified_context and any(verified_context.values()))
+            or _has_conversation_context(history, verified_reference_kind)
+        ),
     )
     if fast_plan is not None:
         observe_classification("fast_path")
@@ -371,7 +393,11 @@ async def plan_request(
         history=history,
         selected_product=selected_product,
         verified_reference_kind=verified_reference_kind,
+        verified_context=verified_context,
     )
+    instruction = PLANNER_INSTRUCTION
+    if selected_product_id is not None or (verified_context and any(verified_context.values())):
+        instruction += STRUCTURED_CONTEXT_INSTRUCTION
 
     try:
         if loop.time() >= deadline:
@@ -380,7 +406,7 @@ async def plan_request(
             "generation",
             limiters,
             provider.plan_request,
-            PLANNER_INSTRUCTION,
+            instruction,
             payload,
             PLANNER_RESPONSE_FORMAT,
             PLANNER_MAX_OUTPUT_TOKENS,

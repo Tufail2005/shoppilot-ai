@@ -127,6 +127,20 @@ _MESSAGE_REQUEST_CUES = (
     "comments",
 )
 _CATEGORY_STOPWORDS = frozenset({"the", "and", "for", "with", "category", "items", "products"})
+REFERENCE_TYPES = {
+    "product": "product", "product_list": "product",
+    "order": "order", "order_list": "order",
+    "ticket": "ticket", "ticket_list": "ticket",
+}
+_EXPLICIT_TYPES = {
+    "order": re.compile(r"\b(?:my|the|this|that) (?:\w+ )?order\b|\border (?:status|total|details?)\b"),
+    "ticket": re.compile(r"\b(?:my|the|this|that) (?:\w+ )?(?:ticket|support request)\b|\bticket (?:status|details?)\b"),
+    "product": re.compile(r"\b(?:this|that|selected) (?:product|item)\b|\bproduct (?:price|stock|availability)\b"),
+}
+_EXPLICIT_ID_TYPE = re.compile(
+    rf"\b(?P<kind>order|ticket|product|support request)\s+(?:id\s*:?\s*|#\s*)?{schema.UUID_PATTERN}\b"
+)
+_LABELED_ID = re.compile(r"\b(?:order|ticket|product|support request)\s+id(?:\s*:\s*|\s+)[\w-]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,10 +197,14 @@ class PlanResolutionContext:
     active_product_id: UUID | None = None
     active_order_id: UUID | None = None
     active_ticket_id: UUID | None = None
-    previous_reference: tuple[str, tuple[UUID, ...]] | None = None
+    previous_reference: tuple[str, tuple[UUID | None, ...]] | None = None
     verified_product_ids: frozenset[UUID] = frozenset()
     verified_order_ids: frozenset[UUID] = frozenset()
     verified_ticket_ids: frozenset[UUID] = frozenset()
+    active_topic: str | None = None
+    stale_active_types: frozenset[str] = frozenset()
+    prior_reference_loaded: bool = False
+    selected_product_unavailable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,11 +455,11 @@ async def _load_previous_reference(
     cursor: AsyncCursor | None,
     context: AIContext,
     res_ctx: PlanResolutionContext,
-) -> tuple[str, tuple[UUID, ...]] | None:
+) -> tuple[str, tuple[UUID | None, ...]] | None:
     if res_ctx.previous_reference is not None:
         kind, ids = res_ctx.previous_reference
         return kind, tuple(ids)
-    if cursor is None or context.conversation_id is None or res_ctx.cutoff is None:
+    if res_ctx.prior_reference_loaded or cursor is None or context.conversation_id is None or res_ctx.cutoff is None:
         return None
     scope = {"customer": context.customer_id, "conversation": context.conversation_id}
     row = await conversation_memory.previous_business_reference(cursor, scope, res_ctx.cutoff)
@@ -454,7 +472,7 @@ def _is_id_grounded(
     entity_type: EntityType,
     entity_id: UUID,
     res_ctx: PlanResolutionContext,
-    prev_ref: tuple[str, tuple[UUID, ...]] | None,
+    prev_ref: tuple[str, tuple[UUID | None, ...]] | None,
 ) -> bool:
     if schema.contains_uuid(res_ctx.question, str(entity_id)):
         return True
@@ -504,13 +522,35 @@ async def _resolve_entity_target(
     context: AIContext,
     plan: RequestPlan,
     res_ctx: PlanResolutionContext,
-    prev_ref: tuple[str, tuple[UUID, ...]] | None,
+    prev_ref: tuple[str, tuple[UUID | None, ...]] | None,
 ) -> tuple[UUID | None, PlanResolutionResult | None]:
     """Resolve non-'none' entity selector into a verified, owned UUID or failure result."""
     entity = plan.entity
     op = plan.operation
+    entity_type = "product" if op == "search_products" else entity.type
+    text = chat_selection.normalized_request(res_ctx.question)
+    explicit_ids = re.findall(rf"(?<![\w-]){schema.UUID_PATTERN}(?![\w-])", res_ctx.question)
+    explicit_types = {kind for kind, pattern in _EXPLICIT_TYPES.items() if pattern.search(text)}
+    if match := _EXPLICIT_ID_TYPE.search(text):
+        explicit_types.add("ticket" if match["kind"] == "support request" else match["kind"])
+    if explicit_ids:
+        if explicit_types and explicit_types != {entity_type}:
+            return None, _clarify(op, reason="unclear_reference")
+        target = UUID(explicit_ids[0])
+        err = await _verify_entity_access(
+            cursor, context=context, entity_type=entity_type, entity_id=target, operation=op,
+        )
+        return (None, err) if err is not None else (target, None)
+    if _LABELED_ID.search(text):
+        return None, _invalid(op)
+    if explicit_types and explicit_types != {entity_type}:
+        return None, _clarify(op, reason="unclear_reference")
 
-    if entity.selector == "id":
+    position = chat_selection.result_position(text)
+    if entity.position is not None and entity.position != position:
+        return None, _clarify(op, reason="unclear_reference", missing=(_missing_field_for(entity.type),))
+
+    if entity.selector == "id" and not res_ctx.prior_reference_loaded and position is None:
         assert entity.id is not None
         entity_uuid = UUID(entity.id)
         if not _is_id_grounded(entity.type, entity_uuid, res_ctx, prev_ref):
@@ -520,7 +560,7 @@ async def _resolve_entity_target(
         )
         return (None, err) if err is not None else (entity_uuid, None)
 
-    if entity.selector == "latest":
+    if entity.selector == "latest" and position is None:
         await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
         if entity.type == "order":
             rows = await order_rows.list_customer_page(
@@ -536,7 +576,7 @@ async def _resolve_entity_target(
             return None, _unavailable_resource(op, chat_tools._FAILURE_TEXT["empty"])
         return rows[0]["id"], None
 
-    if entity.selector == "sole_open":
+    if entity.selector == "sole_open" and position is None:
         await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
         rows = await ticket_rows.list_customer_page(
             cursor, customer_id=context.customer_id, status="open", limit=2, offset=0,
@@ -552,79 +592,77 @@ async def _resolve_entity_target(
             )
         return rows[0]["id"], None
 
-    if entity.selector == "active":
-        target_id: UUID | None = None
-        if entity.type == "product":
-            target_id = res_ctx.active_product_id or res_ctx.selected_product_id
-            if target_id is None and prev_ref is not None and prev_ref[0] in ("product", "product_list"):
-                if len(prev_ref[1]) == 1:
-                    target_id = prev_ref[1][0]
-                elif len(prev_ref[1]) > 1:
-                    return None, _clarify(op, reason="multiple_products", missing=("product_target",))
-        elif entity.type == "order":
-            target_id = res_ctx.active_order_id
-            if target_id is None and prev_ref is not None and prev_ref[0] in ("order", "order_list"):
-                if len(prev_ref[1]) == 1:
-                    target_id = prev_ref[1][0]
-                elif len(prev_ref[1]) > 1:
-                    return None, _clarify(op, reason="multiple_orders", missing=("order_id",))
-        elif entity.type == "ticket":
-            target_id = res_ctx.active_ticket_id
-            if target_id is None and prev_ref is not None and prev_ref[0] in ("ticket", "ticket_list"):
-                if len(prev_ref[1]) == 1:
-                    target_id = prev_ref[1][0]
-                elif len(prev_ref[1]) > 1:
-                    return None, _clarify(op, reason="multiple_tickets", missing=("ticket_id",))
-        if target_id is None:
-            msg = chat_selection.PRODUCT_CLARIFICATION if entity.type == "product" else None
-            return None, _clarify(op, missing=(_missing_field_for(entity.type),), message=msg)
+    if position is not None or entity.selector in {"active", "reference", "id"}:
+        if entity.selector == "id" and not _is_id_grounded(entity.type, UUID(entity.id), res_ctx, prev_ref):
+            return None, _invalid(op)
+        target_id, err = _contextual_target(entity_type, op, text, res_ctx, prev_ref)
+        if err is not None:
+            return None, err
+        assert target_id is not None
+        if entity.selector == "id" and UUID(entity.id) != target_id:
+            return None, _clarify(op, reason="unclear_reference")
         err = await _verify_entity_access(
-            cursor, context=context, entity_type=entity.type, entity_id=target_id, operation=op,
-        )
-        return (None, err) if err is not None else (target_id, None)
-
-    if entity.selector == "reference":
-        expected_kinds = {
-            "product": ("product", "product_list"),
-            "order": ("order", "order_list"),
-            "ticket": ("ticket", "ticket_list"),
-        }.get(entity.type, ())
-        target_id = None
-        if prev_ref is not None and prev_ref[0] in expected_kinds and prev_ref[1]:
-            ids = prev_ref[1]
-            if entity.position is not None:
-                if not 1 <= entity.position <= len(ids):
-                    return None, _clarify(
-                        op,
-                        reason="unclear_reference",
-                        missing=(_missing_field_for(entity.type),),
-                        message=chat_tools._FAILURE_TEXT["ambiguous"],
-                    )
-                target_id = ids[entity.position - 1]
-            elif len(ids) == 1:
-                target_id = ids[0]
-            else:
-                return None, _clarify(
-                    op,
-                    reason=_ambiguity_for(entity.type),
-                    missing=(_missing_field_for(entity.type),),
-                    message=chat_tools._FAILURE_TEXT["ambiguous"],
-                )
-        elif prev_ref is None and entity.type == "product" and entity.position is None and res_ctx.selected_product_id is not None:
-            target_id = res_ctx.selected_product_id
-        else:
-            return None, _clarify(
-                op,
-                reason="unclear_reference",
-                missing=(_missing_field_for(entity.type),),
-                message=chat_tools._FAILURE_TEXT["ambiguous"],
-            )
-        err = await _verify_entity_access(
-            cursor, context=context, entity_type=entity.type, entity_id=target_id, operation=op,
+            cursor, context=context, entity_type=entity_type, entity_id=target_id, operation=op,
         )
         return (None, err) if err is not None else (target_id, None)
 
     return None, _invalid(op)
+
+
+def _contextual_target(entity_type, op, text, context, previous):
+    missing = (_missing_field_for(entity_type),)
+
+    def clarify(reason="unclear_reference"):
+        return None, _clarify(op, reason=reason, missing=missing, message=(
+            chat_selection.PRODUCT_CLARIFICATION if entity_type == "product" else chat_tools._FAILURE_TEXT["ambiguous"]
+        ))
+
+    previous_type = REFERENCE_TYPES.get(previous[0]) if previous else None
+    position = chat_selection.result_position(text)
+    explicit_types = {kind for kind, pattern in _EXPLICIT_TYPES.items() if pattern.search(text)}
+    if explicit_types and explicit_types != {entity_type}:
+        return clarify()
+    if position is not None:
+        if previous_type != entity_type or not 1 <= position <= len(previous[1]):
+            return clarify()
+        target = previous[1][position - 1]
+        return (target, None) if target else (None, _unavailable_resource(op))
+
+    if entity_type == "product" and context.selected_product_id is not None:
+        return context.selected_product_id, None
+    if entity_type == "product" and context.selected_product_unavailable:
+        return None, _unavailable_resource(op)
+    if not explicit_types:
+        # A UI selection is the current referent for an unqualified request;
+        # otherwise an established topic constrains the proposed entity type.
+        topic = "product" if context.selected_product_id is not None else context.active_topic
+        if topic is not None and topic != entity_type:
+            return clarify()
+
+    active = {
+        "product": context.active_product_id, "order": context.active_order_id, "ticket": context.active_ticket_id,
+    }
+    recent = {
+        "product": context.verified_product_ids, "order": context.verified_order_ids, "ticket": context.verified_ticket_ids,
+    }
+    if not explicit_types and context.active_topic is None and previous_type is None:
+        candidates = {kind for kind, target in active.items() if target or recent[kind]}
+        if candidates - {entity_type}:
+            return clarify()
+    if entity_type in context.stale_active_types:
+        return None, _unavailable_resource(op)
+    if active[entity_type] is not None:
+        return active[entity_type], None
+    if previous_type == entity_type:
+        if len(previous[1]) != 1 or (previous[0].endswith("_list") and context.active_topic == entity_type):
+            return clarify(_ambiguity_for(entity_type))
+        target = previous[1][0]
+        return (target, None) if target else (None, _unavailable_resource(op))
+    if previous_type is not None:
+        return clarify()
+    if len(recent[entity_type]) == 1:
+        return next(iter(recent[entity_type])), None
+    return clarify(_ambiguity_for(entity_type) if recent[entity_type] else "unclear_reference")
 
 
 async def validate_and_resolve(
@@ -731,7 +769,23 @@ async def validate_and_resolve(
     try:
         prev_ref = await _load_previous_reference(cursor, context, resolution_context)
         resolved_id: UUID | None = None
-        if plan.entity.selector != "none":
+        product_params = plan.parameters if tool is chat_tools.Tool.SEARCH_PRODUCTS else None
+        catalogue_count = product_params is not None and chat_selection.catalogue_count(text_norm)
+        explicit_uuid = re.search(rf"(?<![\w-]){schema.UUID_PATTERN}(?![\w-])", resolution_context.question)
+        product_position = product_params is not None and chat_selection.result_position(text_norm) is not None
+        if product_params is not None and not catalogue_count:
+            named = chat_selection.explicit_product_sku(text_norm) or chat_selection.explicit_product_name(text_norm)
+            if named is not None and explicit_uuid is None:
+                product_params = schema.ProductSearch(query=named)
+            elif (explicit_uuid or product_position) and product_params.query is not None:
+                product_params = schema.ProductSearch(**product_params.model_dump(exclude_unset=True, exclude={"query"}))
+            if explicit_uuid is None and not named and chat_selection.generic_product_question(text_norm):
+                if product_params.query is not None or plan.entity.selector == "none":
+                    return _clarify(op, reason="unclear_reference", missing=("product_target",))
+        named_search = product_params is not None and product_params.query is not None and explicit_uuid is None
+        if not catalogue_count and not named_search and (
+            plan.entity.selector != "none" or (product_params is not None and (explicit_uuid or product_position))
+        ):
             resolved_id, err = await _resolve_entity_target(
                 cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
             )
@@ -739,17 +793,16 @@ async def validate_and_resolve(
                 return err
 
         if tool is chat_tools.Tool.SEARCH_PRODUCTS:
-            assert isinstance(plan.parameters, schema.ProductSearch)
+            assert isinstance(product_params, schema.ProductSearch)
             targeted = resolved_id is not None
             ok, flags = _validate_product_search_grounding(
-                plan.parameters,
+                product_params,
                 question=resolution_context.question,
                 text_norm=text_norm,
                 targeted_product=targeted,
             )
             if not ok:
                 return _invalid(op)
-            args = schema.ProductSearch(limit=1) if targeted and plan.parameters == schema.ProductSearch(limit=1) else plan.parameters
             search_flags = ProductSearchFlags(
                 product_id=resolved_id,
                 exact_sku=flags.exact_sku,
@@ -760,7 +813,7 @@ async def validate_and_resolve(
                 operation=op,
                 execution=ResolvedToolExecution(
                     tool=tool,
-                    arguments=args,
+                    arguments=product_params,
                     capability=definition.capability,
                     resolved_entity_id=resolved_id,
                     search_flags=search_flags,

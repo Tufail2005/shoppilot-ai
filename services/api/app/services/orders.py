@@ -4,7 +4,7 @@ import uuid
 from decimal import Decimal
 
 from fastapi import HTTPException, status
-from psycopg import AsyncCursor
+from psycopg import AsyncCursor, errors
 
 from app.repositories import audit as audit_repository
 from app.repositories import cart as cart_repository
@@ -293,3 +293,45 @@ async def create_order(
         cursor, order_id=order["id"]
     )
     return order, False
+
+
+async def admin_advance_order_status(
+    cursor: AsyncCursor,
+    *,
+    actor_id: uuid.UUID,
+    order_id: uuid.UUID,
+    target_status: str,
+) -> dict:
+    try:
+        order = await orders_repository.admin_advance_order_status(
+            cursor,
+            actor_id=actor_id,
+            order_id=order_id,
+            target_status=target_status,
+        )
+    except errors.InsufficientPrivilege as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions",
+        ) from exc
+    except errors.NoDataFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        ) from exc
+    except errors.CheckViolation as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Order cannot transition to the requested fulfilment status.",
+        ) from exc
+    except errors.InvalidParameterValue as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid fulfilment status request.",
+        ) from exc
+
+    order["items"] = await orders_repository.list_order_items(cursor, order_id=order["id"])
+    await ownership.attach_commerce_customer_labels(
+        cursor, user_id=actor_id, resource="order", rows=[order]
+    )
+    return order

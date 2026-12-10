@@ -126,7 +126,7 @@ def test_replay_preserves_live_changes():
             "where id = '10000000-0000-0000-0000-000000000001'"
         )
         conn.execute(
-            "update public.orders set status = 'cancelled', total = 1.23, "
+            "update public.orders set status = 'refunded', total = 1.23, "
             "customer_id = %s where id = %s",
             (CAROL, ORDER_1),
         )

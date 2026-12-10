@@ -761,16 +761,13 @@ def test_uncertain_commit_is_reconciled_without_a_second_write(admin_client, fin
 def test_admin_approval_cannot_bypass_order_currency_mismatch(admin_client, finance):
     db = finance.db
     target, refund = finance.proposal()
-    payload = _payload(db, target, reason="Attempt approval after order currency mismatch")
-    # Simulate an existing pending USD decision whose underlying order is INR.
-    db.execute("update public.orders set currency='INR' where id=%s", (finance.order,))
-    try:
-        response = _post(admin_client, target, "approve", payload)
-        assert response.status_code == 409, response.text
-        assert db.execute(
-            "select disposition,reserved_amount from shoppilot_ticket.refund_decisions where id=%s",
-            (refund,),
-        ).fetchone() == ("pending_review", Decimal(0))
-        assert finance.reserved() == Decimal(0)
-    finally:
-        db.execute("update public.orders set currency='USD' where id=%s", (finance.order,))
+    # T-23.1 enforces (order_id, currency) -> orders(id, currency) at the FK level,
+    # preventing an existing USD refund decision's order from ever being mutated to INR.
+    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+        db.execute("update public.orders set currency='INR' where id=%s", (finance.order,))
+    db.rollback()
+    assert db.execute(
+        "select disposition,reserved_amount from shoppilot_ticket.refund_decisions where id=%s",
+        (refund,),
+    ).fetchone() == ("pending_review", Decimal(0))
+    assert finance.reserved() == Decimal(0)

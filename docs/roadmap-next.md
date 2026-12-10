@@ -277,10 +277,10 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ---
 
-### Phase 22 (WS-3) — Structured Conversation Context
+### Phase 22 (WS-3) — Structured Conversation Context — **Complete (2026-12-10)**
 
-- [ ] **T-22.1 — Consolidate context loading into `load_and_authorize` and extend `AgentState` to v3**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-22.1 — Consolidate context loading into `load_and_authorize` and extend `AgentState` to v3**
+  - **Priority:** P1 | **Status:** Done (2026-12-10) — Phase 22 Open Pending `T-22.2`, `T-22.3` | **Complexity:** Medium
   - **Objective:** Extend `AgentState` in `shoppilot_checkpoint` with `active_topic`, `active_order_id`, `active_product_id`, `active_ticket_id`, `recent_entities` (max 5), and `conversation_summary`; load `AIContext` once in `load_and_authorize`.
   - **Reason:** Eliminates 2 of 3 redundant `build_customer_request_context` calls (`F-010`) and provides structured entity state (`F-012`) without creating a competing memory system.
   - **Findings:** `F-010`, `F-012`.
@@ -290,78 +290,115 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
   - **Compatibility:** Support reading existing v2 checkpoints seamlessly (defaulting missing v3 fields to `None` / `[]`).
   - **Security Requirements:** `AIContext` remains in `Runtime[Execution]`, never in checkpointed `AgentState`; persisted `active_*_id` treated as hints and revalidated against DB ownership every turn.
   - **Test & Acceptance Criteria:** `build_customer_request_context` executes once per turn; existing v2 checkpoint tests pass.
+  - **Verification Evidence:**
+    - Offline AI/planner/state regression: `329 passed` (`test_t22_1_agent_state_v3.py`, `test_request_plan.py`, `test_structured_planner.py`, `test_plan_resolver.py`, `test_ai_context_units.py`, `test_phase_10_graph.py`, `test_response_synthesis.py`, `test_ai_reliability_recovery.py`, `test_t21_4_chatgraph_integration.py`, `test_t21_5_planner_evaluation.py`) plus `267 passed, 2 skipped` (`test_phase_7_chat_units.py`, `test_phase_10_intent.py`, `test_phase_11_tools.py`, `test_b3_ai_quality.py`, `test_agent_evaluation.py`).
+    - Disposable PostgreSQL integration (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`): `121 passed` across `test_phase_7_chat_integration.py`, `test_phase_9_memory.py`, `test_phase_10_postgres.py`, `test_phase_11_postgres.py`, `test_plan_resolver_postgres.py`, `test_b3_product_chat_integration.py`, `test_t22_1_postgres.py`.
+    - Mandatory Browser Verification (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`): `26 passed, 13 skipped` (host Playwright), `1 passed` (ticket browser), `1 passed` (admin acknowledgement), `1 passed` (handoff browser); disposable stack cleaned up.
 
-- [ ] **T-22.2 — Resolve contextual follow-ups and topic shifts via `AgentState` + `structured_planner`**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-22.2 — Resolve contextual follow-ups and topic shifts via `AgentState` + `structured_planner`**
+  - **Priority:** P1 | **Status:** Done (2026-12-10); Phase 22 and Gate 1 remain open | **Complexity:** Medium
   - **Objective:** Pass bounded `active_*_id`, `active_topic`, and `recent_entities` to `structured_planner` so follow-ups like *"How much did it cost?"* and *"What about after ten days?"* resolve reliably without narrow `is_referential()` regexes.
   - **Findings:** `F-012`, `F-005` (eliminates `summarize` + `reformulate` calls on simple follow-ups).
   - **Prerequisites:** `T-22.1`.
   - **Expected Source Areas:** `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_intent.py`, `services/api/app/services/conversation_memory.py`.
   - **Implementation Requirements:** Explicit SKU/UUID/entity in current message overrides `active_*_id`; multiple candidate entities trigger `ambiguity_reason` clarification; stale/deleted entities fail closed via DB revalidation.
   - **Test & Acceptance Criteria:** Multi-turn order (`latest → price → date → shipped → cancel eligibility`) and policy (`return policy → 5 days → 10 days`) follow-ups pass.
+  - **Implementation:** See [Conversation-State Model](architecture/shoppilot-ai-target-architecture.md#9-conversation-state-model) for transitions and precedence. Successful reads establish state only after the fenced assistant transaction commits the exact graph attempt. Typed active references survive topic switches; ordered slots stay independent of the five-entry recent window. Ambiguity and unavailable references cannot select another resource. Cancellation requests remain unsupported; an order return-eligibility read reports undetermined when evidence is insufficient.
+  - **Verification Evidence:**
+    - Offline AgentState, planner, resolver, AIContext, graph, synthesis, reliability, and Phase 21 routing regression: `602 passed, 2 skipped`; supplemental RAG query, prompt and acceptance matrix: `153 passed`; generation and provider concurrency: `149 passed` (the concurrency suite logged an uncollected shutdown-test exception after the assertions passed).
+    - Shared disposable PostgreSQL (`-Mode Targeted -Offline -PortOffset 2000`): `127 passed` through all eight requested modules, including six new T-22.2 tests. Covered full API-process restart, cross-customer and same-customer thread isolation, old retries, same-thread admission and replay, deleted ordinal slots, and genuine v2 compatibility. Containers, volumes and scratch workspace removed.
+    - Mandatory `Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`: host Playwright `26 passed, 13 skipped` (including SSE interruption/replay and conversation reload), plus `1` ticket browser, `1` admin acknowledgement and `1` handoff browser pass. Containers, volumes and scratch workspace removed.
+    - Provider counters: one `AIContext` construction per applicable controlled HTTP turn, zero extra context-management calls in the business and structured return-policy chains, zero planning calls for committed replay and the labeled-SKU fast path. The three policy turns used three logical plans and three embeddings. No live Gemini calls.
+  - **Planner evaluation:** The Phase 21 base instructions are unchanged. A scoped addendum describes the structured context fields and their precedence when verified context exists. Controlled cases verify execution, not live intent accuracy. A future live contextual held-out run and the Phase 21 live regression are required to claim live accuracy for this contract. Keep `L16` (safe unsupported with a cancellation intent mismatch) as a mutation-safety regression.
 
-- [ ] **T-22.3 — Verify multi-conversation isolation and concurrent same-conversation serialization**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-22.3 — Verify multi-conversation isolation and concurrent same-conversation serialization**
+  - **Priority:** P1 | **Status:** Done (2026-12-10) — Phase 22 Complete; Gate 1 Controlled-Provider Criteria Passed (Live Multi-Turn Eval Outstanding) | **Complexity:** Low
   - **Objective:** Verify simultaneous conversations for the same customer never leak `active_*_id` or `recent_entities`, and concurrent sends on one conversation serialize cleanly via `ChatAdmissionRegistry` / `ChatLease`.
   - **Findings:** `F-012`.
   - **Prerequisites:** `T-22.2`.
-  - **Expected Source Areas:** `services/api/tests/test_phase_9_memory.py`, `services/api/tests/test_phase_10_graph.py`.
+  - **Expected Source Areas:** `services/api/tests/test_phase_9_memory.py`, `services/api/tests/test_phase_10_graph.py`, `services/api/tests/test_t22_3_admission.py`, `services/api/tests/test_t22_3_postgres.py`.
   - **Test & Acceptance Criteria:** Journey 11 (dual-conversation isolation) and concurrent same-conversation tests pass 100%.
+  - **Verification Evidence (2026-12-10):**
+    - **Shutdown-test exception fix:** Identified `test_provider_concurrency_units.py::TestWorkerMetrics::test_shutdown_discarded_worker_records_shutdown` as the sole source of the T-22.2 uncollected `ProviderShutdownError` task exception (unawaited `caller` task; test-cleanup issue only, no runtime defect). Awaited `caller` with `pytest.raises(ProviderShutdownError)`.
+    - **Offline regression (`489 passed in 20.46s`, 0 exceptions):** `test_t22_3_admission.py` (`5/5` covering `ChatBusy`, `ChatCapacity`, idempotent/durable `ChatLease.release()`, provider failure, and stream cancellation settlement), `test_t22_2_context.py`, `test_t22_1_agent_state_v3.py`, `test_phase_10_graph.py`, `test_request_plan.py`, `test_structured_planner.py`, `test_plan_resolver.py`, `test_ai_context_units.py`, `test_response_synthesis.py`, `test_ai_reliability_recovery.py`, `test_t21_4_chatgraph_integration.py`, `test_t21_5_planner_evaluation.py`, `test_generation_units.py`, and `test_provider_concurrency_units.py` (`149/149` clean).
+    - **Shared-process disposable PostgreSQL (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`, stack `shoppilot_phase610_b6286806eb15`):** `130 passed in 88.59s` across `test_t22_3_postgres.py`, `test_t22_2_postgres.py`, `test_t22_1_postgres.py`, `test_phase_9_memory.py`, `test_phase_10_postgres.py`, `test_phase_11_postgres.py`, `test_plan_resolver_postgres.py`, `test_b3_product_chat_integration.py`, and `test_phase_7_chat_integration.py` with clean teardown (`RLS: (15, 15)`, `8/8` ticket private, `35` Phase 18+ tables). Verified Journey 11 dual-conversation isolation (`order_a` vs `order_b`), cross-conversation ordinal isolation, stale/foreign rejection, `409 ChatBusy` serialization, `client_message_id` replay (`0` planning calls), persistence-failure/stale-retry checkpoint integrity, `1` `AIContext` per turn, and `0` extra context-management LLM calls.
+    - **Browser verification:** No runtime application code modified; reused T-22.2 browser evidence (`26 passed, 13 skipped` host Playwright, `1/1` ticket, `1/1` admin ack, `1/1` handoff).
+    - **Confirmation-state limitation & Phase 26 requirement:** `public.pending_confirmations` does not yet exist (deferred to Phase 23/26); verified no unsupported action/approval is fabricated or inherited across conversations. **Mandatory Phase 26 regression:** verify `pending_confirmations` isolation across simultaneous conversations (`T-26.1` / Journey 11 Gate 4).
+    - **Gate 1 note:** Controlled-provider execution criteria for Phases 20–22 are 100% satisfied; live multi-turn contextual Gemini evaluation for the T-22.2/T-22.3 context addendum remains outstanding (requires authorized live key in `T-29.1` / `T-30.3`).
 
 ---
 
-### Phase 23 (WS-4) — Commerce Database & Lifecycle Foundation
+### Phase 23 (WS-4) — Commerce Database & Lifecycle Foundation — **Complete (2026-12-10)**
 
-- [ ] **T-23.1 — Add commerce lifecycle migration (`orders` columns, `payments`, `returns`, `refund_decisions` settlement)**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-23.1 — Add commerce lifecycle migration (`orders` columns, `payments`, `returns`, `refund_decisions` settlement)**
+  - **Priority:** P0 | **Status:** Done (2026-12-10) | **Complexity:** Medium
   - **Objective:** Create forward SQL migration adding:
     - `public.orders`: `expires_at timestamptz`, `stock_restored_at timestamptz`
-    - `public.payments`: `id`, `order_id`, `customer_id`, `amount numeric(12,2)`, `currency`, `status (pending|succeeded|failed)`, `failure_reason`, `client_request_id`, `request_fingerprint bytea(32)`, `created_at`, `UNIQUE(customer_id, client_request_id)`
-    - `public.returns`: `id`, `order_id`, `customer_id`, `ticket_id`, `reason`, `status (requested|approved|rejected|completed)`, `inventory_disposition (pending_inspection|restocked|damaged_discarded)`, `restocked_at timestamptz`, `client_request_id`, `request_fingerprint bytea(32)`, `created_at`, `updated_at`, `UNIQUE(order_id) WHERE status IN ('requested','approved')`
+    - `public.payments`: `id`, `order_id`, `customer_id`, `amount numeric(12,2)`, `currency`, `status (pending|succeeded|failed)`, `failure_reason`, `client_request_id`, `request_fingerprint bytea` (`octet_length = 32`), `created_at`, `UNIQUE(customer_id, client_request_id)`
+    - `public.returns`: `id`, `order_id`, `customer_id`, `ticket_id`, `reason`, `status (requested|approved|rejected|completed)`, `inventory_disposition (pending_inspection|restocked|damaged_discarded)`, `restocked_at timestamptz`, `client_request_id`, `request_fingerprint bytea` (`octet_length = 32`), `created_at`, `updated_at`, `UNIQUE(order_id) WHERE status IN ('requested','approved')`
     - `shoppilot_ticket.refund_decisions`: allow `settlement IN ('not_settled','pending_settlement','settled','failed')`, add `settled_at timestamptz`, `settlement_ref text`, and support `INR` currency + `₹500.00` inclusive `return_policies` threshold alongside preserved `USD 50.00` historical policies (`PD-04`, `PD-09`).
   - **Findings:** `F-003`, `F-004`, `PD-02`, `PD-07`.
   - **Prerequisites:** `T-19.1`.
   - **Existing Components:** `20261208100000_shopping_cart_and_order_creation.sql`, `20261130111000_phase_12_return_refund_facts.sql`.
-  - **Expected Source Areas:** `supabase/migrations/<timestamp>_commerce_lifecycle.sql`.
-  - **Security Requirements:** Enable RLS on `payments` and `returns` (customer `SELECT` own; `anon`/`authenticated` zero write grants); grant `shoppilot_api` only `SELECT, INSERT` on `payments`/`returns` and scoped `SECURITY DEFINER` transition functions—never unrestricted `UPDATE` on `public.orders`.
-  - **Test & Acceptance Criteria:** Migration applies cleanly on fresh and populated 32-migration stacks; `test_api_role_privileges.py` and RLS inventory pass.
+  - **Implemented Files:** `supabase/migrations/20261210100000_commerce_lifecycle.sql`, `services/api/tests/test_t23_1_commerce_lifecycle_schema.py`, `services/api/tests/test_api_role_privileges.py`, `services/api/tests/test_security_privileges.py`, `services/api/tests/prepare_phase610_stack.py`, `services/api/tests/test_phase18a_commerce_reads.py`, `services/api/tests/test_phase_13_human_decisions.py`.
+  - **Security Requirements:** Enable and force RLS on `payments` and `returns` (customer `SELECT` own; `anon`/`authenticated` zero write grants); grant `shoppilot_api` only `SELECT, INSERT` on `payments`/`returns`; no unrestricted `UPDATE` on `public.orders`.
+  - **Verification Evidence (2026-12-10):**
+    - **Gate 1 Status:** Controlled-provider execution criteria for Phases 20–22 passed (`489/489` offline, `130/130` Postgres); live multi-turn contextual Gemini evaluation remains documented and deferred to `T-29.1`/`T-30.3`.
+    - **Offline Regression:** `199 passed in 12.35s` (`test_t22_1_agent_state_v3.py`, `test_t22_2_context.py`, `test_t22_3_admission.py`, `test_response_synthesis.py`, `test_b3_ai_quality.py`, `test_ai_reliability_recovery.py`, `test_t21_4_chatgraph_integration.py`).
+    - **Disposable-Stack PostgreSQL (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`, stack `shoppilot_phase610_95cedab29c5d`):** `150 passed in 22.26s` across 10 modules (`test_t23_1_commerce_lifecycle_schema.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, `test_products.py`, `test_orders.py`, `test_cart_and_orders.py`, `test_phase_12_financial_facts.py`, `test_phase_13_human_decisions.py`, `test_phase_6_13_seed_idempotency.py`, `test_phase18a_commerce_reads.py`), `35` migrations applied, `37` application tables with RLS (`17/17` `public`, `8/8` `shoppilot_ticket`, `7/7` `shoppilot_guardrail`, `5/5` `shoppilot_checkpoint`), clean teardown verified.
+    - **Populated-Database Upgrade (`Invoke-Phase610Tests.ps1 -Mode Phase23Upgrade -PortOffset 2000`, stack `shoppilot_phase610_a7a2920c5752`):** Upgraded populated 34-migration database (`orders=16`, `products=20`, `tickets=14`, `refund_decisions=1`, `return_policies=1`, `conversations=1`) to `35` migrations with `20261210100000_commerce_lifecycle.sql`; verified exact 1:1 row preservation, `0` orders with `expires_at`/`stock_restored_at` set, `0` fabricated settlements, `37/37` application tables with RLS, and clean teardown.
 
-- [ ] **T-23.2 — Add DB-level `order_status` transition trigger and scoped `SECURITY DEFINER` transition functions**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-23.2 — Add DB-level `order_status` transition trigger and scoped `SECURITY DEFINER` transition functions**
+  - **Priority:** P0 | **Status:** Completed (2026-12-10) | **Complexity:** Medium
   - **Objective:** Implement `private.enforce_order_status_transition` trigger on `public.orders` (enforcing `PD-01` matrix) and scoped `SECURITY DEFINER` functions for payment confirmation, cancellation + stock restoration, fulfilment transitions, and refund-settled status.
   - **Findings:** `F-003`, `PD-01`, `PD-03`.
   - **Prerequisites:** `T-23.1`.
   - **Existing Components:** `private.enforce_ticket_status_transition` (`20261126091000`), `shoppilot_api` privilege model.
-  - **Expected Source Areas:** `supabase/migrations/<timestamp>_commerce_lifecycle.sql` (or paired migration), `services/api/tests/test_api_role_privileges.py`.
-  - **Security Requirements:** `REVOKE ALL ON FUNCTION ... FROM PUBLIC`; `GRANT EXECUTE ... TO shoppilot_api`; `SET search_path = ''`; internal ownership/role rechecks inside functions.
-  - **Test & Acceptance Criteria:** Forbidden `order_status` transitions raise SQLSTATE error; `shoppilot_api` cannot directly `UPDATE public.orders`.
+  - **Implemented Files:** `supabase/migrations/20261210110000_order_status_transitions.sql`, `services/api/tests/test_t23_2_order_status_transitions.py`, `services/api/tests/test_phase_6_13_seed_idempotency.py`, `services/api/tests/Invoke-Phase610Tests.ps1`, `services/api/tests/prepare_phase610_stack.py`.
+  - **Security Requirements:** `REVOKE ALL ON FUNCTION ... FROM PUBLIC, anon, authenticated`; `GRANT EXECUTE ... TO shoppilot_api`; `SET search_path = ''`; internal ownership/role rechecks (`public.profiles` + `auth.users`) inside functions; no unrestricted `UPDATE` on `orders`, `payments`, or `returns`.
+  - **Test & Acceptance Criteria:** Forbidden `order_status` transitions raise SQLSTATE `23514` (`orders_status_transition`); `shoppilot_api` cannot directly `UPDATE public.orders`.
+  - **Verification Evidence (2026-12-10):**
+    - **Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`):** `100 passed` in `13.16s` across `test_t23_1_commerce_lifecycle_schema.py`, `test_t23_2_order_status_transitions.py`, `test_orders.py`, `test_cart_and_orders.py`, `test_phase_12_financial_facts.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, `test_phase18a_commerce_reads.py`, and `test_phase_6_13_seed_idempotency.py` (`RLS: (17, 17)`, `Ticket private tables: 8/8 RLS`, `37/37` application tables with RLS, clean teardown of `shoppilot_phase610_687d5879aaa2`).
+    - **Independent disposable-stack human-decisions suite:** `test_phase_13_human_decisions.py` passed `42/42` in `10.06s` (clean teardown of `shoppilot_phase610_50a7b22abb27`).
+    - **Populated-upgrade harness (`Invoke-Phase610Tests.ps1 -Mode Phase23Upgrade -PortOffset 2000`):** Populated 34-to-36 migration upgrade preserved all historical rows (`orders=16`, `products=20`, `tickets=14`, `refund_decisions=1`, `return_policies=1`, `conversations=1`, `0` orders expired/restored, `0` fabricated settlements, `37/37` application tables with RLS, clean teardown of `shoppilot_phase610_eb89ca900a55`).
 
-- [ ] **T-23.3 — Implement administrative fulfilment transitions (`confirmed → processing → shipped → delivered`)**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-23.3 — Implement administrative fulfilment transitions (`confirmed → processing → shipped → delivered`)**
+  - **Priority:** P1 | **Status:** Completed (2026-12-10) | **Complexity:** Low
   - **Objective:** Add admin-only service & `POST /admin/orders/{id}/status` (or `/fulfill`) endpoint transitioning `confirmed → processing → shipped → delivered` with `FOR UPDATE`, audit logging, and `/dashboard/orders/[id]` UI controls.
   - **Findings:** `F-003`, `PD-01`, `PD-03`.
   - **Prerequisites:** `T-23.2`.
-  - **Expected Source Areas:** `services/api/app/services/orders.py`, `services/api/app/routers/orders.py` (or `admin_workspaces.py`), `apps/web/app/dashboard/orders/[id]/`.
+  - **Implemented Files:** `services/api/app/schemas/orders.py`, `services/api/app/repositories/orders.py`, `services/api/app/services/orders.py`, `services/api/app/routers/admin_orders.py`, `services/api/app/main.py`, `apps/web/lib/commerce.ts`, `apps/web/app/dashboard/orders/[id]/order-fulfilment.tsx`, `apps/web/app/dashboard/orders/[id]/page.tsx`, `services/api/tests/test_t23_3_admin_order_fulfilment.py`, `apps/web/lib/commerce.test.ts`, `apps/web/e2e/admin-order-fulfilment.spec.ts`.
   - **Security Requirements:** `require_role("admin")`; customers and AI denied (`403`); audited in same transaction.
   - **Test & Acceptance Criteria:** Admin can advance a `confirmed` order to `delivered`; customer/AI blocked (`403`); invalid jumps (`pending → delivered`) return `409`.
+  - **Verification Evidence (2026-12-10):**
+    - **Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`, stack `shoppilot_phase610_d0afafdd9332`):** `116 passed in 24.76s` across `test_t23_1_commerce_lifecycle_schema.py`, `test_t23_2_order_status_transitions.py`, `test_t23_3_admin_order_fulfilment.py`, `test_orders.py`, `test_cart_and_orders.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, `test_phase18a_commerce_reads.py`, and `test_phase_6_13_seed_idempotency.py` (`RLS: (17, 17)`, `8/8` ticket private, `37/37` application tables with RLS, clean teardown). Separately, running with `test_admin_overview.py` passed `117/118` (only `test_admin_overview.py::test_function_acl_and_rls` failed on its pre-existing stale `(15, 15)` assertion vs `(17, 17)` after T-23.1).
+    - **Frontend checks:** `npm test` (`15` files, `118` Vitest tests), `npx tsc --noEmit`, `npm run lint` (`0` errors), and `npm run build` all passed.
+    - **Mandatory disposable browser verification (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`, stack `shoppilot_phase610_219d45925894`):** Host Playwright `28 passed, 13 expected skips, 0 failed` (`49.8s`, including `admin-order-fulfilment.spec.ts` full `confirmed → delivered` journey, customer `/orders` and `/orders/[id]` visibility, loading/duplicate-submit guard, non-fulfillable status hiding, and `409` stale-state reconciliation), `commerce.spec.ts:32` (`1 passed`, `10.6s`), `phase13.spec.ts:39` (`1 passed`, `2.6s`), `phase13.spec.ts:52` (`1 passed`, `12.1s`), with clean disposable-stack teardown.
 
-- [ ] **T-23.4 — Add `public.pending_confirmations` migration and privilege grants**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+- [x] **T-23.4 — Add `public.pending_confirmations` migration and privilege grants**
+  - **Priority:** P0 | **Status:** Completed (2026-12-10) | **Complexity:** Low
   - **Objective:** Create `public.pending_confirmations` table (`id`, `customer_id`, `conversation_id`, `user_message_id`, `operation_type`, `target_resource_id`, `parameters_json`, `parameters_hash bytea(32)`, `expected_state_version`, `status`, `expires_at`, `consumed_at`, `client_request_id`, `created_at`) with RLS and `shoppilot_api` grants.
   - **Findings:** `PD-08`, Durable Confirmation Requirement.
   - **Prerequisites:** `T-23.1`.
-  - **Expected Source Areas:** `supabase/migrations/<timestamp>_pending_confirmations.sql`.
-  - **Security Requirements:** `UNIQUE(conversation_id) WHERE status = 'pending'` (at most one active pending confirmation per conversation); RLS customer-own `SELECT`; scoped `consume`/`cancel`/`supersede` functions.
+  - **Implemented Files:** `supabase/migrations/20261210120000_pending_confirmations.sql`, `services/api/tests/test_t23_4_pending_confirmations.py`, `services/api/tests/test_admin_overview.py`, `services/api/tests/test_api_role_privileges.py`, `services/api/tests/test_security_privileges.py`, `services/api/tests/test_t22_3_postgres.py`, `services/api/tests/prepare_phase610_stack.py`, `services/api/tests/Invoke-Phase610Tests.ps1`.
+  - **Security Requirements:** `UNIQUE(conversation_id) WHERE status = 'pending'` (at most one active pending confirmation per conversation); RLS customer-own `SELECT`; scoped `consume_pending_confirmation`/`cancel_pending_confirmation`/`supersede_pending_confirmation` functions (`SECURITY DEFINER`, `search_path = ''`, `EXECUTE` granted only to `shoppilot_api`).
   - **Test & Acceptance Criteria:** Fresh & populated migration replay passes; RLS and privilege tests pass.
+  - **Verification Evidence (2026-12-10):**
+    - **Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`, stack `shoppilot_phase610_49c620c02eb0`):** `121 passed in 42.19s` across `test_t23_4_pending_confirmations.py`, `test_t23_1_commerce_lifecycle_schema.py`, `test_t23_2_order_status_transitions.py`, `test_t23_3_admin_order_fulfilment.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, `test_admin_overview.py` (resolved stale `(15, 15)` assertion to `(18, 18)`), `test_phase_9_memory.py`, and `test_t22_3_postgres.py` (`RLS: (18, 18)`, `8/8` ticket private, `38/38` application tables with RLS, `37` SQL migrations, clean teardown).
+    - **Populated-upgrade harness (`Invoke-Phase610Tests.ps1 -Mode Phase23Upgrade -PortOffset 2000`, stack `shoppilot_phase610_077642a757fd`):** Upgraded populated 34-migration database to `37` migrations (`20261210100000`, `20261210110000`, `20261210120000`), preserving all historical rows (`orders=16`, `products=20`, `tickets=14`, `refund_decisions=1`, `return_policies=1`, `conversations=1`), `0` orders expired/restored, `0` fabricated settlements, `38/38` application tables with RLS, and clean teardown.
 
-- [ ] **T-23.5 — Set 30-minute `expires_at` in `create_order` and backfill historical `pending` orders**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+- [x] **T-23.5 — Set 30-minute `expires_at` in `create_order` and backfill historical `pending` orders**
+  - **Priority:** P0 | **Status:** Completed (2026-12-10) — Phase 23 Complete (Gate 2 Pending Phase 24) | **Complexity:** Low
   - **Objective:** Update `orders.create_order` to set `expires_at = created_at + interval '30 minutes'` (`PD-02`) and add a deterministic migration/reconciliation step backfilling `expires_at` on existing `pending` orders and restoring stock for historical expired `pending` orders.
   - **Findings:** `PD-02`, Pending-Order Inventory Risk.
   - **Prerequisites:** `T-23.1`, `T-23.2`.
-  - **Expected Source Areas:** `services/api/app/services/orders.py`, `services/api/app/repositories/orders.py`, `supabase/migrations/`.
-  - **Transaction Requirements:** Backfill runs in an audited transaction (`actor_type='system'`), guarded by `stock_restored_at IS NULL`.
-  - **Test & Acceptance Criteria:** New orders have `expires_at = created_at + 30 min`; historical expired pending orders are reconciled cleanly without double-restoring stock.
+  - **Implemented Files:** `services/api/app/repositories/orders.py`, `supabase/migrations/20261210130000_order_expiry_and_reconciliation.sql`, `services/api/tests/test_t23_5_order_expiry_and_reconciliation.py`, `services/api/tests/test_t23_1_commerce_lifecycle_schema.py`, `services/api/tests/prepare_phase610_stack.py`, `services/api/tests/Invoke-Phase610Tests.ps1`.
+  - **Transaction & Provenance Requirements:** Backfill runs in an audited transaction (`actor_type='system'`, `actor_id=NULL`), guarded by `stock_restored_at IS NULL`; stock restoration occurs only when reservation provenance is verified (`order_items` + customer `order.created` audit log); expired pending orders with a `succeeded` payment are excluded from unpaid cancellation.
+  - **Verification Evidence (2026-12-10):**
+    - **Fresh disposable-stack replay (`Invoke-Phase610Tests.ps1 -Mode Fresh -PortOffset 2000`, stack `shoppilot_phase610_6d6f55980697`):** `38` migrations applied, `38/38` application tables with RLS (`18/18` `public`, `8/8` `shoppilot_ticket`), clean teardown.
+    - **Populated-upgrade harness (`Invoke-Phase610Tests.ps1 -Mode Phase23Upgrade -PortOffset 2000`, stack `shoppilot_phase610_6f809f014d77`):** Upgraded populated 34-migration database (`orders=18`, `products=20`, `tickets=14`, `refund_decisions=1`, `return_policies=1`, `conversations=1`) to `38` migrations; reconciled 2 expired pending orders (`cancelled`, +2 stock restored only on verified `order.created` provenance order, 0 stock change on legacy unverified order), backfilled 30m `expires_at` on 4 non-expired pending orders, preserved all non-pending orders, emitted 2 `system` audit events, `0` fabricated settlements, `38/38` application tables with RLS, clean teardown.
+    - **Shared-process disposable-stack PostgreSQL suite (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`, stack `shoppilot_phase610_bcfbbd1b8b52`):** `122 passed in 28.22s` across `test_t23_5_order_expiry_and_reconciliation.py`, `test_t23_1_commerce_lifecycle_schema.py`, `test_t23_2_order_status_transitions.py`, `test_t23_3_admin_order_fulfilment.py`, `test_t23_4_pending_confirmations.py`, `test_orders.py`, `test_cart_and_orders.py`, `test_phase_6_13_seed_idempotency.py`, `test_api_role_privileges.py`, `test_security_privileges.py`, and `test_admin_overview.py` (`RLS: (18, 18)`, `8/8` ticket private, `38/38` application tables with RLS, clean teardown).
+    - **Mandatory disposable browser verification (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`, stack `shoppilot_phase610_381e278f7775`):** Host Playwright `28 passed, 13 expected skips, 0 failed` (`54.2s`), `commerce.spec.ts:32` (`1 passed`, `10.6s`), `phase13.spec.ts:39` (`1 passed`, `3.2s`), `phase13.spec.ts:52` (`1 passed`, `12.0s`), `38/38` application tables with RLS, clean teardown.
 
 ---
 
@@ -721,7 +758,7 @@ The longest sequential dependency chain to a complete, demonstrable AI customer 
 | Gate | Phase Scope | Measurable Pass Criteria |
 |---|---|---|
 | **Gate 0 — Reliable Regression Infrastructure** | Phase 19 | Shared-process integration run (`236` tests across 8 Stage 0 modules) passes `100%` with `0` `PoolClosed`/`503` errors; existing cart/order & frontend tests pass (`116` Vitest). **Status (2026-12-09): Closed (Passed)** — `T-19.1` (`236/236`), `T-19.2` (`12/12`, `96/96`), `tsc --noEmit`, `116/116` Vitest, `101/101` backend commerce/security, T-19.3 AI currency & refund integrity targeted shared-process suite (`273/273` across 8 modules), local migration `20261209110000` (`34/34` applied on `127.0.0.1:54322` with backup and runtime checks), host Playwright (`26 passed, 13 expected skips, 0 failed`), `verify_ticket_browser` (`1/1`), and `verify_handoff_browser` (`2/2`) all passed; `PD-04`/`PD-09` approved; final owner acceptance for `MA-1`–`MA-5` completed. |
-| **Gate 1 — AI Read Architecture** | Phases 20–22 | `0` synthesis LLM calls on single-reply reads; `>= 95%` routing accuracy on paraphrase suite (including all 9 Stage 0 paraphrases); `0` uncorroborated IDs; multi-turn order/policy follow-ups & dual-conversation isolation pass `100%`. |
+| **Gate 1 — AI Read Architecture** | Phases 20–22 | `0` synthesis LLM calls on single-reply reads; `>= 95%` routing accuracy on paraphrase suite (including all 9 Stage 0 paraphrases); `0` uncorroborated IDs; multi-turn order/policy follow-ups & dual-conversation isolation pass `100%`. **Status (2026-12-10): Controlled-Provider Criteria Passed (Live Multi-Turn Contextual Eval Outstanding)** — `T-20.1`/`T-20.2` (`0` single-reply synthesis calls), `T-21.5` (`97.1%` live Stage B + `100%` live held-out `HO-01`–`HO-06`, `0` ungrounded IDs), `T-22.2` (`127/127` Postgres), and `T-22.3` (`489/489` offline, `130/130` Postgres Journey 11 + serialization) passed; live multi-turn contextual Gemini eval (`T-29.1`/`T-30.3`) and durable confirmation isolation (`T-26.1` Gate 4) remain tracked. |
 | **Gate 2 — Commerce Lifecycle** | Phases 23–24 | `order_status` trigger enforces valid transitions; simulated payment (`succeeded`/`failed`/retry) works; 30-min pending expiry restores stock once; `0` duplicate payments; `0` overselling under concurrency. |
 | **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04` approved: `USD 50.00` inclusive for historical USD refunds; `INR 500.00` inclusive for future INR refunds; higher amounts require human approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. |
 | **Gate 4 — AI Business Actions** | Phase 26 | AI order creation (handoff to UI payment), cancellation, return initiation, ticket creation, and payment/refund status reads work; `pending_confirmations` (10-min TTL) cannot be replayed; unsupported actions blocked; outcomes match DB receipts. |

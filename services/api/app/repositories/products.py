@@ -81,14 +81,17 @@ async def search_catalog(cursor: AsyncCursor, *, query: str | None, category: st
                          minimum: Decimal | None, maximum: Decimal | None,
                          lower_inclusive: bool, upper_inclusive: bool,
                          limit: int, offset: int, product_id: uuid.UUID | None = None,
-                         exact_sku: bool = False, prefer_sku: bool = False) -> list[dict]:
+                         exact_sku: bool = False, prefer_sku: bool = False, count_only: bool = False) -> list[dict]:
     lower_operator = ">=" if lower_inclusive else ">"
     upper_operator = "<=" if upper_inclusive else "<"
+    projection = "count(*) AS total" if count_only else (
+        "id, left(sku, 81) AS sku, left(name, 201) AS name, price, currency, stock, left(category, 81) AS category"
+    )
+    page = "" if count_only else "ORDER BY created_at DESC, id ASC LIMIT %(limit)s OFFSET %(offset)s"
     cursor.row_factory = dict_row
     await cursor.execute(
         f"""
-        SELECT id, left(sku, 81) AS sku, left(name, 201) AS name, price, currency, stock,
-               left(category, 81) AS category
+        SELECT {projection}
         FROM public.products
         WHERE (%(product_id)s::uuid IS NULL OR id = %(product_id)s)
           AND CASE
@@ -102,8 +105,7 @@ async def search_catalog(cursor: AsyncCursor, *, query: str | None, category: st
           AND (%(category)s::text IS NULL OR category = %(category)s)
           AND (%(minimum)s::numeric IS NULL OR price {lower_operator} %(minimum)s)
           AND (%(maximum)s::numeric IS NULL OR price {upper_operator} %(maximum)s)
-        ORDER BY created_at DESC, id ASC
-        LIMIT %(limit)s OFFSET %(offset)s
+        {page}
         """,
         dict(query=query, category=category, minimum=minimum, maximum=maximum, limit=limit, offset=offset,
              product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku),

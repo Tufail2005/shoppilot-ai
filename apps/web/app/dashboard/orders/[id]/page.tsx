@@ -6,6 +6,7 @@ import { getAdminOrder, pageHref, uuidParam } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../../notice";
 import { WorkspaceRefresh } from "../../refresh";
+import { OrderFulfilment } from "./order-fulfilment";
 
 export default async function AdministratorOrder({ params }: PageProps<"/dashboard/orders/[id]">) {
   const id = uuidParam((await params).id);
@@ -47,6 +48,7 @@ export default async function AdministratorOrder({ params }: PageProps<"/dashboa
                   <div className="flex justify-between gap-2 border-t border-[var(--line)] pt-2 font-semibold"><dt>Stored total</dt><dd className="tabular-nums">{formatMoney(order.total, order.currency ?? "INR")}</dd></div>
                 </dl>
               </section>
+              <OrderFulfilment accountId={access.me.id} orderId={order.id} initialStatus={order.status} />
               <section className={commerceCard}>
                 <h2 className="text-lg font-semibold">Customer</h2>
                 {order.customer_label?.display_name && <p className="font-semibold wrap-anywhere">{order.customer_label.display_name}</p>}

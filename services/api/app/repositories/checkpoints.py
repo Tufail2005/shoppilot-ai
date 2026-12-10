@@ -5,7 +5,8 @@ from psycopg_pool import AsyncConnectionPool
 
 
 GRAPH_VERSION_KEY = "shoppilot_graph_version"
-GRAPH_VERSION = 2
+GRAPH_VERSION = 3
+COMPATIBLE_GRAPH_VERSIONS = frozenset({2, 3})
 
 
 async def owned_thread(cursor: AsyncCursor, *, conversation_id, customer_id) -> str | None:
@@ -39,6 +40,7 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
             SELECT checkpoint_id, checkpoint, metadata
             FROM shoppilot_checkpoint.checkpoints
             WHERE thread_id = %s AND checkpoint_ns = ''
+              AND metadata->>'context_pending' IS DISTINCT FROM 'true'
             ORDER BY checkpoint_id DESC LIMIT 1
             """,
             (thread_id,),
@@ -58,11 +60,14 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
                 and channels.get("schema_version", schema_version) == schema_version
             )
             if schema_version == GRAPH_VERSION:
+                head_version = channels.get("schema_version") if isinstance(channels, dict) else None
                 compatible = (
-                    compatible
+                    isinstance(channels, dict)
+                    and values.get("v") == 4
+                    and isinstance(values.get("channel_versions"), dict)
                     and isinstance(head["metadata"], dict)
-                    and head["metadata"].get(GRAPH_VERSION_KEY) == GRAPH_VERSION
-                    and channels.get("schema_version") == GRAPH_VERSION
+                    and head_version in COMPATIBLE_GRAPH_VERSIONS
+                    and head["metadata"].get(GRAPH_VERSION_KEY) == head_version
                     and channels.get("stage") == "validated"
                 )
             if compatible:
@@ -108,6 +113,31 @@ async def compact(pool: AsyncConnectionPool, thread_id: str, *, schema_version: 
             (thread_id, keep),
         )
         return reset
+
+
+async def publish_context(cursor, *, conversation_id, user_message_id, attempt_id) -> None:
+    """Publish the exact validated attempt in the assistant message transaction."""
+    await cursor.execute(
+        """
+        UPDATE shoppilot_checkpoint.checkpoints p
+        SET metadata = p.metadata - 'context_pending'
+        FROM shoppilot_checkpoint.threads t, public.messages u
+        WHERE t.conversation_id = %s AND p.thread_id = t.thread_id AND p.checkpoint_ns = ''
+          AND u.id = %s AND u.conversation_id = t.conversation_id AND u.role = 'user'
+          AND p.checkpoint->'channel_values'->>'user_message_id' = u.id::text
+          AND p.checkpoint->'channel_values'->>'attempt_id' = %s
+          AND p.checkpoint->'channel_values'->>'stage' = 'validated'
+          AND NOT EXISTS (
+              SELECT 1 FROM public.messages newer
+              JOIN public.messages reply ON reply.reply_to_message_id = newer.id
+                AND reply.conversation_id = newer.conversation_id AND reply.role = 'assistant'
+              WHERE newer.conversation_id = u.conversation_id AND newer.role = 'user'
+                AND (coalesce(newer.memory_position, 0), newer.created_at, newer.id)
+                    > (coalesce(u.memory_position, 0), u.created_at, u.id)
+          )
+        """,
+        (conversation_id, user_message_id, str(attempt_id)),
+    )
 
 
 async def purge_v2_batch(conn) -> int:

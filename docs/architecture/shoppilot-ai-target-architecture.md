@@ -134,7 +134,7 @@ structured_planner (1 LLM call -> RequestPlan, 8s cap, 1 attempt)
 ```
 
 ### Node, Edge, and State Specifications
-- **State Inputs/Outputs (`AgentState` v3):** `schema_version: 3`, `user_message_id`, `attempt_id`, `stage`, `active_topic`, `active_order_id`, `active_product_id`, `active_ticket_id`, `recent_entities`, `conversation_summary`. Authorization (`AIContext`) and DB pools remain in invocation-local `Runtime[Execution]`, **never** in checkpointed `AgentState`.
+- **State Inputs/Outputs (`AgentState` v3):** `schema_version: 3`, `user_message_id`, `attempt_id`, `stage`, `active_topic`, `active_order_id`, `active_product_id`, `active_ticket_id`, `recent_entities`, `conversation_summary`, `ordered_reference`, and `context_message_id` (the turn backing the context snapshot). Authorization (`AIContext`) and DB pools remain in invocation-local `Runtime[Execution]`, **never** in checkpointed `AgentState`.
 - **Conditional Routing:** Pure Python code-owned router functions inspect validated `RequestPlan` or fast-path match; no LLM-controlled arbitrary edges or unbounded loops (`recursion_limit <= 10`).
 - **Error Transitions:**
   - `AIContextError` / `ConversationScopeDenied` → fail closed (`403` / `404`), no checkpoint write.
@@ -255,18 +255,19 @@ Extend `shoppilot_checkpoint` (`AgentState` v3) + PostgreSQL `pending_confirmati
 | Field | Location | Type | Owner | Lifetime | Persistence | Revalidation Before Use? |
 |---|---|---|---|---|---|---|
 | `active_topic` | `AgentState` | `str \| None` | `ChatGraph` | Conversation | Checkpoint | Yes (corroborated against RAG/DB) |
-| `active_order_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until topic shift | Checkpoint | **Yes** (`require_order` + current status) |
-| `active_product_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until topic shift | Checkpoint | **Yes** (current `products` row) |
-| `active_ticket_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until topic shift | Checkpoint | **Yes** (`require_ticket` + current status) |
-| `recent_entities` | `AgentState` | `list[EntityRef]` (max 5) | `ChatGraph` | Sliding window | Checkpoint | **Yes** (DB ownership + state) |
-| `conversation_summary` | `conversations.summary` | `JSONB` (max 12 topics) | `conversation_memory` | Conversation | PostgreSQL | Treated as untrusted hint |
+| `active_order_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until replaced, ambiguous or inaccessible | Checkpoint | **Yes** (current customer ownership) |
+| `active_product_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until replaced, ambiguous or inaccessible | Checkpoint | **Yes** (current `products` row) |
+| `active_ticket_id` | `AgentState` | `UUID \| None` | `ChatGraph` | Until replaced, ambiguous or inaccessible | Checkpoint | **Yes** (current customer ownership) |
+| `recent_entities` | `AgentState` | `list[EntityRef]` (max 5) | `ChatGraph` | Most recent verified exposures | Checkpoint | **Yes** (DB ownership + state) |
+| `ordered_reference` | `AgentState` | Typed result kind and up to 10 position slots | `ChatGraph` | Until superseded or the topic becomes social/knowledge | Checkpoint | **Yes** (unavailable slots remain empty) |
+| `conversation_summary` | `AgentState`, `conversations.summary` | Bounded topic labels (max 12) | `ChatGraph`, `conversation_memory` | Conversation | Checkpoint and existing transcript summary | Untrusted hints |
 | `pending_confirmation` | `public.pending_confirmations` | Authoritative row | Confirmation Service | TTL (e.g., 10 min) | PostgreSQL | **Yes** (`FOR UPDATE` + `state_version` + `consumed_at IS NULL`) |
 
 ### Context Resolution Rules
-- **Multi-turn order follow-up** (*"What is my latest order?"* → *"How much did it cost?"* → *"Has it shipped?"* → *"Can I cancel it?"*): Turn 1 sets `active_order_id` in `AgentState` (and `messages.business_reference_ids`). Turns 2–4 resolve `"it"` via `active_order_id` (re-fetched from DB each turn) without requiring `chat_selection` regexes.
-- **Multi-turn policy follow-up** (*"What is the return policy?"* → *"What about after five days?"* → *"What about after ten days?"*): `active_topic = "return policy"` persists in `AgentState`; `structured_planner` sees `active_topic` + recent customer questions and emits `intent="knowledge", follow_up_to_previous=True`, bypassing the narrow `is_referential()` regex (`F-012`).
-- **Topic shift / Multiple entities:** Explicit UUID, SKU, or named entity in the current message overrides `active_*_id`. If multiple recent entities of the same type exist and the user says *"cancel it"* ambiguously, the planner sets `ambiguity_reason` and asks for clarification.
-- **Isolation & Concurrency:** `checkpoints.owned_thread` isolates state per `(customer_id, conversation_id)`. `ChatAdmissionRegistry` + `ChatLease` serialize concurrent sends within one conversation. Two simultaneous conversations have independent `thread_id`s and `pending_confirmations` rows.
+- **Verified read:** An authorized, successful read of one unambiguous record sets its typed pointer and topic. A result list with several matches (or more matches beyond the page) clears that type's pointer; it supplies ordered positions and bounded recent IDs. Recent IDs are deduplicated by `(type, id)` with newly shown IDs first. A topic change preserves other types' valid pointers. Count-only answers, incomplete return/refund checks, clarification, unsupported actions, and failed or denied reads do not establish or replace a reference. A greeting or unrelated social turn retains the topic and pointers and closes the positional window.
+- **Resolution:** Current-turn explicit UUID or grounded product name/SKU takes priority. An explicit ordinal uses the original result slots and cannot fall back to a different position or to recency. Otherwise use the current UI selection for product questions, then the verified pointer for the explicit resource type or current topic. Only unambiguous same-type prior results or recent candidates can fill a missing pointer; a missing selected or deleted resource is never replaced by an arbitrary recent ID. The resolver repeats authorization and current reads supply stock, price, totals and policy evidence.
+- **Knowledge:** A grounded knowledge answer sets a knowledge topic and closes the positional window. A verified general return-policy topic lets *“What about after five days?”* and *“How about after ten days?”* use the normal planner and RAG path without memory generation or rewriting. The checkpoint summary holds only bounded topic labels and mirrors available legacy summary topics; topic text and prior questions are untrusted and cannot establish authorization.
+- **Publication and isolation:** `checkpoints.owned_thread` isolates state per customer conversation. A graph snapshot remains provisional until its exact attempt is published in the assistant-message transaction, after the reply authorization fence. Compaction keeps the last eligible snapshot through interruption; replay does not rerun the graph. A late retry is bounded by its original transcript cutoff and cannot replace newer committed context. Existing `ChatAdmissionRegistry` / `ChatLease` serialize sends within the shared application process. Validated v2 heads remain readable with empty v3 defaults.
 
 ---
 

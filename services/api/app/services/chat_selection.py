@@ -8,6 +8,9 @@ from app.schemas import chat_tools as schema
 
 ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth")
 _ORDINAL = r"(?:number [0-9]+|# ?[0-9]+|[0-9]+(?:st|nd|rd|th)|" + "|".join(ORDINALS) + ")"
+_RESULT_POSITION = re.compile(
+    rf"(?<!\w)(?P<position>{_ORDINAL})(?=\s+(?:one|result|option|order|ticket|product|item)\b|$)"
+)
 _LATEST = r"latest|newest|most recent|last"
 _READ = r"(?:show(?: me)?|list|view|see|get|find|look up|display)"
 _POLITE = r"(?:(?:can|could|would|will) (?:you|i) )?(?:please )?"
@@ -106,9 +109,38 @@ def explicit_product_sku(text: str) -> str | None:
 
 def explicit_product_name(text: str) -> str | None:
     match = _NAMED_PRODUCT_ATTRIBUTE.fullmatch(text)
-    if match and len(match["target"].encode("utf-8")) <= 160 and not PRODUCT_POLICY_SUBJECT.search(text):
+    if (match and len(match["target"].encode("utf-8")) <= 160 and not PRODUCT_POLICY_SUBJECT.search(text)
+            and not _CONTEXT_PRODUCT.fullmatch(match["target"])):
         return match["target"]
     return None
+
+
+_CONTEXT_PRODUCT = re.compile(
+    r"(?:it|this|that|(?:my|the|this|that|selected) (?:product|item|one|order|ticket|support request)"
+    rf"|(?:the )?{_ORDINAL}(?: (?:one|result|option|product|item))?)"
+)
+_CATALOGUE_COUNT = re.compile(r"\b(?:how many|count (?:of )?|number of) (?:[\w-]+ ){0,4}products\b")
+
+
+def catalogue_count(text: str) -> bool:
+    return bool(_CATALOGUE_COUNT.search(text))
+
+
+def result_position(text: str) -> int | None:
+    matches = list(_RESULT_POSITION.finditer(text))
+    if len(matches) != 1:
+        return 0 if matches else None
+    return _position(matches[0]["position"])
+
+
+def _position(token: str) -> int:
+    if token in ORDINALS:
+        return ORDINALS.index(token) + 1
+    digits = re.search(r"[0-9]+", token)[0]
+    position = int(digits) if len(digits) <= 2 else 0
+    if token[-1].isalpha() and not token.endswith({1: "st", 2: "nd", 3: "rd"}.get(position, "th")):
+        return 0
+    return position
 
 
 def unsupported_action(text: str) -> str | None:
@@ -245,18 +277,8 @@ def _target(value: str, kind: str | None) -> Detail | None:
         return Detail("ticket", {"by": "sole_open"})
     if match := re.fullmatch(rf"(?:the |my )?(?P<number>{_ORDINAL}) (?:one|(?P<kind>{resource}))"
                              r"(?: (?:from|in) (?:that|the|my) list)?", value):
-        token = match["number"]
-        if token in ORDINALS:
-            position = ORDINALS.index(token) + 1
-        else:
-            digits = re.search(r"[0-9]+", token)[0]
-            position = int(digits) if len(digits) <= 2 else 0
-            if token[-1].isalpha():
-                suffix = {1: "st", 2: "nd", 3: "rd"}.get(position, "th")
-                if not token.endswith(suffix):
-                    position = 0
         target_kind = "ticket" if match["kind"] == "support request" else match["kind"]
-        return Detail(target_kind or kind, {"by": "reference", "position": position})
+        return Detail(target_kind or kind, {"by": "reference", "position": _position(match["number"])})
     if match := re.fullmatch(rf"(?:it|(?:this|that|the) (?:one|(?P<kind>{resource})))", value):
         target_kind = "ticket" if match["kind"] == "support request" else match["kind"]
         return Detail(target_kind or kind, {"by": "reference"})

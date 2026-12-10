@@ -408,6 +408,7 @@ def test_fast_paths_perform_zero_provider_calls_and_provider_failures_surface_ap
         return {"id": message_id, "role": "user", "content": "What was the total of my last purchase?", "created_at": now}
 
     monkeypatch.setattr(chat_graph.messages, "get_owned_message", owned_timeout_message)
+    monkeypatch.setattr(chat_graph.messages, "get_owned_reply", AsyncMock(return_value=None))
     limiters = ProviderLimiters(
         embedding_limit=1, generation_limit=1, rag_wait_seconds=2.0, ingestion_wait_seconds=2.0,
     )

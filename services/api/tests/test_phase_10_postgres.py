@@ -124,7 +124,7 @@ def test_incompatible_head_starts_fresh_and_preserves_history(
             "WHERE thread_id=%s ORDER BY checkpoint_id", (thread,),
         ).fetchall()
         assert len(snapshots) > 1 and all(item[0] != "old" for item in snapshots)
-        assert all(meta[checkpoints.GRAPH_VERSION_KEY] == 2 for _, _, meta in snapshots)
+        assert all(meta[checkpoints.GRAPH_VERSION_KEY] == checkpoints.GRAPH_VERSION for _, _, meta in snapshots)
         assert "schema_version" not in snapshots[0][1]["channel_values"]
         assert snapshots[-1][1]["channel_values"]["stage"] == "validated"
         assert snapshots[-1][1]["channel_values"]["user_message_id"] == result["user_message"]["id"]

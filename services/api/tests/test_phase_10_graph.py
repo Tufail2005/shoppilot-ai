@@ -247,9 +247,10 @@ def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, qu
         assert calls == ([tool] if tool else [])
         assert not provider.scoped_calls
         history = provider.calls[0][1]
-        assert all(str(identifier) not in json.dumps(history) for identifier in ids)
-        expected_kind = None if "latest" in question else prior_kind
-        assert history.get("verified_reference_kind") == expected_kind
+        assert history.get("previous_results") == (
+            {"kind": prior_kind, "ids": list(map(str, ids))} if prior_kind else None
+        )
+        assert history.get("verified_reference_kind") == prior_kind
 
     asyncio.run(exercise())
 
@@ -295,8 +296,12 @@ def test_compiled_routes_run_one_closed_handler(compiled, monkeypatch, question,
         assert [seen_route for seen_route, _ in outcomes] == [route]
         assert memory_reads == ([False] if calls else [])
         head = await saver.aget_tuple({"configurable": {"thread_id": "one-owned-thread"}})
-        assert head.checkpoint["channel_values"]["schema_version"] == 2
-        assert set(head.checkpoint["channel_values"]) == {"schema_version", "stage", "user_message_id", "attempt_id"}
+        assert head.checkpoint["channel_values"]["schema_version"] == 3
+        assert set(head.checkpoint["channel_values"]) == {
+            "schema_version", "stage", "user_message_id", "attempt_id",
+            "active_topic", "active_order_id", "active_product_id", "active_ticket_id",
+            "recent_entities", "conversation_summary",
+        }
         assert head.checkpoint["channel_values"]["stage"] == "validated"
 
     asyncio.run(exercise())

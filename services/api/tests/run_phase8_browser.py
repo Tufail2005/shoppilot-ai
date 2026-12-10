@@ -30,7 +30,7 @@ from tests.security_support import TEMP_PASSWORD, create_user, delete_user, user
 from tests.test_phase_7_chat_integration import _StubEmbedding, _parse_sse
 from tests.test_phase_9_memory import Providers, seed_pairs
 from app.core.rollback_chat_checkpoints import purge
-from app.repositories.checkpoints import GRAPH_VERSION_KEY
+from app.repositories.checkpoints import GRAPH_VERSION, GRAPH_VERSION_KEY
 from app.main import app
 from app.services import rag
 
@@ -611,7 +611,7 @@ def run_docker_api():
 
 
 def verify_phase10_rollback(api_dir):
-    """Run the archived Phase 10 container with Phase 11 data and V2 heads intact."""
+    """Run the archived Phase 10 container against current data and checkpoint heads."""
     stack_env = os.environ | {"E2E_BASE_URL": "http://127.0.0.1"}
     customer, other = create_user(), create_user()
     headers = user_headers(customer.access_token)
@@ -662,8 +662,8 @@ def verify_phase10_rollback(api_dir):
                                           (conversation,)).fetchone()[0]
                     checkpoints = conn.execute(
                         "SELECT checkpoint_id FROM shoppilot_checkpoint.checkpoints "
-                        "WHERE thread_id=%s AND metadata->>%s='2' ORDER BY checkpoint_id",
-                        (thread, GRAPH_VERSION_KEY),
+                        "WHERE thread_id=%s AND metadata->>%s=%s ORDER BY checkpoint_id",
+                        (thread, GRAPH_VERSION_KEY, str(GRAPH_VERSION)),
                     ).fetchall()
                     last = checkpoints[0 if index == 1 else -2][0]
                     conn.execute("DELETE FROM shoppilot_checkpoint.checkpoints WHERE thread_id=%s AND checkpoint_id>%s",
@@ -741,8 +741,8 @@ def verify_phase9_rollback(api_dir):
                 (summary, watermark, conversation),
             )
         with server([sys.executable, "-B", "-m", "tests.run_phase8_browser", "--api", str(port)],
-                    cwd=api_dir, env=stack_env) as v2:
-            wait_for(f"{url}/health/db", v2)
+                    cwd=api_dir, env=stack_env) as current:
+            wait_for(f"{url}/health/db", current)
             committed = post(reply_key, "Thank you")["assistant_message"]
             feedback = httpx.post(f"{url}/messages/{committed['id']}/feedback", headers=headers,
                                   json={"rating": 1}, timeout=10)
@@ -752,12 +752,11 @@ def verify_phase9_rollback(api_dir):
             thread = conn.execute(
                 "SELECT thread_id FROM shoppilot_checkpoint.threads WHERE conversation_id=%s", (conversation,),
             ).fetchone()[0]
-            # Keep an actual input-only V2 head, with its pending write, to
-            # exercise the fence that V1's application-channel test cannot see.
+            # Keep the current writer's input-only head, including its pending write.
             input_id, input_channels = conn.execute(
                 "SELECT checkpoint_id,checkpoint->'channel_values' FROM shoppilot_checkpoint.checkpoints "
-                "WHERE thread_id=%s AND metadata->>%s='2' ORDER BY checkpoint_id LIMIT 1",
-                (thread, GRAPH_VERSION_KEY),
+                "WHERE thread_id=%s AND metadata->>%s=%s ORDER BY checkpoint_id LIMIT 1",
+                (thread, GRAPH_VERSION_KEY, str(GRAPH_VERSION)),
             ).fetchone()
             assert "schema_version" not in input_channels
             conn.execute("DELETE FROM shoppilot_checkpoint.checkpoints WHERE thread_id=%s AND checkpoint_id<>%s",
@@ -805,7 +804,7 @@ asyncio.run(uvicorn.Server(uvicorn.Config(app, port=PORT)).serve(), loop_factory
                                 (conversation,)).fetchone() == (summary, watermark)
             assert conn.execute("SELECT count(*) FROM public.messages WHERE conversation_id=%s",
                                 (conversation,)).fetchone() == (26,)
-        print(f"Exact Phase 9 ({PHASE_9_BASELINE[:7]}) replayed V2 history and answered a fresh retry after checkpoint-only rollback.")
+        print(f"Exact Phase 9 ({PHASE_9_BASELINE[:7]}) replayed current chat history and answered a fresh retry after checkpoint-only rollback.")
     finally:
         delete_user(user)
 

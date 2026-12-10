@@ -26,7 +26,7 @@ from app.schemas import chat_tools as schema
 from app.schemas.tickets import TicketOut
 from app.services import orders, ownership, tickets
 from app.services.chat_selection import (
-    ORDINALS, PRODUCT_ATTRIBUTE, PRODUCT_POLICY_SUBJECT, conflicting_request, explicit_product_sku,
+    ORDINALS, PRODUCT_ATTRIBUTE, PRODUCT_POLICY_SUBJECT, catalogue_count, conflicting_request, explicit_product_sku,
     explicit_read_variant, generic_product_question, list_request, normalized_request,
     selected_product_detail_question, unsupported_action,
 )
@@ -96,16 +96,22 @@ def page(model, args, rows, *, kind=None):
             evidence, more)
 
 
-async def search_products(cursor, customer, args, *unused, product_id=None, exact_sku=False, prefer_sku=False):
+async def _catalog_rows(cursor, args, *, product_id=None, exact_sku=False, prefer_sku=False, count_only=False):
     lower, upper = args.min_price, args.max_price
-    rows = await products.search_catalog(
+    return await products.search_catalog(
         cursor, query=args.query, category=args.category,
         minimum=Decimal(lower.amount) if lower else None,
         maximum=Decimal(upper.amount) if upper else None,
         lower_inclusive=lower is None or lower.comparison == "gte",
         upper_inclusive=upper is None or upper.comparison == "lte",
         limit=args.limit + 1, offset=args.offset,
-        product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku,
+        product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku, count_only=count_only,
+    )
+
+
+async def search_products(cursor, customer, args, *unused, product_id=None, exact_sku=False, prefer_sku=False):
+    rows = await _catalog_rows(
+        cursor, args, product_id=product_id, exact_sku=exact_sku, prefer_sku=prefer_sku,
     )
     records = [
         schema.Product(**(row | {
@@ -615,9 +621,14 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
                                     PRODUCT_ATTRIBUTE.search(text_norm) and not PRODUCT_POLICY_SUBJECT.search(text_norm)
                                 ),
                             }
-                    value, evidence, truncated = await definition.adapter(
-                        cursor, context.customer_id, args, scope, cutoff, **arguments,
-                    )
+                    if tool is Tool.SEARCH_PRODUCTS and catalogue_count(text_norm):
+                        counts = await _catalog_rows(cursor, args, count_only=True)
+                        value, evidence, truncated = None, Evidence(), False
+                        total_count = counts[0]["total"]
+                    else:
+                        value, evidence, truncated = await definition.adapter(
+                            cursor, context.customer_id, args, scope, cutoff, **arguments,
+                        )
                     if tool is Tool.LIST_ORDERS:
                         total_count = (
                             len(value.rows)

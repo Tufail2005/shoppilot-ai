@@ -1241,6 +1241,9 @@ class TestWorkerMetrics:
             await _wait_until(lambda: not limiters._inflight)
             await asyncio.sleep(0.05)
 
+            with pytest.raises(ProviderShutdownError):
+                await caller
+
         asyncio.run(scenario())
 
         assert _count(

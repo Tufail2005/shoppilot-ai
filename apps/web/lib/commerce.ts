@@ -155,6 +155,61 @@ export function getAdminOrder(token: string, id: string) {
   return authenticatedJson<OrderDetail>(`/orders/${id}?include_customer_label=true`, token);
 }
 
+export type FulfilmentTargetStatus = "processing" | "shipped" | "delivered";
+
+export type FulfilmentAction = {
+  targetStatus: FulfilmentTargetStatus;
+  label: string;
+  confirmTitle: string;
+  confirmLabel: string;
+};
+
+const FULFILMENT_ACTIONS: Record<string, FulfilmentAction> = {
+  confirmed: {
+    targetStatus: "processing",
+    label: "Mark as Processing",
+    confirmTitle: "Confirm fulfilment update",
+    confirmLabel: "Mark as Processing",
+  },
+  processing: {
+    targetStatus: "shipped",
+    label: "Mark as Shipped",
+    confirmTitle: "Confirm fulfilment update",
+    confirmLabel: "Mark as Shipped",
+  },
+  shipped: {
+    targetStatus: "delivered",
+    label: "Mark as Delivered",
+    confirmTitle: "Confirm fulfilment update",
+    confirmLabel: "Mark as Delivered",
+  },
+};
+
+export function nextFulfilmentAction(status: string): FulfilmentAction | null {
+  return FULFILMENT_ACTIONS[status] ?? null;
+}
+
+export function advanceAdminOrderStatus(
+  token: string,
+  id: string,
+  targetStatus: FulfilmentTargetStatus,
+  signal?: AbortSignal,
+  browser = true,
+) {
+  return authenticatedJson<OrderDetail>(
+    `/admin/orders/${id}/status`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: targetStatus }),
+      signal,
+    },
+    browser,
+    true,
+  );
+}
+
 export function getTicket(token: string, id: string) {
   return authenticatedJson<Ticket>(customerView(`/tickets/${id}`), token);
 }

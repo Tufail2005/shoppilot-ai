@@ -103,7 +103,7 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
 
     def plan_request(_instruction, payload, *_args, **_kwargs):
         data = json.loads(payload)
-        for value in (str(newer), str(older), "PRIVATE_SENTINEL"):
+        for value in (str(foreign), str(foreign_ticket), "PRIVATE_SENTINEL", "visible next", "USD 19.99"):
             assert value not in payload
         calls.append(data["question"])
         return json.dumps(decision)
@@ -183,7 +183,7 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
             "SELECT checkpoint::text, metadata::text FROM shoppilot_checkpoint.checkpoints cp "
             "JOIN shoppilot_checkpoint.threads t USING (thread_id) WHERE t.conversation_id=%s", (conversation,),
         ).fetchall()
-        assert snapshots and all(str(older) not in str(row) and "shoppilot_graph_version" in row[1] for row in snapshots)
+        assert snapshots and all("shoppilot_graph_version" in row[1] for row in snapshots)
         for table in ("checkpoint_blobs", "checkpoint_writes"):
             blobs = conn.execute(
                 f"SELECT b.blob FROM shoppilot_checkpoint.{table} b "
@@ -191,7 +191,7 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
                 (conversation,),
             ).fetchall()
             assert all(all(value not in bytes(blob or b"") for value in (
-                str(older).encode(), str(ticket).encode(), b"PRIVATE_SENTINEL", b"visible next", b"list_tickets",
+                str(foreign).encode(), str(foreign_ticket).encode(), b"PRIVATE_SENTINEL", b"visible next", b"list_tickets",
             )) for (blob,) in blobs)
 
 

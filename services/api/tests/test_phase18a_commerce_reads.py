@@ -156,7 +156,7 @@ def test_label_function_exact_privilege_and_bounds(db):
     assert not db.execute(
         "select has_column_privilege('shoppilot_api','public.profiles','full_name','SELECT')"
     ).fetchone()[0]
-    for schema, expected in [("public", 15), ("shoppilot_ticket", 8),
+    for schema, expected in [("public", 17), ("shoppilot_ticket", 8),
                              ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "

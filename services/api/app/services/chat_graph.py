@@ -22,13 +22,17 @@ from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
 from app.core.observability import provider_metrics
 from app.repositories import checkpoints, conversation_memory, messages, products
-from app.services import chat_selection, chat_synthesis, chat_tools, plan_resolver, rag, structured_planner
+from app.schemas.rag import validate_rag_query
+from app.services import (
+    chat_selection, chat_synthesis, chat_tools, ownership, plan_resolver, rag, rag_policy, structured_planner, tickets,
+)
 from app.services.ai_context import (
     AICapability, AIContext, AIContextError, ConversationScopeDenied, build_customer_request_context,
 )
 from app.services.chat_intent import social_reply
 from app.services.conversation_memory import (
-    MemoryWork, classification_history, is_referential, observe, reformulate, summarize,
+    MemoryWork, classification_history, is_referential, normalized_policy_followup, observe,
+    reformulate, stored_topics, summarize,
 )
 from app.services.generation import RagAnswer
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
@@ -49,11 +53,32 @@ class CheckpointUnavailable(Exception):
     """An owned checkpoint operation did not complete."""
 
 
+MAX_RECENT_ENTITIES = 5
+MAX_ACTIVE_TOPIC_BYTES = 96
+MAX_SUMMARY_TOPICS = 12
+
+
+class RecentEntity(TypedDict):
+    type: Literal["order", "product", "ticket"]
+    id: str
+
+
 class AgentState(TypedDict):
-    schema_version: Literal[2]
+    schema_version: Literal[3]
     user_message_id: str
     attempt_id: str
     stage: Literal["start", "loaded", "prepared", "classified", "handled", "synthesized", "validated"]
+    active_topic: str | None
+    active_order_id: str | None
+    active_product_id: str | None
+    active_ticket_id: str | None
+    recent_entities: list[RecentEntity]
+    conversation_summary: list[str]
+    context_message_id: str
+    ordered_reference: tuple[str, tuple[str | None, ...]] | None
+
+
+_ACTIVE_FIELDS = {"order": "active_order_id", "product": "active_product_id", "ticket": "active_ticket_id"}
 
 
 class ReplyTemplate(Enum):
@@ -114,10 +139,6 @@ _TEMPLATES = {
     "unsupported": {ReplyTemplate.UNSUPPORTED},
 }
 
-_REFERENCE_HINT = re.compile(
-    r"\b(?:it|that|this|one|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth"
-    r"|number [0-9]+|[0-9]+(?:st|nd|rd|th))\b|#[0-9]+\b"
-)
 _GENERATED_LINK_OR_MARKUP = re.compile(
     r"\b(?:[a-z][a-z0-9+.-]*://|mailto:|tel:|javascript:|data:)"
     r"|\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}\b"
@@ -138,8 +159,9 @@ class Execution:
     fast_social: Literal["greeting", "thanks"] | None = None
     classifier_history: str = ""
     reference_kind: str | None = None
-    reference_count: int = 0
-    previous_reference: tuple[str, tuple[uuid.UUID, ...]] | None = None
+    previous_reference: tuple[str, tuple[uuid.UUID | None, ...]] | None = None
+    stale_active_types: frozenset[str] = frozenset()
+    active_topic: str | None = None
     planner_result: structured_planner.PlannerResult | None = None
     resolution: plan_resolver.PlanResolutionResult | None = None
     route: Route | None = None
@@ -196,6 +218,8 @@ def _safe_node(function):
             raise RuntimeError("Chat graph node failed") from None
         except asyncio.CancelledError:
             raise
+        except CheckpointUnavailable:
+            raise
         except _DB_ERRORS:
             raise CheckpointUnavailable("Chat database unavailable") from None
         except Exception:
@@ -221,12 +245,114 @@ async def _read_memory(execution: Execution, *, include_older: bool) -> None:
         observe("memory_load", "ok")
 
 
+def _parse_uuid(value: object) -> uuid.UUID | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value.strip())
+    except ValueError:
+        return None
+
+
+def _normalize_uuid_str(value: object) -> str | None:
+    parsed = _parse_uuid(value)
+    return str(parsed) if parsed is not None else None
+
+
+def _normalize_topic(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = " ".join(value.split())
+    if not cleaned or any(unicodedata.category(ch).startswith("C") for ch in cleaned):
+        return None
+    if len(cleaned.encode("utf-8")) > MAX_ACTIVE_TOPIC_BYTES:
+        return None
+    return cleaned
+
+
+def _normalize_recent_entities(value: object) -> list[RecentEntity]:
+    if not isinstance(value, list):
+        return []
+    normalized: list[RecentEntity] = []
+    seen: set[tuple[str, str]] = set()
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        entity_type = item.get("type")
+        entity_id = _normalize_uuid_str(item.get("id"))
+        if not isinstance(entity_type, str) or entity_type not in _ACTIVE_FIELDS or entity_id is None:
+            continue
+        key = (entity_type, entity_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append({"type": entity_type, "id": entity_id})
+        if len(normalized) >= MAX_RECENT_ENTITIES:
+            break
+    return normalized
+
+
+def _normalize_summary(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    topics: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        topic = _normalize_topic(item)
+        if topic is None:
+            continue
+        key = topic.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        topics.append(topic)
+        if len(topics) >= MAX_SUMMARY_TOPICS:
+            break
+    return topics
+
+
+async def _verify_persisted_entity(
+    cursor, auth: AIContext, entity_type: Literal["order", "product", "ticket"], entity_id: uuid.UUID,
+) -> bool:
+    capability = {
+        "order": AICapability.READ_ORDER,
+        "product": AICapability.SEARCH_PRODUCTS,
+        "ticket": AICapability.READ_TICKET,
+    }[entity_type]
+    if not auth.has_capability(capability):
+        return False
+    try:
+        if entity_type == "product":
+            return await products.get_product_by_id(cursor, product_id=entity_id) is not None
+        if entity_type == "order":
+            await ownership.assert_can_access_order(
+                cursor, user_id=auth.customer_id, order_id=entity_id, customer_view=True,
+            )
+            return True
+        await tickets.get_ticket(
+            cursor, user_id=auth.customer_id, ticket_id=entity_id, customer_view=True, summary_only=True,
+        )
+        return True
+    except HTTPException:
+        return False
+    except (TimeoutError, *_DB_ERRORS):
+        raise CheckpointUnavailable("Chat database unavailable") from None
+
+
 @_safe_node
-async def load_verified_memory(state: AgentState, runtime: Runtime[Execution]):
+async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
     execution = runtime.context
     work = execution.work
     if state["user_message_id"] != str(execution.message_id):
         raise RuntimeError("Graph input did not match the committed message")
+
+    active_topic = _normalize_topic(state.get("active_topic"))
+    raw_order_id = _normalize_uuid_str(state.get("active_order_id"))
+    raw_product_id = _normalize_uuid_str(state.get("active_product_id"))
+    raw_ticket_id = _normalize_uuid_str(state.get("active_ticket_id"))
+    raw_recent = _normalize_recent_entities(state.get("recent_entities"))
+    conversation_summary = _normalize_summary(state.get("conversation_summary"))
+
     async with execution.pool.connection() as conn, conn.cursor() as cursor:
         if execution.authorization is None:
             try:
@@ -238,6 +364,13 @@ async def load_verified_memory(state: AgentState, runtime: Runtime[Execution]):
                 raise HTTPException(404, "Conversation not found") from None
             except AIContextError:
                 raise HTTPException(403, "Insufficient permissions") from None
+        elif (
+            not isinstance(execution.authorization, AIContext)
+            or execution.authorization.customer_id != execution.scope["customer"]
+            or execution.authorization.conversation_id != execution.scope["conversation"]
+        ):
+            raise HTTPException(403, "Insufficient permissions")
+
         row = await messages.get_owned_message(
             cursor, conversation_id=execution.scope["conversation"],
             user_id=execution.scope["customer"], message_id=execution.message_id,
@@ -245,43 +378,46 @@ async def load_verified_memory(state: AgentState, runtime: Runtime[Execution]):
         if row is None or row["role"] != "user" or row["content"] != work.question:
             raise HTTPException(404, "Conversation not found")
         work.cutoff = conversation_memory.message_key(row)
+        if "context_message_id" in state:
+            source_id = _parse_uuid(state["context_message_id"])
+            source = await messages.get_owned_reply(
+                cursor, conversation_id=execution.scope["conversation"],
+                user_id=execution.scope["customer"], reply_to_message_id=source_id,
+            ) if source_id else None
+            if source is None or conversation_memory.message_key(source) >= work.cutoff:
+                active_topic, conversation_summary, raw_recent = None, [], []
+                raw_order_id = raw_product_id = raw_ticket_id = None
+                state = {}
 
-    execution.fast_social = social_reply(work.question)
-    if execution.fast_social is None:
-        await _read_memory(execution, include_older=is_referential(work.question))
-    return {"stage": "loaded"}
+        verified_cache: dict[tuple[str, str], bool] = {}
 
+        async def _is_valid(entity_type: Literal["order", "product", "ticket"], entity_id_str: str | None) -> str | None:
+            if entity_id_str is None:
+                return None
+            key = (entity_type, entity_id_str)
+            if key not in verified_cache:
+                verified_cache[key] = await _verify_persisted_entity(
+                    cursor, execution.authorization, entity_type, uuid.UUID(entity_id_str),
+                )
+            return entity_id_str if verified_cache[key] else None
 
-@_safe_node
-async def prepare_conversational_context(state: AgentState, runtime: Runtime[Execution]):
-    execution = runtime.context
-    if execution.fast_social is None:
-        execution.classifier_history = classification_history(execution.work)
-        text = chat_selection.normalized_request(execution.work.question)
-        detail = chat_selection.business_detail(text, indirect=True)
-        needs_prior_ref = (
-            (detail is not None and detail[1].selector["by"] == "reference")
-            or is_referential(execution.work.question)
-            or bool(_REFERENCE_HINT.search(text))
+        active_order_id = await _is_valid("order", raw_order_id)
+        active_product_id = await _is_valid("product", raw_product_id)
+        active_ticket_id = await _is_valid("ticket", raw_ticket_id)
+        execution.stale_active_types = frozenset(
+            kind for kind, original, verified in (
+                ("order", raw_order_id, active_order_id), ("product", raw_product_id, active_product_id),
+                ("ticket", raw_ticket_id, active_ticket_id),
+            ) if original is not None and verified is None
         )
-        if needs_prior_ref:
-            try:
-                async with asyncio.timeout(.75), execution.pool.connection() as conn, conn.cursor() as cursor:
-                    row = await conversation_memory.previous_business_reference(
-                        cursor, execution.scope, execution.work.cutoff,
-                    )
-            except (TimeoutError, *_DB_ERRORS):
-                observe("memory_load", "fallback")
-            else:
-                if row and row[0] in {"order", "order_list", "ticket", "ticket_list"} and row[1]:
-                    execution.reference_kind, execution.reference_count = row[0], len(row[1])
-                    execution.previous_reference = (row[0], tuple(row[1]))
-                    history = json.loads(execution.classifier_history)
-                    history["verified_reference_kind"] = execution.reference_kind
-                    execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+        recent_entities: list[RecentEntity] = []
+        for entry in raw_recent:
+            if await _is_valid(entry["type"], entry["id"]) is not None:
+                recent_entities.append(entry)
+
         if execution.work.product_id is not None:
             try:
-                async with asyncio.timeout(.75), execution.pool.connection() as conn, conn.cursor() as cursor:
+                async with asyncio.timeout(.75):
                     product_row = await products.get_product_by_id(
                         cursor, product_id=execution.work.product_id,
                     )
@@ -294,10 +430,56 @@ async def prepare_conversational_context(state: AgentState, runtime: Runtime[Exe
                         "sku": product_row["sku"],
                         "name": product_row["name"],
                     }
-                    history = json.loads(execution.classifier_history)
-                    history["selected_product"] = execution.selected_product
-                    execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
-    return {"stage": "prepared"}
+
+        execution.fast_social = social_reply(work.question)
+        if execution.fast_social is None:
+            ref_row = state.get("ordered_reference")
+            if "ordered_reference" not in state:
+                ref_row = await conversation_memory.previous_business_reference(cursor, execution.scope, work.cutoff)
+            if (
+                isinstance(ref_row, (list, tuple)) and len(ref_row) == 2
+                and isinstance(ref_row[0], str) and ref_row[0] in plan_resolver.REFERENCE_TYPES
+                and isinstance(ref_row[1], (list, tuple)) and ref_row[1]
+            ):
+                kind = ref_row[0]
+                entity_type = plan_resolver.REFERENCE_TYPES[kind]
+                verified = []
+                for raw in ref_row[1][:10]:
+                    value = _normalize_uuid_str(str(raw))
+                    valid = await _is_valid(entity_type, value)
+                    # Keep unavailable slots so later positions do not move.
+                    verified.append(_parse_uuid(valid))
+                execution.previous_reference = (kind, tuple(verified))
+                if any(verified):
+                    execution.reference_kind = kind
+
+    execution.active_topic = active_topic
+    if execution.fast_social is None:
+        await _read_memory(execution, include_older=is_referential(work.question))
+        memory_topics = stored_topics(execution.work)
+        if memory_topics:
+            conversation_summary = _normalize_summary(memory_topics + conversation_summary)
+        execution.classifier_history = classification_history(execution.work)
+        if execution.reference_kind:
+            history = json.loads(execution.classifier_history)
+            history["verified_reference_kind"] = execution.reference_kind
+            execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+        if execution.selected_product is not None:
+            history = json.loads(execution.classifier_history)
+            history["selected_product"] = execution.selected_product
+            execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+    return {
+        "stage": "prepared",
+        "active_topic": active_topic,
+        "active_order_id": active_order_id,
+        "active_product_id": active_product_id,
+        "active_ticket_id": active_ticket_id,
+        "recent_entities": recent_entities,
+        "conversation_summary": conversation_summary,
+        **({"ordered_reference": (
+            execution.previous_reference[0], tuple(str(uid) if uid else None for uid in execution.previous_reference[1]),
+        )} if execution.previous_reference is not None else {}),
+    }
 
 
 def _route_for_resolution(
@@ -330,6 +512,36 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
     if execution.authorization is None:
         raise RuntimeError("Chat authorization not initialized")
     work = execution.work
+    active_order_id = _parse_uuid(state.get("active_order_id"))
+    active_product_id = _parse_uuid(state.get("active_product_id"))
+    active_ticket_id = _parse_uuid(state.get("active_ticket_id"))
+    recent = _normalize_recent_entities(state.get("recent_entities"))
+    verified_orders = {uuid.UUID(e["id"]) for e in recent if e["type"] == "order"}
+    verified_products = {uuid.UUID(e["id"]) for e in recent if e["type"] == "product"}
+    verified_tickets = {uuid.UUID(e["id"]) for e in recent if e["type"] == "ticket"}
+    if active_order_id is not None:
+        verified_orders.add(active_order_id)
+    if active_product_id is not None:
+        verified_products.add(active_product_id)
+    if active_ticket_id is not None:
+        verified_tickets.add(active_ticket_id)
+
+    res_ctx = plan_resolver.PlanResolutionContext(
+        question=work.question,
+        cutoff=work.cutoff,
+        selected_product_id=execution.selected_product_id,
+        active_product_id=active_product_id,
+        active_order_id=active_order_id,
+        active_ticket_id=active_ticket_id,
+        previous_reference=execution.previous_reference,
+        verified_product_ids=frozenset(verified_products),
+        verified_order_ids=frozenset(verified_orders),
+        verified_ticket_ids=frozenset(verified_tickets),
+        active_topic=execution.active_topic,
+        stale_active_types=execution.stale_active_types,
+        prior_reference_loaded=True,
+        selected_product_unavailable=work.product_id is not None and execution.selected_product_id is None,
+    )
     planner_result = await structured_planner.plan_request(
         work.provider,
         work.limiters,
@@ -338,17 +550,19 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
         selected_product_id=execution.selected_product_id,
         selected_product=execution.selected_product,
         verified_reference_kind=execution.reference_kind,
+        verified_context={
+            "active_topic": res_ctx.active_topic,
+            "active_entities": {kind: state[field] for kind, field in _ACTIVE_FIELDS.items() if state.get(field)},
+            "recent_entities": recent,
+            "previous_results": ({
+                "kind": execution.previous_reference[0], "ids": execution.previous_reference[1],
+            } if execution.previous_reference else None),
+            "selected_product_unavailable": res_ctx.selected_product_unavailable,
+            "conversation_summary": state.get("conversation_summary", []),
+        },
         deadline_at=work.deadline_at,
     )
     execution.planner_result = planner_result
-
-    res_ctx = plan_resolver.PlanResolutionContext(
-        question=work.question,
-        cutoff=work.cutoff,
-        selected_product_id=execution.selected_product_id,
-        active_product_id=execution.selected_product_id,
-        previous_reference=execution.previous_reference,
-    )
     if execution.pool is not None:
         async with execution.pool.connection() as conn, conn.cursor() as cursor:
             await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -383,12 +597,23 @@ def _require(execution: Execution, capability: AICapability) -> AIContext:
 async def _answer_with_secured_rag(execution: Execution) -> Grounded | Abstention:
     authorization = _require(execution, AICapability.READ_PUBLIC_KNOWLEDGE)
     work = execution.work
-    if is_referential(work.question):
+    query = work.question
+    plan = execution.planner_result.plan if execution.planner_result else None
+    elapsed = normalized_policy_followup(query)
+    if (
+        execution.active_topic == "return policy" and plan is not None and plan.follow_up_to_previous
+        and plan.intent == "knowledge" and elapsed is not None
+    ):
+        query = elapsed
+        work.topic_hint = "return policy"
+        work.retrieval_query = validate_rag_query(f"{query}\nReferenced topic: return policy")
+        work.require_topic = True
+    elif is_referential(work.question):
         await summarize(work)
         await reformulate(work)
     answer = await rag.answer_query(
         execution.pool, execution.embedding_provider, work.provider,
-        query=work.question, user_role=authorization.actor_type, limiters=work.limiters,
+        query=query, user_role=authorization.actor_type, limiters=work.limiters,
         deadline_at=work.deadline_at, retrieval_query=work.retrieval_query,
         topic_hint=work.topic_hint, require_topic=work.require_topic, chat_scope=True,
     )
@@ -606,6 +831,7 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
     execution = runtime.context
     response, route = execution.response, execution.route
     rag_route = isinstance(_resolved_execution(execution), plan_resolver.ResolvedRagExecution)
+    transition = {}
     if rag_route and isinstance(response, Grounded) and response.answer.answer.strip() and response.answer.citations:
         if _GENERATED_LINK_OR_MARKUP.search(unicodedata.normalize("NFKC", response.answer.answer)):
             execution.answer = RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ())
@@ -613,6 +839,13 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
         else:
             execution.answer = response.answer
             outcome = "grounded"
+            question = execution.work.question
+            topic = "return policy" if (
+                rag_policy.is_general_return_question(question) or execution.work.topic_hint == "return policy"
+            ) else "knowledge"
+            transition["active_topic"] = topic
+            if state.get("ordered_reference"):
+                transition["ordered_reference"] = None
     elif rag_route and isinstance(response, Abstention):
         if chat_selection.is_cancellation_info_question(chat_selection.normalized_request(execution.work.question)):
             execution.answer = RagAnswer(
@@ -637,12 +870,31 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
         execution.business_evidence = response.evidence if ids else None
         execution.business_reference_kind = kind
         execution.business_reference_ids = ids
+        counted_records = response.tool in {chat_tools.Tool.LIST_ORDERS, chat_tools.Tool.LIST_TICKETS} and (
+            chat_synthesis._COUNT_Q.search(execution.work.question) is not None
+        )
+        if response.result.outcome == "ok" and not counted_records:
+            if response.tool is chat_tools.Tool.SEARCH_PRODUCTS:
+                kind = "product_list"
+                ids = tuple(row.id for row in response.result.payload.rows)
+            if kind and ids:
+                entity_type = plan_resolver.REFERENCE_TYPES[kind]
+                refs = [{"type": entity_type, "id": str(value)} for value in ids]
+                single = len(refs) == 1 and not response.truncated
+                transition.update({
+                    "active_topic": entity_type,
+                    _ACTIVE_FIELDS[entity_type]: refs[0]["id"] if single else None,
+                    "recent_entities": _normalize_recent_entities(refs + state.get("recent_entities", [])),
+                    "ordered_reference": (kind, tuple(ref["id"] for ref in refs)),
+                })
         outcome = {"ok": "business", "incomplete": "business_incomplete"}.get(
             response.result.outcome, "business_unavailable",
         )
     elif isinstance(response, ReplyTemplate) and response in _TEMPLATES.get(route, ()):
         execution.answer = RagAnswer(response.value, ())
         outcome = {"chitchat": "chitchat", "clarify": "clarified"}.get(route, "limited")
+        if route == "chitchat" and state.get("ordered_reference"):
+            transition["ordered_reference"] = None
     elif isinstance(response, ResolutionNotice) and route == "resolution_failure":
         execution.answer = RagAnswer(response.text, ())
         outcome = response.outcome
@@ -650,7 +902,13 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
         _observe_handler(route, "failed")
         raise RuntimeError("Invalid chat handler response")
     _observe_handler(route, outcome)
-    return {"stage": "validated"}
+    if "active_topic" in transition:
+        transition["conversation_summary"] = _normalize_summary(
+            [transition["active_topic"], *state.get("conversation_summary", [])],
+        )
+    if transition or state.get("context_message_id") or state.get("ordered_reference"):
+        transition["context_message_id"] = str(execution.message_id)
+    return {"stage": "validated", **transition}
 
 
 class ChatGraph:
@@ -658,7 +916,7 @@ class ChatGraph:
         self.pool = checkpoint_pool
         builder = StateGraph(AgentState, context_schema=Execution)
         previous = START
-        for node in (load_verified_memory, prepare_conversational_context, plan_and_resolve):
+        for node in (load_and_authorize, plan_and_resolve):
             builder.add_node(node.__name__, node)
             builder.add_edge(previous, node.__name__)
             previous = node.__name__
@@ -684,14 +942,6 @@ class ChatGraph:
     async def run(self, execution: Execution) -> RagAnswer:
         scope = execution.scope
         async with execution.pool.connection() as conn, conn.cursor() as cursor:
-            try:
-                execution.authorization = await build_customer_request_context(
-                    cursor, user_id=scope["customer"], conversation_id=scope["conversation"],
-                )
-            except ConversationScopeDenied:
-                raise HTTPException(404, "Conversation not found") from None
-            except AIContextError:
-                raise HTTPException(403, "Insufficient permissions") from None
             thread_id = await checkpoints.owned_thread(
                 cursor, conversation_id=scope["conversation"], customer_id=scope["customer"],
             )
@@ -719,10 +969,18 @@ class ChatGraph:
             with tracing_context(enabled=False):
                 result = await self.graph.ainvoke(
                     initial,
-                    {"configurable": {"thread_id": thread_id}, "recursion_limit": 8},
+                    {"configurable": {"thread_id": thread_id}, "recursion_limit": 8,
+                     "metadata": {"context_pending": True}},
                     context=execution, durability="sync",
                 )
-            if result != initial | {"stage": "validated"} or execution.answer is None:
+            if (
+                not isinstance(result, dict)
+                or result.get("schema_version") != checkpoints.GRAPH_VERSION
+                or result.get("user_message_id") != str(execution.message_id)
+                or result.get("attempt_id") != str(execution.attempt_id)
+                or result.get("stage") != "validated"
+                or execution.answer is None
+            ):
                 raise RuntimeError("Graph output did not match the current attempt")
         except asyncio.CancelledError:
             observe("graph", "cancelled")

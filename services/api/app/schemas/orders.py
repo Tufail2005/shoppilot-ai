@@ -7,6 +7,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 OrderStatus = Literal["pending", "confirmed", "processing", "shipped", "delivered", "cancelled", "refunded"]
+FulfilmentTargetStatus = Literal["processing", "shipped", "delivered"]
+
+
+class AdminOrderStatusUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: FulfilmentTargetStatus
 
 
 class OrderCreateItemIn(BaseModel):

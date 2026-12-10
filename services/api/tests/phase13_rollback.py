@@ -21,8 +21,9 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
+from app.repositories.checkpoints import GRAPH_VERSION, GRAPH_VERSION_KEY
 from tests.conftest import ADMIN_DATABASE_URL, _require_isolated_stack
-from tests.run_phase8_browser import GRAPH_VERSION_KEY, WEB, _parse_sse, free_port, server, wait_for
+from tests.run_phase8_browser import WEB, _parse_sse, free_port, server, wait_for
 from tests.security_support import TEMP_PASSWORD, create_user, user_headers
 from tests.test_phase_12_financial_facts import (
     complete_refund, confirm_refund, enqueue_refund_ticket, refund_claim, seed_current_order,
@@ -518,13 +519,13 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
         "select thread_id from shoppilot_checkpoint.threads where conversation_id=%s", (conversation,),
     ).fetchone()[0]
 
-    def checkpoints():
+    def checkpoints(version):
         return db.execute(
             "select checkpoint_ns,checkpoint_id from shoppilot_checkpoint.checkpoints "
-            "where thread_id=%s and metadata->>%s='2'", (thread, GRAPH_VERSION_KEY),
+            "where thread_id=%s and metadata->>%s=%s", (thread, GRAPH_VERSION_KEY, str(version)),
         ).fetchall()
 
-    checkpoints_before = checkpoints()
+    checkpoints_before = checkpoints(GRAPH_VERSION)
     assert checkpoints_before
     durable = ("jobs", "ticket_operations", "escalation_decisions", "refund_decisions")
 
@@ -596,10 +597,12 @@ def exercise(db, apis, webs, current_api, historical_api, historical_web, old_cl
     assert request("POST", "/tickets", code=201, body=during_body).json()["id"] == during
     assert db.execute("select generation,status,work_scope from shoppilot_ticket.jobs where ticket_id=%s",
                       (during,)).fetchall() == [(1, "queued", "standard")]
-    # The chat writer compacts to the v2 head before each send, so the older
-    # checkpoints of the captured run may legitimately be removed by the exact
-    # Phase 12 writer; the rollback must retain the thread and its v2 head.
-    assert max(checkpoints_before) in checkpoints()
+    # The historical writer must keep the thread and write genuine v2 snapshots.
+    # A head from a newer graph version is reset; the transcript was replayed above.
+    historical_checkpoints = checkpoints(2)
+    assert historical_checkpoints
+    if GRAPH_VERSION == 2:
+        assert max(checkpoints_before) in historical_checkpoints
     if phase14:
         assert "disabled during" in request("POST", "/rag/query", code=403, body={"query": "Synthetic policy"}).text
     print(f"Exact Phase {13 if phase14 else 12} web and API ({PHASE13 if phase14 else BASELINE}) "

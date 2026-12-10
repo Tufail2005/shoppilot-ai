@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback')]
+    [ValidateSet('Verify', 'Live', 'All', 'Fresh', 'Targeted', 'Browser', 'DockerApi', 'MemoryLive', 'AgentLive', 'ToolsLive', 'TicketRollback', 'TicketRollbackFinancial', 'TicketLive', 'Phase13Live', 'Phase13Rollback', 'Phase13Manual', 'Phase14Rollback', 'Phase14Upgrade', 'Phase14Live', 'RagEval', 'RagEvalLive', 'RagEvalEmbeddings', 'AgentEval', 'AgentEvalLive', 'Eval', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback', 'Phase23Upgrade')]
     [string]$Mode = 'Verify',
     [ValidateRange(1000, 10000)]
     [int]$PortOffset = 1000,
@@ -156,7 +156,7 @@ try {
     $env:TICKET_LIVE = '0'
     $env:PHASE13_LIVE = '0'
     $env:PHASE14_LIVE = '0'
-    if ($Mode -in @('Phase18Upgrade', 'Phase18Rollback') -or
+    if ($Mode -in @('Phase18Upgrade', 'Phase18Rollback', 'Phase23Upgrade') -or
         ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback'))) {
         $env:GEMINI_API_KEY = ''
         $env:GEMINI_SHARED_BUDGET = 'false'
@@ -250,7 +250,7 @@ try {
         Copy-Item -LiteralPath $migration.FullName -Destination $scratchMigrations
         Invoke-IsolatedSupabase migration up --local
     }
-    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback')) {
+    [string[]]$retention = if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase18Rollback', 'Phase23Upgrade')) {
         '--retain-reservation'
     }
     Invoke-TestPython -B $prep after-phase13-decisions --snapshot $decisionSnapshot @retention
@@ -271,7 +271,7 @@ try {
         } finally { Pop-Location }
     }
     $phase14Migrations = $migrations | Where-Object { $_.Name -gt $phase13Clarification }
-    if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade')) {
+    if ($Mode -in @('Phase14Upgrade', 'Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase23Upgrade')) {
         $phase14Migrations = $phase14Migrations | Where-Object { $_.Name -le '20261202100000_phase_14_guardrails.sql' }
     }
     if ($phase14Migrations) {
@@ -287,7 +287,7 @@ try {
         } finally { Pop-Location }
         return
     }
-    if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade')) {
+    if ($Mode -in @('Phase16Upgrade', 'Phase16Rollback', 'Phase18Upgrade', 'Phase23Upgrade')) {
         $overviewSnapshot = Join-Path $scratch 'before-phase16.json'
         Invoke-TestPython -B $prep before-phase16 --snapshot $overviewSnapshot
         $overviewMigration = '20261202110000_phase_16_admin_overview.sql'
@@ -304,12 +304,30 @@ try {
             try { Invoke-TestPython -B -m tests.phase13_rollback --phase16 }
             finally { Pop-Location }
         }
-        if ($Mode -eq 'Phase18Upgrade') {
+        if ($Mode -in @('Phase18Upgrade', 'Phase23Upgrade')) {
             $commerceSnapshot = Join-Path $scratch 'before-phase18.json'
             Invoke-TestPython -B $prep before-phase18 --snapshot $commerceSnapshot
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261206120000_phase_18a_commerce_customer_labels.sql') -Destination $scratchMigrations
             Invoke-IsolatedSupabase migration up --local
             Invoke-TestPython -B $prep after-phase18 --snapshot $commerceSnapshot
+        }
+        if ($Mode -eq 'Phase23Upgrade') {
+            foreach ($mig in @(
+                '20261208100000_shopping_cart_and_order_creation.sql',
+                '20261209100000_inr_catalogue_repricing.sql',
+                '20261209110000_refund_currency_integrity.sql'
+            )) {
+                Copy-Item -LiteralPath (Join-Path $repo "supabase\migrations\$mig") -Destination $scratchMigrations
+            }
+            Invoke-IsolatedSupabase migration up --local
+            $phase23Snapshot = Join-Path $scratch 'before-phase23.json'
+            Invoke-TestPython -B $prep before-phase23 --snapshot $phase23Snapshot
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210100000_commerce_lifecycle.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210110000_order_status_transitions.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210120000_pending_confirmations.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210130000_order_expiry_and_reconciliation.sql') -Destination $scratchMigrations
+            Invoke-IsolatedSupabase migration up --local
+            Invoke-TestPython -B $prep after-phase23 --snapshot $phase23Snapshot
         }
         return
     }

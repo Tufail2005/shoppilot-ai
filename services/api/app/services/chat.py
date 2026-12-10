@@ -49,7 +49,7 @@ from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import conversations as conversations_repository
-from app.repositories import conversation_memory, tool_runs
+from app.repositories import checkpoints, conversation_memory, tool_runs
 from app.repositories import feedback as feedback_repository
 from app.repositories import messages as messages_repository
 from app.schemas.chat import ChatIn, MessageOut, parse_citations
@@ -663,6 +663,7 @@ async def persist_assistant(
     business_evidence: chat_tools.Evidence | None = None,
     business_reference_kind: str | None = None,
     business_reference_ids: tuple[uuid.UUID, ...] = (),
+    attempt_id: uuid.UUID | None = None,
     deadline_at: float | None = None,
 ) -> dict:
     """Persist the validated answer and bump recency atomically."""
@@ -707,6 +708,11 @@ async def persist_assistant(
                         raise _PersistenceError()
                 elif not await conversations_repository.touch(cursor, conversation_id=conversation_id, user_id=user_id):
                     raise _PersistenceError()
+                elif authorization == "allowed" and attempt_id is not None:
+                    await checkpoints.publish_context(
+                        cursor, conversation_id=conversation_id, user_message_id=user_message_id,
+                        attempt_id=attempt_id,
+                    )
             await checkpoint_if_cancelled()
             with CancelScope(shield=True):
                 await conn.commit()
@@ -996,7 +1002,10 @@ async def stream_chat(
             provider=generation_provider,
             product_id=prepared.product_id,
         )
-        execution = Execution(pool, embedding_provider, scope, prepared.user_message["id"], work)
+        execution = Execution(
+            pool, embedding_provider, scope, prepared.user_message["id"], work,
+            authorization=prepared.context,
+        )
         task = asyncio.create_task(_run_graph(graph, execution))
         task.add_done_callback(_consume_task_exception)
 
@@ -1032,6 +1041,7 @@ async def stream_chat(
                 business_evidence=execution.business_evidence,
                 business_reference_kind=execution.business_reference_kind,
                 business_reference_ids=execution.business_reference_ids,
+                attempt_id=execution.attempt_id,
             )
         except (_PersistenceError, *DATABASE_UNAVAILABLE_ERRORS, PoolClosed, PoolTimeout, TooManyRequests):
             observation.finish(OUTCOME_PERSISTENCE_FAILED)
