@@ -10,6 +10,7 @@ import {
   notifyCartUpdated,
   type PriceChangedItem,
 } from "@/lib/cart";
+import type { OrderDetail } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { createClient } from "@/lib/supabase/browser";
 
@@ -21,12 +22,14 @@ export function OrderConfirmation({
   initialTotal,
   onCancel,
   onOrderCreated,
+  redirectOnCreate = true,
 }: {
   mode: "cart" | "buy_now";
   initialItems: OrderSummaryItem[];
   initialTotal: string;
   onCancel: () => void;
-  onOrderCreated?: (orderId: string) => void;
+  onOrderCreated?: (order: OrderDetail) => void;
+  redirectOnCreate?: boolean;
 }) {
   const router = useRouter();
   const [items, setItems] = useState<OrderSummaryItem[]>(initialItems);
@@ -67,9 +70,11 @@ export function OrderConfirmation({
       if (mode === "cart") {
         notifyCartUpdated(0);
       }
-      onOrderCreated?.(order.id);
-      router.push(`/orders/${order.id}`);
-      router.refresh();
+      onOrderCreated?.(order);
+      if (redirectOnCreate) {
+        router.push(`/orders/${order.id}`);
+        router.refresh();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.push("/login");

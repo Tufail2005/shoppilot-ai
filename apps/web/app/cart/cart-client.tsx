@@ -5,7 +5,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 
+import { StatusBadge, Timestamp } from "@/app/components/commerce";
 import { OrderConfirmation } from "@/app/components/purchase/order-confirmation";
+import { OrderPaymentPanel } from "@/app/components/purchase/order-payment-panel";
 import { ProductImage } from "@/app/components/products/product-image";
 import { ApiError } from "@/lib/api";
 import {
@@ -16,6 +18,7 @@ import {
   type Cart,
   type CartItem,
 } from "@/lib/cart";
+import type { OrderSummary } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { getProductImage } from "@/lib/products/images";
 import { createClient } from "@/lib/supabase/browser";
@@ -26,6 +29,7 @@ export function CartClient({ initialCart }: { initialCart: Cart }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+  const [createdOrder, setCreatedOrder] = useState<OrderSummary | null>(null);
 
   async function refreshCart(token: string) {
     const fresh = await getCart(token, true);
@@ -98,6 +102,39 @@ export function CartClient({ initialCart }: { initialCart: Cart }) {
   const hasUnavailableItems = cart.items.some(
     (item) => item.available_stock <= 0 || item.quantity > item.available_stock,
   );
+
+  if (createdOrder) {
+    return (
+      <div className="space-y-4">
+        <section className="sp-card space-y-2" aria-labelledby="checkout-order-created-heading">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="checkout-order-created-heading" className="text-lg font-semibold">
+                Order created
+              </h2>
+              <StatusBadge value={createdOrder.status} />
+            </div>
+            <Link href={`/orders/${createdOrder.id}`} prefetch={false} className="sp-button">
+              View order details
+            </Link>
+          </div>
+          <p className="sp-muted break-all text-sm">Order {createdOrder.id}</p>
+          <p className="sp-muted text-sm">
+            Placed: <Timestamp value={createdOrder.created_at} /> &middot; Authoritative total:{" "}
+            <span className="font-semibold text-[var(--ink)] tabular-nums">
+              {formatMoney(createdOrder.total, createdOrder.currency ?? "INR")}
+            </span>
+          </p>
+        </section>
+
+        <OrderPaymentPanel
+          initialOrder={createdOrder}
+          onOrderUpdated={setCreatedOrder}
+          resumeHref={`/orders/${createdOrder.id}`}
+        />
+      </div>
+    );
+  }
 
   if (cart.items.length === 0) {
     return (
@@ -262,6 +299,12 @@ export function CartClient({ initialCart }: { initialCart: Cart }) {
             subtotal: item.subtotal,
           }))}
           initialTotal={cart.total_amount}
+          redirectOnCreate={false}
+          onOrderCreated={(order) => {
+            setConfirming(false);
+            setCreatedOrder(order);
+            setCart({ items: [], currency: order.currency, item_count: 0, total_amount: "0.00" });
+          }}
           onCancel={() => setConfirming(false)}
         />
       )}

@@ -10,7 +10,8 @@ _ORDER_COLUMNS = """
     status,
     total,
     currency,
-    created_at
+    created_at,
+    expires_at
 """
 
 # `oi.price` is the historical purchase price. `p.name`/`p.sku` are the
@@ -110,6 +111,19 @@ async def get_order(
 
     column_names = [column.name for column in cursor.description]
     return dict(zip(column_names, row, strict=True))
+
+
+async def expire_stale_pending_orders(
+    cursor: AsyncCursor,
+    *,
+    limit: int = 100,
+) -> int:
+    await cursor.execute(
+        "SELECT public.expire_stale_pending_orders(%s::integer)",
+        [limit],
+    )
+    row = await cursor.fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 0
 
 
 async def list_order_items(
@@ -276,3 +290,16 @@ async def admin_advance_order_status(
         raise RuntimeError("admin_advance_order_status returned no row")
     column_names = [column.name for column in cursor.description]
     return dict(zip(column_names, row, strict=True))
+
+
+async def expire_stale_pending_orders(
+    cursor: AsyncCursor,
+    *,
+    limit: int = 100,
+) -> int:
+    await cursor.execute(
+        "SELECT public.expire_stale_pending_orders(%s::integer)",
+        [limit],
+    )
+    row = await cursor.fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 0

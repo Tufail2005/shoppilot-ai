@@ -1134,7 +1134,7 @@ def check_phase18_catalog(conn, *, version_count=31, include_cart=False):
     if include_cart:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql"))
         versions = conn.execute("select version from supabase_migrations.schema_migrations order by version").fetchall()
-        assert len(expected) == 38 and versions == [(version,) for version in expected]
+        assert len(expected) == 40 and versions == [(version,) for version in expected]
         expected_table_count = 38
     else:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql")

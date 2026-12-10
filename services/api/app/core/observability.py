@@ -606,6 +606,7 @@ _DOCUMENT_LIFECYCLE_OUTCOMES = frozenset(
 # Phase 6.12 claim/recovery/cleanup vocabularies.
 _CLAIM_EVENTS = frozenset({"renewed", "renew_failed", "lost"})
 _STALE_RECOVERY_OUTCOMES = frozenset({"recovered", "sweep_failed"})
+_ORDER_EXPIRY_OUTCOMES = frozenset({"expired", "sweep_failed"})
 _CLEANUP_STAGES = frozenset(
     {"upload_registration", "upload_cancelled", "delete_requested", "delete_cancelled"}
 )
@@ -733,6 +734,7 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
     # Phase 6.12 claim / recovery / cleanup families
     "document_claim_events_total": {"claim_event": _CLAIM_EVENTS},
     "document_stale_recovery_total": {"outcome": _STALE_RECOVERY_OUTCOMES},
+    "order_expiry_sweep_total": {"outcome": _ORDER_EXPIRY_OUTCOMES},
     "document_storage_cleanup_total": {
         "cleanup_stage": _CLEANUP_STAGES,
         "cleanup_outcome": _CLEANUP_OUTCOMES,

@@ -335,3 +335,13 @@ async def admin_advance_order_status(
         cursor, user_id=actor_id, resource="order", rows=[order]
     )
     return order
+
+
+async def expire_stale_pending_orders(
+    cursor: AsyncCursor,
+    *,
+    limit: int = 100,
+) -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000:
+        raise ValueError("limit must be an integer between 1 and 1000")
+    return await orders_repository.expire_stale_pending_orders(cursor, limit=limit)

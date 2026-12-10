@@ -72,6 +72,8 @@ test.describe("Shopping cart and customer order creation on the disposable stack
     await expect(page.getByLabel(`Quantity for ${itemA.name}`, { exact: true })).toHaveText("3");
     await page.getByRole("button", { name: "Buy Now" }).click();
     await page.getByRole("button", { name: "Confirm order" }).click();
+    await expect(page.getByRole("heading", { name: "Order created" })).toBeVisible();
+    await page.getByRole("link", { name: "View order details" }).click();
     await expect(page).toHaveURL(/\/orders\/[a-f0-9-]+$/);
 
     const orderUrl = page.url();

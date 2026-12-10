@@ -23,7 +23,7 @@ def test_owner_order_filters_summary_and_pagination(db, customer_client, monkeyp
     assert first_page.status_code == 200, first_page.text
     page = first_page.json()
     assert page["total"] == 3
-    assert set(page["items"][0]) == {"id", "customer_id", "created_at", "status", "total", "currency"}
+    assert set(page["items"][0]) == {"id", "customer_id", "created_at", "expires_at", "status", "total", "currency"}
 
     async def unexpected_item_query(*args, **kwargs):
         pytest.fail("Order list must not call the order detail item query")
@@ -156,7 +156,7 @@ def test_label_function_exact_privilege_and_bounds(db):
     assert not db.execute(
         "select has_column_privilege('shoppilot_api','public.profiles','full_name','SELECT')"
     ).fetchone()[0]
-    for schema, expected in [("public", 17), ("shoppilot_ticket", 8),
+    for schema, expected in [("public", 18), ("shoppilot_ticket", 8),
                              ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "

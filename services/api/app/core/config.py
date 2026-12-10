@@ -145,6 +145,12 @@ class Settings(BaseSettings):
     ingestion_legacy_processing_policy: Literal["recover", "skip"] = "recover"
     ingestion_legacy_processing_grace_seconds: float = Field(360.0, ge=0, le=86_400)
 
+    # Phase 24 (T-24.3, PD-02): bounded periodic pending-order expiry sweep.
+    order_expiry_sweep_enabled: bool = True
+    order_expiry_sweep_interval_seconds: float = 60.0
+    order_expiry_batch_size: int = 100
+    order_expiry_max_ticks_per_run: int = 5
+
     # Phase 6.12: bounded Storage I/O admission for uploads and downloads.
     storage_io_max_concurrency: int = 2
     storage_io_max_waiting: int = 8
@@ -320,6 +326,7 @@ class Settings(BaseSettings):
         "ingestion_claim_lease_seconds",
         "ingestion_lease_renewal_interval_seconds",
         "ingestion_recovery_interval_seconds",
+        "order_expiry_sweep_interval_seconds",
         "storage_io_admission_wait_seconds",
         "document_cleanup_shutdown_grace_seconds",
         mode="before",
@@ -334,6 +341,7 @@ class Settings(BaseSettings):
             "ingestion_claim_lease_seconds": (30.0, 3_600.0),
             "ingestion_lease_renewal_interval_seconds": (5.0, 1_200.0),
             "ingestion_recovery_interval_seconds": (10.0, 3_600.0),
+            "order_expiry_sweep_interval_seconds": (10.0, 3_600.0),
             "storage_io_admission_wait_seconds": (0.1, 120.0),
             "document_cleanup_shutdown_grace_seconds": (1.0, 60.0),
         }[info.field_name]
@@ -360,6 +368,8 @@ class Settings(BaseSettings):
     @field_validator(
         "ingestion_recovery_batch_size",
         "ingestion_recovery_max_ticks_per_run",
+        "order_expiry_batch_size",
+        "order_expiry_max_ticks_per_run",
         "storage_io_max_concurrency",
         "document_cleanup_max_concurrency",
         mode="before",
@@ -369,6 +379,8 @@ class Settings(BaseSettings):
         maximum = {
             "ingestion_recovery_batch_size": 1_000,
             "ingestion_recovery_max_ticks_per_run": 50,
+            "order_expiry_batch_size": 1_000,
+            "order_expiry_max_ticks_per_run": 50,
             "storage_io_max_concurrency": 8,
             "document_cleanup_max_concurrency": 8,
         }[info.field_name]

@@ -1,4 +1,4 @@
-import { authenticatedJson } from "./api";
+import { ApiError, authenticatedJson } from "./api";
 
 export type Page<T> = { items: T[]; total: number; limit: number; offset: number };
 export const PAGE_SIZE = 20;
@@ -10,6 +10,7 @@ export type OrderSummary = {
   total: string;
   currency?: string;
   created_at: string;
+  expires_at?: string | null;
   item_summary?: { line_count: number; first_product_name: string | null };
   customer_label?: { display_name: string | null };
 };
@@ -137,8 +138,8 @@ export function listOrders(token: string, offset = 0, signal?: AbortSignal,
   );
 }
 
-export function getOrder(token: string, id: string) {
-  return authenticatedJson<OrderDetail>(customerView(`/orders/${id}`), token);
+export function getOrder(token: string, id: string, browser = false, signal?: AbortSignal) {
+  return authenticatedJson<OrderDetail>(customerView(`/orders/${id}`), token, { signal }, browser);
 }
 
 export function listTickets(token: string, offset: number, filters?: TicketFilters) {
@@ -256,4 +257,128 @@ export const ORDER_STEPS = ["pending", "confirmed", "processing", "shipped", "de
 
 export function statusLabel(status: string) {
   return status.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
+}
+
+export type PaymentOutcome = "succeeded" | "failed";
+export type PaymentStatus = "pending" | "succeeded" | "failed";
+
+export type PaymentAttempt = {
+  id: string;
+  order_id: string;
+  customer_id: string;
+  amount: string;
+  currency: string;
+  status: PaymentStatus;
+  failure_reason: string | null;
+  client_request_id: string;
+  created_at: string;
+};
+
+export type PaymentSimulateRequest = {
+  outcome: PaymentOutcome;
+  client_request_id: string;
+  failure_reason?: string;
+};
+
+export type PaymentSimulationResponse = {
+  payment: PaymentAttempt;
+  order: OrderSummary;
+  replayed: boolean;
+};
+
+export type PaymentListResponse = {
+  items: PaymentAttempt[];
+};
+
+export function simulateOrderPayment(
+  token: string,
+  orderId: string,
+  payload: PaymentSimulateRequest,
+  signal?: AbortSignal,
+  browser = true,
+): Promise<PaymentSimulationResponse> {
+  return authenticatedJson<PaymentSimulationResponse>(
+    `/orders/${encodeURIComponent(orderId)}/payments`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    browser,
+    true,
+  );
+}
+
+export function listOrderPayments(
+  token: string,
+  orderId: string,
+  signal?: AbortSignal,
+  browser = typeof window !== "undefined",
+): Promise<PaymentListResponse> {
+  return authenticatedJson<PaymentListResponse>(
+    `/orders/${encodeURIComponent(orderId)}/payments`,
+    token,
+    { signal },
+    browser,
+    true,
+  );
+}
+
+export function getRemainingExpiryMs(
+  expiresAt?: string | null,
+  nowMs = Date.now(),
+): number | null {
+  if (!expiresAt) return null;
+  const parsed = Date.parse(expiresAt);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.max(0, parsed - nowMs);
+}
+
+export function isOrderPayable(
+  status: string,
+  expiresAt?: string | null,
+  nowMs = Date.now(),
+): boolean {
+  if (status !== "pending") return false;
+  const remaining = getRemainingExpiryMs(expiresAt, nowMs);
+  return remaining === null || remaining > 0;
+}
+
+export function formatCountdown(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, "0");
+  const ss = String(seconds).padStart(2, "0");
+  return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+export function isUncertainPaymentError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status >= 500;
+  }
+  return !(error instanceof DOMException && error.name === "AbortError");
+}
+
+export function createPaymentAttemptPayload(
+  outcome: PaymentOutcome,
+  existingUncertain: PaymentSimulateRequest | null,
+  failureReason = "Simulated payment failure",
+): PaymentSimulateRequest {
+  if (existingUncertain) {
+    return existingUncertain;
+  }
+  return outcome === "failed"
+    ? {
+        outcome,
+        client_request_id: crypto.randomUUID(),
+        failure_reason: failureReason,
+      }
+    : {
+        outcome,
+        client_request_id: crypto.randomUUID(),
+      };
 }

@@ -82,6 +82,7 @@ class OrderOut(BaseModel):
     total: Decimal
     currency: str = "USD"
     created_at: datetime
+    expires_at: datetime | None = None
 
 
 class OrderListItemOut(OrderOut):

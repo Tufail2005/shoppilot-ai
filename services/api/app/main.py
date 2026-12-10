@@ -44,6 +44,10 @@ from app.services.document_recovery import (
     start_document_recovery,
     stop_document_recovery,
 )
+from app.services.order_expiry import (
+    start_order_expiry_sweep,
+    stop_order_expiry_sweep,
+)
 from app.services.documents import aclose_document_cancellation
 from app.services.embeddings import EMBEDDING_MODEL
 from app.services.ingestion import close_cpu_executor, start_cpu_executor
@@ -142,6 +146,7 @@ async def lifespan(app: FastAPI):
             start_storage_executors()
             reset_cleanup_manager()
             await start_document_recovery(app.state.db)
+            await start_order_expiry_sweep(app.state.db)
             yield
         finally:
             # Phase 6.12 shutdown order. Each step is bounded and none
@@ -149,8 +154,9 @@ async def lifespan(app: FastAPI):
             #
             # Refuse uploads/downloads before draining owned cleanup.
             await close_upload_executor()
-            # 2. Stop the periodic recovery loop so no new database work
+            # 2. Stop periodic maintenance loops so no new database work
             #    starts while the pool is still open.
+            await stop_order_expiry_sweep(grace=SHUTDOWN_GRACE_SECONDS)
             await stop_document_recovery(grace=SHUTDOWN_GRACE_SECONDS)
             # 3. Drain cancellation markers (short, fenced DB writes).
             await aclose_document_cancellation(grace=SHUTDOWN_GRACE_SECONDS)

@@ -3,7 +3,8 @@ import { notFound } from "next/navigation";
 
 import { CommerceFailure, StatusBadge, Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { CustomerAccessNotice, CustomerPage } from "@/app/components/customer-page";
-import { getOrder, ORDER_STEPS, statusLabel, uuidParam } from "@/lib/commerce";
+import { OrderPaymentPanel } from "@/app/components/purchase/order-payment-panel";
+import { getOrder, listOrderPayments, ORDER_STEPS, statusLabel, uuidParam } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { requireCustomer } from "@/lib/customer-session";
 
@@ -14,7 +15,10 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
   if (access.kind !== "customer") return <CustomerAccessNotice kind={access.kind} />;
   if (!id) notFound();
 
-  const result = await getOrder(access.token, id).catch((error: unknown) => ({ error }));
+  const [result, paymentsResult] = await Promise.all([
+    getOrder(access.token, id).catch((error: unknown) => ({ error })),
+    listOrderPayments(access.token, id, undefined, false).catch(() => null),
+  ]);
   return (
     <CustomerPage me={access.me}>
       <main className={commerceMain}>
@@ -78,6 +82,11 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
                   <p className="sp-muted text-sm">{result.items.length} {result.items.length === 1 ? "line item" : "line items"}</p>
                   <p className="border-t border-[var(--line)] pt-2 font-semibold tabular-nums">Order total: {formatMoney(result.total, result.currency ?? "INR")}</p>
                 </section>
+                <OrderPaymentPanel
+                  initialOrder={result}
+                  initialPayments={paymentsResult?.items ?? []}
+                  initialPaymentsError={paymentsResult === null}
+                />
                 <section className={commerceCard}>
                   <h2 className="text-lg font-semibold">Need help?</h2>
                   <p className="sp-muted text-sm">Contact support about this order.</p>
