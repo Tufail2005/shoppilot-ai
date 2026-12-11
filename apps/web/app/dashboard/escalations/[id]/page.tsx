@@ -68,10 +68,27 @@ export default async function ReviewPage({ params }: PageProps<"/dashboard/escal
             </details>}
             {detail.refund && <details open className="border-t border-[var(--line)] pt-2">
               <summary className="cursor-pointer font-semibold">Refund review</summary>
-              {detail.refund.calculated_amount !== null && <p>Proposed amount: {detail.refund.currency} {detail.refund.calculated_amount}</p>}
-              <p>Internal disposition: {statusLabel(detail.refund.disposition)}</p>
-              <p>Internal reservation: {detail.refund.currency} {detail.refund.reserved_amount}</p>
-              <p>Settlement: {statusLabel(detail.refund.settlement)}. This workspace does not settle payments.</p>
+              {detail.refund.calculated_amount !== null && (
+                <p>Proposed amount: {formatMoney(detail.refund.calculated_amount, detail.refund.currency)} ({detail.refund.currency})</p>
+              )}
+              <p>Approval disposition: {statusLabel(detail.refund.disposition)}</p>
+              <p>Reserved amount: {formatMoney(detail.refund.reserved_amount, detail.refund.currency)}</p>
+              <p>
+                Settlement: {statusLabel(detail.refund.settlement)}
+                {detail.scope === "commerce"
+                  ? " (simulated commerce settlement)."
+                  : ". Ticket-based escalations do not settle payments here."}
+              </p>
+              {detail.refund.settled_at && (
+                <p className="sp-muted text-sm">
+                  Settled (simulated): <Timestamp value={detail.refund.settled_at} />
+                </p>
+              )}
+              {detail.refund.settlement_ref && (
+                <p className="sp-muted break-all text-sm">
+                  Settlement ref: <code>{detail.refund.settlement_ref}</code>
+                </p>
+              )}
             </details>}
           </section>
         </div>

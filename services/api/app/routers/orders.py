@@ -11,10 +11,22 @@ from app.auth import get_current_user
 from app.core.request_limits import sanitized_validation_response
 from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
 from app.schemas.chat_tools import CanonicalUUID
-from app.schemas.orders import OrderCreateIn, OrderDetailOut, OrderListOut, OrderStatus
+from app.schemas.orders import (
+    OrderCancelIn,
+    OrderCancellationOut,
+    OrderCreateIn,
+    OrderDetailOut,
+    OrderLifecycleOut,
+    OrderListOut,
+    OrderReturnIn,
+    OrderReturnOut,
+    OrderStatus,
+)
 from app.schemas.payments import PaymentListOut, PaymentSimulateIn, PaymentSimulationOut
+from app.services import cancellations as cancellations_service
 from app.services import orders as orders_service
 from app.services import payments as payments_service
+from app.services import returns as returns_service
 
 
 class OrderRoute(APIRoute):
@@ -22,7 +34,12 @@ class OrderRoute(APIRoute):
         handler = super().get_route_handler()
 
         async def wrapped(request: Request):
-            if not request.url.path.endswith("/payments"):
+            if not (
+                request.url.path.endswith("/payments")
+                or request.url.path.endswith("/cancel")
+                or request.url.path.endswith("/returns")
+                or request.url.path.endswith("/lifecycle")
+            ):
                 return await handler(request)
             try:
                 response = await handler(request)
@@ -115,6 +132,29 @@ async def get_order(
             )
 
     return order
+
+
+@router.get("/{order_id}/lifecycle", response_model=OrderLifecycleOut, response_model_exclude_unset=True)
+async def get_order_lifecycle(
+    order_id: uuid.UUID,
+    current_user: Annotated[
+        dict,
+        Depends(get_current_user),
+    ],
+    customer_view: bool = False,
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    # Identity comes from the verified Supabase JWT.
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            return await orders_service.get_order_lifecycle(
+                cursor,
+                user_id=user_id,
+                order_id=order_id,
+                customer_view=customer_view,
+            )
 
 
 @router.post("", response_model=OrderDetailOut, response_model_exclude_unset=True, status_code=status.HTTP_201_CREATED)
@@ -217,3 +257,71 @@ async def list_order_payments(
             )
 
     return PaymentListOut(items=items)
+
+
+@router.post(
+    "/{order_id}/cancel",
+    response_model=OrderCancellationOut,
+    response_model_exclude_unset=True,
+    status_code=status.HTTP_200_OK,
+)
+async def cancel_order(
+    order_id: uuid.UUID,
+    payload: OrderCancelIn,
+    current_user: Annotated[
+        dict,
+        Depends(get_current_user),
+    ],
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    # Identity comes exclusively from the verified Supabase JWT.
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cursor:
+                result, _ = await cancellations_service.cancel_order(
+                    cursor,
+                    user_id=user_id,
+                    order_id=order_id,
+                    client_request_id=payload.client_request_id,
+                    reason=payload.reason,
+                    allow_admin=False,
+                )
+
+    return result
+
+
+@router.post(
+    "/{order_id}/returns",
+    response_model=OrderReturnOut,
+    response_model_exclude_unset=True,
+    status_code=status.HTTP_201_CREATED,
+)
+async def initiate_order_return(
+    order_id: uuid.UUID,
+    payload: OrderReturnIn,
+    response: Response,
+    current_user: Annotated[
+        dict,
+        Depends(get_current_user),
+    ],
+    pool: AsyncConnectionPool = Depends(get_db),
+):
+    # Identity comes exclusively from the verified Supabase JWT.
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cursor:
+                result, replayed = await returns_service.initiate_return(
+                    cursor,
+                    user_id=user_id,
+                    order_id=order_id,
+                    client_request_id=payload.client_request_id,
+                    reason=payload.reason,
+                )
+
+    if replayed:
+        response.status_code = status.HTTP_200_OK
+    return result

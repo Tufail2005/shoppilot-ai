@@ -382,3 +382,205 @@ export function createPaymentAttemptPayload(
         client_request_id: crypto.randomUUID(),
       };
 }
+
+export type RefundDisposition = "pending_review" | "internally_approved" | "rejected";
+export type RefundSettlement = "not_settled" | "pending_settlement" | "settled" | "failed";
+
+export type RefundDecisionSummary = {
+  id: string;
+  order_id: string;
+  source_type?: string | null;
+  currency: string;
+  calculated_amount: string;
+  reserved_amount: string;
+  disposition: RefundDisposition;
+  reason: string;
+  settlement: RefundSettlement;
+  settled_at?: string | null;
+  settlement_ref?: string | null;
+  escalation_id?: string | null;
+  decided_at: string;
+};
+
+export type ReturnInventoryDisposition = "pending_inspection" | "restocked" | "damaged_discarded";
+export type ReturnStatus = "requested" | "approved" | "rejected" | "completed";
+
+export type ReturnRecord = {
+  id: string;
+  order_id: string;
+  customer_id: string;
+  ticket_id?: string | null;
+  reason: string;
+  status: ReturnStatus;
+  inventory_disposition: ReturnInventoryDisposition;
+  restocked_at?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type OrderCancellationSummary = {
+  reason?: string | null;
+  created_at: string;
+};
+
+export type OrderLifecycle = {
+  order_id: string;
+  cancellation: OrderCancellationSummary | null;
+  returns: ReturnRecord[];
+  refund_decisions: RefundDecisionSummary[];
+};
+
+export type OrderCancelRequest = {
+  client_request_id: string;
+  reason?: string;
+};
+
+export type OrderCancellationResponse = {
+  order: OrderSummary;
+  stock_restored: boolean;
+  refund_decision: RefundDecisionSummary | null;
+  replayed: boolean;
+};
+
+export type OrderReturnRequest = {
+  client_request_id: string;
+  reason: string;
+};
+
+export type OrderReturnResponse = {
+  return_request: ReturnRecord;
+  order: OrderSummary;
+  refund_decision: RefundDecisionSummary;
+  replayed: boolean;
+};
+
+export function isOrderCancellable(status: string): boolean {
+  return status === "pending" || status === "confirmed";
+}
+
+export function isOrderReturnable(status: string, returns: ReturnRecord[]): boolean {
+  if (status !== "delivered") return false;
+  return !returns.some(
+    (entry) => entry.status === "requested" || entry.status === "approved" || entry.status === "completed",
+  );
+}
+
+export function validateOptionalCancelReason(reason: string): string | null {
+  const trimmed = reason.trim();
+  if (!trimmed) return null;
+  if (new TextEncoder().encode(trimmed).length > 500) {
+    return "Cancellation reason must be 500 bytes or fewer.";
+  }
+  return null;
+}
+
+export function validateRequiredReturnReason(reason: string): string | null {
+  const trimmed = reason.trim();
+  if (!trimmed) return "Enter a return reason.";
+  if ([...trimmed].length > 1000) {
+    return "Return reason must be 1,000 characters or fewer.";
+  }
+  return null;
+}
+
+export function createOrderCancelPayload(
+  reason: string,
+  existingUncertain: OrderCancelRequest | null,
+): OrderCancelRequest {
+  if (existingUncertain) return existingUncertain;
+  const trimmed = reason.trim();
+  return trimmed
+    ? { client_request_id: crypto.randomUUID(), reason: trimmed }
+    : { client_request_id: crypto.randomUUID() };
+}
+
+export function createOrderReturnPayload(
+  reason: string,
+  existingUncertain: OrderReturnRequest | null,
+): OrderReturnRequest {
+  if (existingUncertain) return existingUncertain;
+  return {
+    client_request_id: crypto.randomUUID(),
+    reason: reason.trim(),
+  };
+}
+
+export function getOrderLifecycle(
+  token: string,
+  orderId: string,
+  customerView = true,
+  signal?: AbortSignal,
+  browser = typeof window !== "undefined",
+): Promise<OrderLifecycle> {
+  const query = customerView ? "?customer_view=true" : "";
+  return authenticatedJson<OrderLifecycle>(
+    `/orders/${encodeURIComponent(orderId)}/lifecycle${query}`,
+    token,
+    { signal },
+    browser,
+    true,
+  );
+}
+
+export function cancelCustomerOrder(
+  token: string,
+  orderId: string,
+  payload: OrderCancelRequest,
+  signal?: AbortSignal,
+  browser = true,
+): Promise<OrderCancellationResponse> {
+  return authenticatedJson<OrderCancellationResponse>(
+    `/orders/${encodeURIComponent(orderId)}/cancel`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    browser,
+    true,
+  );
+}
+
+export function requestCustomerReturn(
+  token: string,
+  orderId: string,
+  payload: OrderReturnRequest,
+  signal?: AbortSignal,
+  browser = true,
+): Promise<OrderReturnResponse> {
+  return authenticatedJson<OrderReturnResponse>(
+    `/orders/${encodeURIComponent(orderId)}/returns`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    },
+    browser,
+    true,
+  );
+}
+
+export function disposeAdminReturn(
+  token: string,
+  returnId: string,
+  disposition: "restocked" | "damaged_discarded",
+  signal?: AbortSignal,
+  browser = true,
+): Promise<ReturnRecord> {
+  return authenticatedJson<ReturnRecord>(
+    `/admin/returns/${encodeURIComponent(returnId)}/disposition`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ disposition }),
+      signal,
+    },
+    browser,
+    true,
+  );
+}

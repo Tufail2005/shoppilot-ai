@@ -17,6 +17,14 @@ from app.schemas.admin_workspaces import (
     DocumentStatus,
 )
 from app.schemas.documents import DocumentVisibility
+from app.schemas.orders import (
+    AdminRefundReconcileIn,
+    AdminRefundReconcileOut,
+    AdminReturnDispositionIn,
+    ReturnOut,
+)
+from app.services import refunds as refunds_service
+from app.services import returns as returns_service
 from app.services.admin_workspaces import read_ai_operations, read_documents
 
 logger = logging.getLogger(__name__)
@@ -33,7 +41,15 @@ class WorkspaceRoute(APIRoute):
             detail = (
                 "AI operations unavailable"
                 if request.url.path.endswith("/ai-operations")
-                else "Documents unavailable"
+                else (
+                    "Return disposition unavailable"
+                    if "/returns/" in request.url.path
+                    else (
+                        "Refund reconciliation unavailable"
+                        if request.url.path.endswith("/refunds/reconcile")
+                        else "Documents unavailable"
+                    )
+                )
             )
             try:
                 response = await handler(request)
@@ -94,3 +110,43 @@ async def ai_operations(
 ) -> AIOperationsOut:
     _reject_unknown(request, frozenset())
     return await read_ai_operations(pool, UUID(actor["id"]))
+
+
+@router.post("/returns/{return_id}/disposition", response_model=ReturnOut)
+async def dispose_return(
+    return_id: UUID,
+    payload: AdminReturnDispositionIn,
+    actor: Annotated[dict, Depends(workspace_access)],
+    pool: Annotated[AsyncConnectionPool, Depends(get_db)],
+) -> ReturnOut:
+    # Administrator identity comes exclusively from the verified Supabase JWT.
+    admin_id = UUID(actor["id"])
+    async with pool.connection() as conn:
+        async with conn.transaction():
+            async with conn.cursor() as cursor:
+                row = await returns_service.dispose_return(
+                    cursor,
+                    admin_id=admin_id,
+                    return_id=return_id,
+                    disposition=payload.disposition,
+                )
+    return ReturnOut(**row)
+
+
+@router.post("/refunds/reconcile", response_model=AdminRefundReconcileOut)
+async def reconcile_refunds(
+    actor: Annotated[dict, Depends(workspace_access)],
+    pool: Annotated[AsyncConnectionPool, Depends(get_db)],
+    payload: AdminRefundReconcileIn | None = None,
+) -> AdminRefundReconcileOut:
+    # Administrator identity comes exclusively from the verified Supabase JWT.
+    admin_id = UUID(actor["id"])
+    limit = payload.limit if payload is not None else 50
+    async with pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            settled = await refunds_service.reconcile_unsettled_refunds(
+                cursor,
+                actor_id=admin_id,
+                limit=limit,
+            )
+    return AdminRefundReconcileOut(settled_count=len(settled), items=settled)

@@ -102,6 +102,7 @@ def payment_order_factory(db):
         quantity: int = 2,
         stock: int = 10,
         expires_at: datetime | None | object = "default",
+        with_provenance: bool = False,
     ) -> tuple[str, str]:
         pid = uuid4()
         sku = f"T241-{pid.hex[:8]}"
@@ -137,6 +138,14 @@ def payment_order_factory(db):
             """,
             (oid, pid, quantity, Decimal(price)),
         )
+        if with_provenance:
+            db.execute(
+                """
+                INSERT INTO public.audit_logs (actor_id, actor_type, action, resource, metadata)
+                VALUES (%s, 'customer', 'order.created', 'public.orders', jsonb_build_object('order_id', %s::text))
+                """,
+                (UUID(customer_id), str(oid)),
+            )
         return str(oid), str(pid)
 
     try:
@@ -465,7 +474,7 @@ def test_concurrent_payments_and_concurrent_payment_vs_cancellation(
     cust_id, _ = payment_accounts["customer_a"]
     oid_double, pid_double = payment_order_factory(cust_id, stock=10, quantity=2)
     oid_race_sf, _ = payment_order_factory(cust_id, stock=10, quantity=2)
-    oid_cancel, pid_cancel = payment_order_factory(cust_id, stock=8, quantity=3)
+    oid_cancel, pid_cancel = payment_order_factory(cust_id, stock=8, quantity=3, with_provenance=True)
 
     import asyncio
 

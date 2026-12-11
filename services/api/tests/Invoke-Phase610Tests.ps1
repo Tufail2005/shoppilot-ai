@@ -328,6 +328,11 @@ try {
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210130000_order_expiry_and_reconciliation.sql') -Destination $scratchMigrations
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210140000_payment_order_lock.sql') -Destination $scratchMigrations
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210150000_runtime_order_expiry.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210160000_order_cancellation_and_refund_decisions.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210170000_order_return_initiation.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210180000_refund_settlement_and_escalation_integration.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210190000_admin_return_disposition.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261210200000_return_disposition_cross_return_and_admin_guard.sql') -Destination $scratchMigrations
             Invoke-IsolatedSupabase migration up --local
             Invoke-TestPython -B $prep after-phase23 --snapshot $phase23Snapshot
         }

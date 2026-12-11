@@ -12,7 +12,9 @@ from psycopg_pool import AsyncConnectionPool, PoolClosed, PoolTimeout, TooManyRe
 
 from app.repositories import escalations as escalations_repository
 from app.repositories import profiles as profiles_repository
+from app.repositories import refunds as refunds_repository
 from app.schemas.escalations import EscalationAction, EscalationDecisionIn, EscalationDecisionOut
+from app.services import refunds as refunds_service
 
 
 _FINANCIAL_TYPES = frozenset({"refund_decision", "fulfillment_review"})
@@ -110,12 +112,66 @@ def evaluate_review(facts: dict) -> dict:
         "order_id": None,
     }
 
-    if facts.get("scope") != "ticket":
+    scope = facts.get("scope")
+    if scope not in ("ticket", "commerce"):
         review["state"] = "legacy"
         return review
 
     if facts.get("status") in _TERMINAL_STATUSES:
         review["state"] = "terminal"
+        return review
+
+    if scope == "commerce":
+        required = facts.get("proposed_required_decision")
+        proposed_order = _parse_uuid(facts.get("proposed_order_id"))
+        decision_order = _parse_uuid(facts.get("decision_order_id"))
+        calculated = _amount(facts.get("calculated_amount"))
+        reserved = _amount(facts.get("reserved_amount"))
+        source_type = facts.get("decision_source_type")
+        if (
+            escalation_type != "refund_decision"
+            or facts.get("status") != "pending"
+            or facts.get("proposal_is_object") is not True
+            or (facts.get("proposal_bytes") or 0) > _MAX_PROPOSAL_BYTES
+            or required != "refund_decision"
+            or facts.get("decision_id") is None
+            or source_type not in ("order_cancellation", "order_return")
+            or proposed_order is _INVALID
+            or decision_order is _INVALID
+            or proposed_order is None
+            or decision_order is None
+            or proposed_order != decision_order
+            or facts.get("decision_currency") not in ("USD", "INR")
+            or facts.get("decision_disposition") != "pending_review"
+            or facts.get("settlement") != "not_settled"
+            or calculated is _INVALID
+            or reserved is _INVALID
+            or calculated is None
+            or calculated <= 0
+            or reserved != Decimal("0.00")
+        ):
+            return review
+
+        review["required_decision"] = "refund_decision"
+        review["order_id"] = decision_order
+        review["financial_mode_enabled"] = bool(facts.get("financial_mode_enabled"))
+
+        order_status = facts.get("order_status")
+        if source_type == "order_cancellation" and order_status != "cancelled":
+            review["state"] = "stale"
+            return review
+        if source_type == "order_return" and (
+            order_status != "delivered" or facts.get("return_status") != "requested"
+        ):
+            review["state"] = "stale"
+            return review
+
+        review["state"] = "actionable"
+        # Paid cancellation rejection safeguard: never expose reject for order_cancellation.
+        review["actions"] = (
+            ["approve"] if source_type == "order_cancellation" else ["approve", "reject"]
+        )
+        review["financial_execution_available"] = True
         return review
 
     required = facts.get("proposed_required_decision")
@@ -256,11 +312,13 @@ def _queue_item(facts: dict) -> dict:
     review = evaluate_review(facts)
     return {
         "id": facts["escalation_id"],
-        "scope": "ticket",
+        "scope": facts.get("scope") or "ticket",
         "type": facts["type"],
         "status": facts["status"],
-        "ticket_id": facts["ticket_id"],
+        "ticket_id": facts.get("ticket_id"),
         "ticket_status": facts.get("ticket_status"),
+        "order_id": facts.get("order_id") or facts.get("ticket_order_id"),
+        "source_type": facts.get("decision_source_type"),
         "reason": review["reason"],
         "review_state": review["state"],
         "actions": review["actions"],
@@ -293,9 +351,10 @@ def _detail(facts: dict) -> dict:
         }
 
     order = None
-    if facts.get("ticket_order_id") is not None:
+    order_id = facts.get("order_id") or facts.get("ticket_order_id")
+    if order_id is not None:
         order = {
-            "id": facts["ticket_order_id"],
+            "id": order_id,
             "status": facts.get("order_status") or "",
             "total": _amount_text(facts.get("order_total")) or "0.00",
             "created_at": facts["order_created_at"],
@@ -305,8 +364,9 @@ def _detail(facts: dict) -> dict:
     if facts.get("decision_id") is not None:
         calculated = _amount_text(facts.get("calculated_amount"))
         reserved = _amount_text(facts.get("reserved_amount"))
-        if (
-            facts.get("decision_ticket_id") == facts.get("ticket_id")
+        is_ticket_refund = (
+            facts.get("scope") == "ticket"
+            and facts.get("decision_ticket_id") == facts.get("ticket_id")
             and facts.get("decision_job_id") == facts.get("ticket_job_id")
             and facts.get("decision_order_id") == facts.get("ticket_order_id")
             and facts.get("decision_currency") == "USD"
@@ -314,7 +374,16 @@ def _detail(facts: dict) -> dict:
             and facts.get("facts_revision") is not None
             and facts.get("policy_id") is not None
             and facts.get("policy_version") is not None
-        ):
+        )
+        is_commerce_refund = (
+            facts.get("scope") == "commerce"
+            and facts.get("decision_ticket_id") is None
+            and facts.get("decision_job_id") is None
+            and facts.get("decision_source_type") in ("order_cancellation", "order_return")
+            and facts.get("decision_currency") in ("USD", "INR")
+            and reserved is not None
+        )
+        if is_ticket_refund or is_commerce_refund:
             refund = {
                 "decision_id": facts["decision_id"],
                 "disposition": facts.get("decision_disposition"),
@@ -323,10 +392,12 @@ def _detail(facts: dict) -> dict:
                 "calculated_amount": calculated,
                 "reserved_amount": reserved,
                 "settlement": facts.get("settlement"),
+                "settled_at": facts.get("settled_at"),
+                "settlement_ref": facts.get("settlement_ref"),
                 "decided_at": facts["decided_at"],
-                "facts_revision": facts["facts_revision"],
-                "policy_id": facts["policy_id"],
-                "policy_version": facts["policy_version"],
+                "facts_revision": facts.get("facts_revision"),
+                "policy_id": facts.get("policy_id"),
+                "policy_version": facts.get("policy_version"),
             }
 
     job = None
@@ -470,6 +541,30 @@ async def decide(
             async with conn.cursor() as cursor:
                 await _decision_deadlines(cursor)
                 result = _checked_decision(await escalations_repository.decide(cursor, params))
+                if result.refund is not None and result.message is None:
+                    summary = await refunds_repository.get_refund_decision_summary(
+                        cursor,
+                        actor_id=user_id,
+                        refund_decision_id=result.refund.decision_id,
+                    )
+                    if (
+                        action == "approve"
+                        and summary is not None
+                        and summary["source_type"] in ("order_cancellation", "order_return")
+                        and summary["settlement"] in ("not_settled", "pending_settlement", "failed")
+                    ):
+                        settled = await refunds_service.settle_refund(
+                            cursor,
+                            actor_id=user_id,
+                            refund_decision_id=result.refund.decision_id,
+                        )
+                        result.refund.settlement = settled["settlement"]
+                        result.refund.settled_at = settled["settled_at"]
+                        result.refund.settlement_ref = settled["settlement_ref"]
+                    elif summary is not None:
+                        result.refund.settlement = summary["settlement"]
+                        result.refund.settled_at = summary["settled_at"]
+                        result.refund.settlement_ref = summary["settlement_ref"]
             await checkpoint_if_cancelled()
             with CancelScope(shield=True):
                 commit_started = True
@@ -492,6 +587,16 @@ async def decide(
                 receipt = await escalations_repository.decision_receipt(cursor, params)
                 if receipt is not None:
                     confirmed = _checked_decision(receipt)
+                    if confirmed.refund is not None and confirmed.message is None:
+                        summary = await refunds_repository.get_refund_decision_summary(
+                            cursor,
+                            actor_id=user_id,
+                            refund_decision_id=confirmed.refund.decision_id,
+                        )
+                        if summary is not None:
+                            confirmed.refund.settlement = summary["settlement"]
+                            confirmed.refund.settled_at = summary["settled_at"]
+                            confirmed.refund.settlement_ref = summary["settlement_ref"]
                     if confirmed.model_dump(exclude={"replayed"}) == result.model_dump(exclude={"replayed"}):
                         return confirmed
         except HTTPException as exc:

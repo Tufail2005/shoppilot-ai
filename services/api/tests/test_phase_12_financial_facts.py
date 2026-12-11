@@ -309,7 +309,7 @@ def test_inr_order_rejected_under_usd_refund_policy(queue_db):
             "select count(*) from shoppilot_ticket.refund_decisions where order_id=%s", (order,),
         ).fetchone()[0] == 0
 
-        # Settled INR amounts are also blocked by the USD-only order_facts constraint (conflicting=true).
+        # Settled INR amounts are accepted by order_facts (T-25.1), while USD refund policy still rejects INR orders.
         admin.execute("select shoppilot_ticket.append_order_facts(%s,%s)", (order, Jsonb({
             "origin": "synthetic", "revision": 2, "source_ref": "inr-order-r2",
             "policy_id": str(policy), "purchased_at": (now - timedelta(days=3)).isoformat(),
@@ -322,12 +322,12 @@ def test_inr_order_rejected_under_usd_refund_policy(queue_db):
             "completed_external_refunds": "0", "external_reservations": "0",
             "ledger_complete_at": now.isoformat(), "ledger_ref": "ledger-inr",
         })))
-        conflicted = admin.execute(
+        evaluated_r2 = admin.execute(
             "select shoppilot_ticket.evaluate_return_refund(%s,clock_timestamp())", (order,),
         ).fetchone()[0]
-        assert conflicted["eligibility"] == "undetermined"
-        assert conflicted["reason"] == "conflicting_facts"
-        assert conflicted["amount"] is None
+        assert evaluated_r2["eligibility"] == "undetermined"
+        assert evaluated_r2["reason"] == "policy_scope_mismatch"
+        assert evaluated_r2["amount"] is None
 
 
 def test_inr_order_with_usd_facts_and_usd_policy_is_rejected(queue_db):

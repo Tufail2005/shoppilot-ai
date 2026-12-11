@@ -1125,7 +1125,7 @@ def check_phase18_catalog(conn, *, version_count=31, include_cart=False):
     migrations = Path(__file__).resolve().parents[3] / "supabase" / "migrations"
     expected_tables = {
         schema: (
-            names + ("cart_items", "payments", "pending_confirmations", "returns")
+            names + ("cart_items", "order_cancellations", "payments", "pending_confirmations", "returns")
             if schema == "public" and include_cart
             else names
         )
@@ -1134,8 +1134,8 @@ def check_phase18_catalog(conn, *, version_count=31, include_cart=False):
     if include_cart:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql"))
         versions = conn.execute("select version from supabase_migrations.schema_migrations order by version").fetchall()
-        assert len(expected) == 40 and versions == [(version,) for version in expected]
-        expected_table_count = 38
+        assert len(expected) == 45 and versions == [(version,) for version in expected]
+        expected_table_count = 39
     else:
         expected = sorted(path.name.split("_")[0] for path in migrations.glob("*.sql")
                           if path.name[:14] <= "20261206120000")
@@ -1442,12 +1442,12 @@ def phase23_upgrade(conn, stage, path):
     assert touched_refunds == 0, f"Expected 0 fabricated settlement events, got {touched_refunds}"
     check_phase18_catalog(conn, include_cart=True)
     print(
-        "Populated 34-to-38 Phase 23 upgrade verified: "
+        "Populated 34-to-43 Phase 23/25 upgrade verified: "
         f"orders={len(after['orders'])} (2 expired pending reconciled to cancelled, 4 non-expired pending backfilled with 30m expiry, "
         f"all non-pending preserved), products={len(after['products'])} (+2 stock restored on verified order only), "
         f"tickets={len(after['tickets'])}, refund_decisions={len(after['refund_decisions'])}, "
         f"return_policies={len(after['return_policies'])}, conversations={len(after['conversations'])}; "
-        "2 system audit events; 0 fabricated settlements; 38/38 application tables with RLS."
+        "2 system audit events; 0 fabricated settlements; 39/39 application tables with RLS."
     )
 
 
@@ -1504,9 +1504,9 @@ def main():
             check_phase11_schema(conn)
             check_phase13_schema(conn, decisions=True, handoff=True)
             check_final_phase13(conn, fresh_replay=True)
-            check_clean_database(conn, audit_count=0, expected_public_tables=18)
+            check_clean_database(conn, audit_count=0, expected_public_tables=19)
             check_phase18_catalog(conn, include_cart=True)
-            print("Fresh Phase 18+ catalog: exact 38 application tables with RLS; commerce function ACL verified.")
+            print("Fresh Phase 18+ catalog: exact 39 application tables with RLS; commerce function ACL verified.")
             print(f"Fresh replay verified all {len(actual)} migration versions and both claim constraints.")
         elif marker != stack_id:
             parser.error("Disposable database marker does not match this stage.")
@@ -1550,9 +1550,9 @@ def main():
             )
             check_clean_database(conn)
         else:
-            check_clean_database(conn, expected_public_tables=18)
+            check_clean_database(conn, expected_public_tables=19)
             check_phase18_catalog(conn, include_cart=True)
-            print("Phase 18+ catalog: exact 38 application tables with RLS; commerce function ACL verified.")
+            print("Phase 18+ catalog: exact 39 application tables with RLS; commerce function ACL verified.")
 
 
 if __name__ == "__main__":

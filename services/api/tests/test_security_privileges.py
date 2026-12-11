@@ -36,6 +36,7 @@ PUBLIC_TABLES = (
     "escalations",
     "feedback",
     "messages",
+    "order_cancellations",
     "order_items",
     "orders",
     "payments",

@@ -3,8 +3,9 @@ import { notFound } from "next/navigation";
 
 import { CommerceFailure, StatusBadge, Timestamp, commerceCard, commerceMain } from "@/app/components/commerce";
 import { CustomerAccessNotice, CustomerPage } from "@/app/components/customer-page";
+import { OrderLifecyclePanel } from "@/app/components/purchase/order-lifecycle-panel";
 import { OrderPaymentPanel } from "@/app/components/purchase/order-payment-panel";
-import { getOrder, listOrderPayments, ORDER_STEPS, statusLabel, uuidParam } from "@/lib/commerce";
+import { getOrder, getOrderLifecycle, listOrderPayments, ORDER_STEPS, statusLabel, uuidParam } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { requireCustomer } from "@/lib/customer-session";
 
@@ -15,9 +16,10 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
   if (access.kind !== "customer") return <CustomerAccessNotice kind={access.kind} />;
   if (!id) notFound();
 
-  const [result, paymentsResult] = await Promise.all([
+  const [result, paymentsResult, lifecycleResult] = await Promise.all([
     getOrder(access.token, id).catch((error: unknown) => ({ error })),
     listOrderPayments(access.token, id, undefined, false).catch(() => null),
+    getOrderLifecycle(access.token, id, true, undefined, false).catch(() => null),
   ]);
   return (
     <CustomerPage me={access.me}>
@@ -86,6 +88,11 @@ export default async function OrderPage({ params }: PageProps<"/orders/[id]">) {
                   initialOrder={result}
                   initialPayments={paymentsResult?.items ?? []}
                   initialPaymentsError={paymentsResult === null}
+                />
+                <OrderLifecyclePanel
+                  initialOrder={result}
+                  initialLifecycle={lifecycleResult}
+                  initialLifecycleError={lifecycleResult === null}
                 />
                 <section className={commerceCard}>
                   <h2 className="text-lg font-semibold">Need help?</h2>

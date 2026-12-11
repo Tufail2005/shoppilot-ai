@@ -10,18 +10,22 @@ type ReviewState = "actionable" | "stale" | "invalid" | "terminal" | "legacy";
 
 type QueueItem = {
   id: string;
+  scope?: "ticket" | "commerce";
   type: EscalationType;
   status: Status;
-  ticket_id: string;
-  ticket_status: Ticket["status"];
+  ticket_id: string | null;
+  ticket_status: Ticket["status"] | null;
+  order_id?: string | null;
+  source_type?: string | null;
   review_state: ReviewState;
+  actions?: DecisionAction[];
   reason: string | null;
   created_at: string;
 };
 
 export type EscalationDetail = {
   id: string;
-  scope: "ticket" | "conversation";
+  scope: "ticket" | "commerce" | "conversation";
   type: string;
   status: Status;
   created_at: string;
@@ -32,7 +36,18 @@ export type EscalationDetail = {
   ticket: Pick<Ticket, "id" | "subject" | "status" | "assigned_to_type"> & { assigned_admin_id: string | null } | null;
   order: { id: string; status: string; total: string } | null;
   job: { id: string; generation: number; status: string; outcome: string | null } | null;
-  refund: { disposition: string; currency: string; calculated_amount: string | null; reserved_amount: string; settlement: string } | null;
+  refund: {
+    decision_id?: string;
+    disposition: string;
+    reason?: string;
+    currency: string;
+    calculated_amount: string | null;
+    reserved_amount: string;
+    settlement: string;
+    settled_at?: string | null;
+    settlement_ref?: string | null;
+    decided_at?: string;
+  } | null;
   message: { content: string; created_at: string; citations: { chunk_id: string; document_title: string }[] | null } | null;
 };
 

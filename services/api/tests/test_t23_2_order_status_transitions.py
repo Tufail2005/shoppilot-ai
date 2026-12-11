@@ -472,11 +472,21 @@ def test_cancel_order_with_restoration_eligibility_and_exactly_once():
             o_pending = _create_order(cur, cust_a, status="pending", total="250.00")
             _add_order_item(cur, o_pending, prod_1, 2, "100.00")
             _add_order_item(cur, o_pending, prod_2, 1, "50.00")
+            cur.execute(
+                "insert into public.audit_logs (actor_id, actor_type, action, resource, metadata) "
+                "values (%s, 'customer', 'order.created', 'public.orders', jsonb_build_object('order_id', %s::text))",
+                (cust_a, o_pending),
+            )
 
             # Paid confirmed order
             o_confirmed = _create_order(cur, cust_a, status="confirmed", total="100.00")
             _add_order_item(cur, o_confirmed, prod_1, 1, "100.00")
             _create_payment(cur, o_confirmed, cust_a, amount="100.00", status="succeeded")
+            cur.execute(
+                "insert into public.audit_logs (actor_id, actor_type, action, resource, metadata) "
+                "values (%s, 'customer', 'order.created', 'public.orders', jsonb_build_object('order_id', %s::text))",
+                (cust_a, o_confirmed),
+            )
 
             # Ineligible statuses
             o_processing = _create_order(cur, cust_a, status="processing", total="100.00")
@@ -586,6 +596,11 @@ def test_concurrent_payment_confirmation_and_cancellation_serializes_cleanly():
             )
             _add_order_item(cur, order_id, prod, 3, "200.00")
             payment_id = _create_payment(cur, order_id, cust, amount="200.00", status="succeeded")
+            cur.execute(
+                "insert into public.audit_logs (actor_id, actor_type, action, resource, metadata) "
+                "values (%s, 'customer', 'order.created', 'public.orders', jsonb_build_object('order_id', %s::text))",
+                (cust, order_id),
+            )
 
     try:
         barrier = threading.Barrier(2)
@@ -657,6 +672,11 @@ def test_concurrent_duplicate_cancellations_restore_stock_once():
             prod = _create_product(cur, stock=10, price="200.00")
             order_id = _create_order(cur, cust, status="pending", total="200.00")
             _add_order_item(cur, order_id, prod, 4, "200.00")
+            cur.execute(
+                "insert into public.audit_logs (actor_id, actor_type, action, resource, metadata) "
+                "values (%s, 'customer', 'order.created', 'public.orders', jsonb_build_object('order_id', %s::text))",
+                (cust, order_id),
+            )
 
     try:
         barrier = threading.Barrier(2)

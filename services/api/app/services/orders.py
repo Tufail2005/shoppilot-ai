@@ -345,3 +345,29 @@ async def expire_stale_pending_orders(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 1000:
         raise ValueError("limit must be an integer between 1 and 1000")
     return await orders_repository.expire_stale_pending_orders(cursor, limit=limit)
+
+
+async def get_order_lifecycle(
+    cursor: AsyncCursor,
+    *,
+    user_id: uuid.UUID,
+    order_id: uuid.UUID,
+    customer_view: bool = False,
+) -> dict:
+    customer_id = await ownership.commerce_owner(
+        cursor, user_id=user_id, customer_view=customer_view
+    )
+    order = await ownership.require_order(cursor, order_id=order_id, customer_id=customer_id)
+    cancellation = await orders_repository.get_order_cancellation_summary(
+        cursor, order_id=order["id"]
+    )
+    returns = await orders_repository.list_order_returns(cursor, order_id=order["id"])
+    refund_decisions = await orders_repository.list_order_refund_decision_summaries(
+        cursor, actor_id=user_id, order_id=order["id"]
+    )
+    return {
+        "order_id": order["id"],
+        "cancellation": cancellation,
+        "returns": returns,
+        "refund_decisions": refund_decisions,
+    }

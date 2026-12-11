@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_serializer
 
 from app.core.text_admission import reject_disallowed_control_characters
 
@@ -93,10 +93,12 @@ class EscalationRefundOut(BaseModel):
     calculated_amount: str | None
     reserved_amount: str
     settlement: str
+    settled_at: datetime | None = None
+    settlement_ref: str | None = None
     decided_at: datetime
-    facts_revision: int
-    policy_id: uuid.UUID
-    policy_version: int
+    facts_revision: int | None = None
+    policy_id: uuid.UUID | None = None
+    policy_version: int | None = None
 
 
 class EscalationCitationOut(BaseModel):
@@ -116,11 +118,13 @@ class EscalationQueueItemOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
-    scope: Literal["ticket"]
+    scope: Literal["ticket", "commerce"]
     type: str
     status: str
-    ticket_id: uuid.UUID
-    ticket_status: str
+    ticket_id: uuid.UUID | None = None
+    ticket_status: str | None = None
+    order_id: uuid.UUID | None = None
+    source_type: str | None = None
     reason: str | None
     review_state: EscalationReviewState
     actions: list[EscalationAction]
@@ -137,7 +141,7 @@ class EscalationListOut(BaseModel):
 
 class EscalationDetailOut(BaseModel):
     id: uuid.UUID
-    scope: Literal["ticket", "conversation"]
+    scope: Literal["ticket", "commerce", "conversation"]
     type: str
     status: str
     created_at: datetime
@@ -187,10 +191,21 @@ class DecisionRefundOut(BaseModel):
     decision_id: uuid.UUID
     disposition: Literal["internally_approved", "rejected"]
     reason: Literal["human_approved", "human_rejected", "within_limit"]
-    currency: Literal["USD"]
+    currency: Literal["USD", "INR"]
     calculated_amount: str
     reserved_amount: str
-    settlement: Literal["not_settled"]
+    settlement: Literal["not_settled", "pending_settlement", "settled", "failed"]
+    settled_at: datetime | None = None
+    settlement_ref: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if data.get("settled_at") is None:
+            data.pop("settled_at", None)
+        if data.get("settlement_ref") is None:
+            data.pop("settlement_ref", None)
+        return data
 
 
 class DecisionMessageOut(BaseModel):
@@ -209,4 +224,4 @@ class EscalationDecisionOut(BaseModel):
     reason_present: bool
     decided_at: datetime
     refund: DecisionRefundOut | None
-    message: DecisionMessageOut
+    message: DecisionMessageOut | None = None

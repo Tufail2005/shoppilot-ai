@@ -59,10 +59,23 @@ export default async function EscalationQueue({ searchParams }: PageProps<"/dash
                       {item.reason && <p className="sp-muted text-xs">{statusLabel(item.reason)}</p>}
                     </td>
                     <td>
-                      <Link className="block text-xs text-[var(--accent)] hover:underline" href={`/dashboard/tickets/${item.ticket_id}`} prefetch={false}>
-                        Ticket {item.ticket_id}
-                      </Link>
-                      <StatusBadge value={item.ticket_status} />
+                      {item.ticket_id ? (
+                        <>
+                          <Link className="block text-xs text-[var(--accent)] hover:underline" href={`/dashboard/tickets/${item.ticket_id}`} prefetch={false}>
+                            Ticket {item.ticket_id}
+                          </Link>
+                          {item.ticket_status && <StatusBadge value={item.ticket_status} />}
+                        </>
+                      ) : item.order_id ? (
+                        <>
+                          <Link className="block text-xs text-[var(--accent)] hover:underline" href={`/dashboard/orders/${item.order_id}`} prefetch={false}>
+                            Order {item.order_id}
+                          </Link>
+                          {item.source_type && <span className="sp-muted block text-xs">{statusLabel(item.source_type)}</span>}
+                        </>
+                      ) : (
+                        <span className="sp-muted text-xs">Direct commerce</span>
+                      )}
                     </td>
                     <td><span className="sp-badge" data-status={item.review_state === "stale" || item.review_state === "invalid" ? "failed" : item.review_state === "actionable" ? "open" : undefined}>{statusLabel(item.review_state)}</span></td>
                     <td><span className="sp-badge" data-status={item.status}>{escalationStatusLabel(item.status)}</span></td>

@@ -303,3 +303,85 @@ async def expire_stale_pending_orders(
     )
     row = await cursor.fetchone()
     return int(row[0]) if row is not None and row[0] is not None else 0
+
+
+async def get_order_cancellation_summary(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+) -> dict | None:
+    await cursor.execute(
+        """
+        SELECT reason, created_at
+        FROM public.order_cancellations
+        WHERE order_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def list_order_returns(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+) -> list[dict]:
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s
+        ORDER BY created_at DESC, id DESC
+        """,
+        [order_id],
+    )
+    rows = await cursor.fetchall()
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in rows]
+
+
+async def list_order_refund_decision_summaries(
+    cursor: AsyncCursor,
+    *,
+    actor_id: uuid.UUID,
+    order_id: uuid.UUID,
+) -> list[dict]:
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            source_type,
+            currency,
+            calculated_amount,
+            reserved_amount,
+            disposition,
+            reason,
+            settlement,
+            settled_at,
+            settlement_ref,
+            escalation_id,
+            decided_at
+        FROM public.list_order_refund_decision_summaries(%s::uuid, %s::uuid)
+        """,
+        [actor_id, order_id],
+    )
+    rows = await cursor.fetchall()
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in rows]

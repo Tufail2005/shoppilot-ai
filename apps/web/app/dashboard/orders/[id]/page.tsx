@@ -2,11 +2,12 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { commerceCard, commerceMain, StatusBadge, Timestamp } from "@/app/components/commerce";
 import { requireAdmin } from "@/lib/admin-session";
-import { getAdminOrder, pageHref, uuidParam } from "@/lib/commerce";
+import { getAdminOrder, getOrderLifecycle, pageHref, uuidParam } from "@/lib/commerce";
 import { formatMoney } from "@/lib/currency";
 import { AdminAccessNotice, AdminReadFailure, adminReadDenied } from "../../notice";
 import { WorkspaceRefresh } from "../../refresh";
 import { OrderFulfilment } from "./order-fulfilment";
+import { OrderReturnDisposition } from "./order-return-disposition";
 
 export default async function AdministratorOrder({ params }: PageProps<"/dashboard/orders/[id]">) {
   const id = uuidParam((await params).id);
@@ -14,7 +15,10 @@ export default async function AdministratorOrder({ params }: PageProps<"/dashboa
   const access = await requireAdmin(href);
   if (access.kind !== "admin") return <AdminAccessNotice kind={access.kind} />;
   if (!id) notFound();
-  const order = await getAdminOrder(access.token, id).catch((error: unknown) => ({ error }));
+  const [order, lifecycle] = await Promise.all([
+    getAdminOrder(access.token, id).catch((error: unknown) => ({ error })),
+    getOrderLifecycle(access.token, id, false, undefined, false).catch(() => null),
+  ]);
   if ("error" in order && adminReadDenied(order.error, href, true)) return <AdminAccessNotice kind="denied" />;
 
   return (
@@ -49,6 +53,7 @@ export default async function AdministratorOrder({ params }: PageProps<"/dashboa
                 </dl>
               </section>
               <OrderFulfilment accountId={access.me.id} orderId={order.id} initialStatus={order.status} />
+              <OrderReturnDisposition accountId={access.me.id} orderId={order.id} initialLifecycle={lifecycle} />
               <section className={commerceCard}>
                 <h2 className="text-lg font-semibold">Customer</h2>
                 {order.customer_label?.display_name && <p className="font-semibold wrap-anywhere">{order.customer_label.display_name}</p>}

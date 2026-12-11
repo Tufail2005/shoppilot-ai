@@ -19,7 +19,7 @@ const confirmation = {
 };
 
 export function EscalationDecision({ accountId, detail }: {
-  accountId: string; detail: Pick<EscalationDetail, "id" | "proposal" | "review" | "refund"> | null;
+  accountId: string; detail: Pick<EscalationDetail, "id" | "scope" | "proposal" | "review" | "refund"> | null;
 }) {
   const mutation = useAdminMutation(accountId);
   const [selection, setSelection] = useState<{ action: DecisionAction; marker: string } | null>(null);
@@ -60,8 +60,10 @@ export function EscalationDecision({ accountId, detail }: {
           setReason("");
         }}>
           {!current ? <p role="alert">This review changed. Close this dialog and review the current proposal.</p> :
-            selection.action === "approve" ? <p>Review amount: <strong>{detail?.refund?.currency} {detail?.refund?.calculated_amount}</strong>.
-              This is a synthetic internal reservation only. No payment will be sent or settled.</p> :
+            selection.action === "approve" ? <p>Review amount: <strong>{detail?.refund?.currency} {detail?.refund?.calculated_amount}</strong>.{" "}
+              {detail?.scope === "commerce"
+                ? "Approving will execute simulated refund settlement for this direct-commerce order."
+                : "This is a synthetic internal reservation only. No payment will be sent or settled."}</p> :
               selection.action === "acknowledge" ? <p>Record review of the existing internal approval.
                 This does not approve a new refund, create another reservation, settle payment, or complete fulfillment.</p> : (
                 <label className="block">Private rejection reason (3–500 characters after normalization)

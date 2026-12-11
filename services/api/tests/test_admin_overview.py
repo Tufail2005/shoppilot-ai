@@ -52,7 +52,7 @@ def test_function_acl_and_rls(queue_db):
         "where not rolsuper and rolname <> 'postgres' and has_function_privilege(oid,%s,'EXECUTE')",
         (FUNCTION,),
     ).fetchone() == (["shoppilot_api"],)
-    for schema, count in [("public", 18), ("shoppilot_ticket", 8),
+    for schema, count in [("public", 19), ("shoppilot_ticket", 8),
                           ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "
