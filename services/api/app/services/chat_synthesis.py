@@ -7,9 +7,11 @@ import re
 import time
 import unicodedata
 
-from pydantic import BaseModel, ConfigDict
+from typing import Any, Literal
 
-from app.core.observability import log_dependency_failure, log_stage_event, record_guardrail_outcome
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from app.core.observability import log_dependency_failure, log_stage_event, provider_metrics, record_guardrail_outcome
 from app.core.provider_concurrency import (
     ADMISSION_DEADLINE_MARGIN_SECONDS,
     ProviderBusyError,
@@ -18,7 +20,7 @@ from app.core.provider_concurrency import (
     run_bounded,
 )
 from app.schemas import chat_tools as schema
-from app.services import chat_selection, chat_tools
+from app.services import capabilities as capabilities_service, chat_selection, chat_tools
 from app.services.generation import GenerationError
 from app.services.rag_output import _invalid_json_constant, _unique_object
 
@@ -76,6 +78,262 @@ SYNTHESIS_INSTRUCTION = (
 class SynthesizedReply(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     answer: str
+
+
+ActionOutcome = Literal[
+    "none",
+    "executed",
+    "pending_confirmation",
+    "pending_approval",
+    "rejected",
+    "failed",
+]
+
+
+class EvidenceFact(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    source_type: Literal["db_read", "business_receipt", "rag"]
+    resource_type: str
+    resource_id: str
+    field: str
+    value: str
+    currency: str | None = None
+    customer_id: str | None = None
+
+
+class ResponseEvidence(BaseModel):
+    """Strict structured evidence contract for Path B grounded synthesis and outcome guard."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    source: Literal["db_read", "business_receipt", "rag", "mixed"]
+    customer_id: str | None = None
+    facts: tuple[EvidenceFact, ...] = ()
+    resource_ids: tuple[str, ...] = ()
+    monetary_values: tuple[str, ...] = ()
+    currencies: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()
+    eligibility: dict[str, Any] = {}
+    action_outcome: ActionOutcome = "none"
+    policy_conditions: tuple[str, ...] = ()
+    citations: tuple[str, ...] = ()
+    unavailable_fields: tuple[str, ...] = ()
+    unsupported_capabilities: tuple[str, ...] = ()
+    execution_provenance: str = "db_read"
+
+    @model_validator(mode="after")
+    def _validate_single_customer_scope(self) -> "ResponseEvidence":
+        fact_customers = {fact.customer_id for fact in self.facts if fact.customer_id is not None}
+        if self.customer_id is not None:
+            fact_customers.add(self.customer_id)
+        if len(fact_customers) > 1:
+            raise ValueError("ResponseEvidence cannot combine facts from different customers")
+        return self
+
+
+_UUID_RE = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
+    re.IGNORECASE,
+)
+_MONEY_TOKEN_RE = re.compile(r"(?:₹|\$)\s*[0-9][0-9,]*(?:\.[0-9]{2})?|\b(?:INR|USD)\s*[0-9][0-9,]*(?:\.[0-9]{2})?\b")
+_EXECUTION_CLAIM_RE = re.compile(
+    r"\b(?:cancelled|canceled|refunded|paid|settled|restocked|resolved|"
+    r"order\s+(?:placed|created)|placed\s+(?:your\s+|an?\s+)?order|"
+    r"ticket\s+created|created\s+(?:your\s+|a\s+)?ticket|"
+    r"return\s+initiated|initiated\s+(?:your\s+|a\s+)?return)\b",
+    re.IGNORECASE,
+)
+
+
+def build_response_evidence(
+    response: chat_tools.BusinessResponse,
+    *,
+    customer_id: str | None = None,
+    unavailable_order_facts: bool = False,
+    capabilities: capabilities_service.ApplicationCapability | None = None,
+) -> ResponseEvidence:
+    """Construct authoritative ResponseEvidence from a typed BusinessResponse."""
+    cap = capabilities if capabilities is not None else capabilities_service.build_application_capability()
+    payload = response.result.payload
+    facts: list[EvidenceFact] = []
+    resource_ids: list[str] = []
+    monetary_values: list[str] = []
+    currencies: list[str] = []
+    statuses: list[str] = []
+    eligibility: dict[str, Any] = {}
+    action_outcome: ActionOutcome = "none"
+    source: Literal["db_read", "business_receipt", "rag", "mixed"] = "db_read"
+    provenance = response.tool.value
+
+    def _add_money(amount, currency: str | None) -> None:
+        if amount is None or not currency:
+            return
+        formatted = chat_tools.money(amount, currency)
+        if formatted not in monetary_values:
+            monetary_values.append(formatted)
+        if currency not in currencies:
+            currencies.append(currency)
+
+    if isinstance(payload, schema.Records):
+        for row in payload.rows:
+            rid = str(getattr(row, "id", ""))
+            if rid and rid not in resource_ids:
+                resource_ids.append(rid)
+            if isinstance(row, schema.Product):
+                _add_money(row.price, row.currency)
+                facts.append(EvidenceFact(
+                    source_type="db_read", resource_type="product", resource_id=rid,
+                    field="price", value=chat_tools.money(row.price, row.currency),
+                    currency=row.currency, customer_id=customer_id,
+                ))
+                facts.append(EvidenceFact(
+                    source_type="db_read", resource_type="product", resource_id=rid,
+                    field="stock", value=str(row.stock), customer_id=customer_id,
+                ))
+            elif isinstance(row, schema.Order):
+                _add_money(row.total, row.currency)
+                if row.status not in statuses:
+                    statuses.append(row.status)
+                facts.append(EvidenceFact(
+                    source_type="db_read", resource_type="order", resource_id=rid,
+                    field="status", value=row.status, currency=row.currency, customer_id=customer_id,
+                ))
+            elif isinstance(row, schema.Ticket):
+                if row.status not in statuses:
+                    statuses.append(row.status)
+                facts.append(EvidenceFact(
+                    source_type="db_read", resource_type="ticket", resource_id=rid,
+                    field="status", value=row.status, customer_id=customer_id,
+                ))
+    elif isinstance(payload, schema.OrderDetail):
+        rid = str(payload.id)
+        resource_ids.append(rid)
+        _add_money(payload.total, payload.currency)
+        statuses.append(payload.status)
+        if payload.payment_status:
+            statuses.append(payload.payment_status)
+        for item in payload.items:
+            _add_money(item.unit_price_at_purchase, payload.currency)
+            _add_money(item.line_total, payload.currency)
+    elif isinstance(payload, schema.TicketDetail):
+        rid = str(payload.id)
+        resource_ids.append(rid)
+        statuses.append(payload.status)
+    elif isinstance(payload, schema.TicketCreated):
+        rid = str(payload.id)
+        resource_ids.append(rid)
+        statuses.append(payload.status)
+        source = "business_receipt"
+        action_outcome = "executed"
+        provenance = "confirmed_execution:create_ticket"
+    elif isinstance(payload, schema.ReturnPolicy):
+        statuses.append(payload.order_status)
+        eligibility = {"eligible": payload.eligible}
+    elif isinstance(payload, schema.RefundBasis):
+        statuses.append(payload.order_status)
+        _add_money(payload.recorded_order_total, payload.currency)
+        if payload.historical_merchandise_subtotal is not None:
+            _add_money(payload.historical_merchandise_subtotal, payload.currency)
+    elif isinstance(payload, schema.RefundStatus):
+        statuses.append(payload.order_status)
+        if payload.disposition:
+            statuses.append(payload.disposition)
+        if payload.settlement:
+            statuses.append(payload.settlement)
+        if payload.escalation_status:
+            statuses.append(payload.escalation_status)
+        if payload.return_status:
+            statuses.append(payload.return_status)
+        if payload.inventory_disposition:
+            statuses.append(payload.inventory_disposition)
+        _add_money(payload.refund_amount, payload.currency)
+        if payload.disposition == "pending_review" or payload.escalation_status == "open":
+            action_outcome = "pending_approval"
+        elif payload.disposition == "rejected" or payload.escalation_status == "rejected":
+            action_outcome = "rejected"
+
+    unavailable = (
+        ("tracking", "delivery_timestamps", "arrival_estimates")
+        if unavailable_order_facts
+        else ()
+    )
+    return ResponseEvidence(
+        source=source,
+        customer_id=customer_id,
+        facts=tuple(facts),
+        resource_ids=tuple(resource_ids),
+        monetary_values=tuple(monetary_values),
+        currencies=tuple(currencies),
+        statuses=tuple(statuses),
+        eligibility=eligibility,
+        action_outcome=action_outcome,
+        unavailable_fields=unavailable,
+        unsupported_capabilities=cap.unavailable_capabilities,
+        execution_provenance=provenance,
+    )
+
+
+def validate_outcome_guard(
+    answer: str,
+    evidence: ResponseEvidence,
+    *,
+    capabilities: capabilities_service.ApplicationCapability | None = None,
+) -> None:
+    """Reject unsupported action claims, currency/amount mismatches, foreign IDs, or unavailable capabilities."""
+    cap = capabilities if capabilities is not None else capabilities_service.build_application_capability()
+    if cap.validate_capability_claims(answer) is not None:
+        raise ValueError("Response advertised an unavailable or disabled capability")
+
+    for uid in _UUID_RE.findall(answer):
+        if uid not in evidence.resource_ids:
+            raise ValueError("Response referenced an unknown or unauthorized resource ID")
+
+    # Enforce currency & monetary value correspondence when evidence carries money.
+    money_mentions = _MONEY_TOKEN_RE.findall(answer)
+    if money_mentions:
+        if not evidence.monetary_values:
+            raise ValueError("Response invented monetary values absent from evidence")
+        normalized_evidence_money = {"".join(m.split()) for m in evidence.monetary_values}
+        for mention in money_mentions:
+            compact = "".join(mention.split())
+            if compact not in normalized_evidence_money:
+                raise ValueError("Response altered monetary amount or currency")
+    if evidence.currencies:
+        if "₹" in answer and "INR" not in evidence.currencies:
+            raise ValueError("Response used INR symbol without INR evidence")
+        if "$" in answer and "USD" not in evidence.currencies:
+            raise ValueError("Response used USD symbol without USD evidence")
+
+    # Enforce action-outcome guard: no claiming executed state unless backed by execution or DB status.
+    lower_statuses = {s.casefold() for s in evidence.statuses}
+    for match in _EXECUTION_CLAIM_RE.finditer(answer):
+        term = match.group(0).casefold()
+        if term in {"cancelled", "canceled"}:
+            if evidence.action_outcome != "executed" and "cancelled" not in lower_statuses:
+                raise ValueError("Response claimed cancellation without execution receipt or cancelled status")
+        elif term == "settled":
+            if evidence.action_outcome != "executed" and "settled" not in lower_statuses:
+                raise ValueError("Response claimed refund settlement without settled evidence")
+        elif term == "refunded":
+            if evidence.action_outcome != "executed" and "refunded" not in lower_statuses:
+                raise ValueError("Response claimed refunded status without execution receipt or refunded status")
+        elif term == "paid":
+            if evidence.action_outcome != "executed" and not ({"paid", "succeeded"} & lower_statuses):
+                raise ValueError("Response claimed payment without execution receipt or paid status")
+        elif term == "restocked":
+            if "restocked" not in lower_statuses:
+                raise ValueError("Response claimed restocking without restocked evidence")
+        elif term == "resolved":
+            if evidence.action_outcome != "executed" and "resolved" not in lower_statuses:
+                raise ValueError("Response claimed ticket resolved without resolved evidence")
+        elif (
+            "placed" in term
+            or "created" in term
+            or "initiated" in term
+        ):
+            if evidence.action_outcome != "executed":
+                raise ValueError("Response claimed mutation execution without committed domain receipt")
 
 
 RESPONSE_FORMAT = {
@@ -272,6 +530,9 @@ def _sanitized_payload(
 def _validate_synthesized_answer(
     raw: str,
     verified_replies: tuple[str, ...],
+    *,
+    evidence: ResponseEvidence | None = None,
+    capabilities: capabilities_service.ApplicationCapability | None = None,
 ) -> str:
     if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_SYNTHESIZED_BYTES * 2:
         raise ValueError("Invalid synthesis response size")
@@ -285,6 +546,9 @@ def _validate_synthesized_answer(
     normalized = unicodedata.normalize("NFKC", answer)
     if _GENERATED_LINK_OR_MARKUP.search(normalized) or _INTERNAL_LEAK.search(normalized):
         raise ValueError("Synthesized answer contains disallowed markup or internal details")
+
+    if evidence is not None:
+        validate_outcome_guard(answer, evidence, capabilities=capabilities)
 
     if answer not in {" ".join(reply.split()) for reply in verified_replies}:
         raise ValueError("Synthesized answer did not match a verified reply")
@@ -517,6 +781,9 @@ async def synthesize_business_response(
 
     replies = _verified_replies(response, question, fallback)
     if len(replies) <= 1:
+        provider_metrics.record_counter(
+            "synthesis_path_total", {"path": "A", "outcome": "deterministic_bypass"}
+        )
         log_stage_event(
             logger,
             stage="response_synthesis",
@@ -530,11 +797,31 @@ async def synthesize_business_response(
     if not callable(synth_fn):
         return fallback
 
+    cap = capabilities_service.build_application_capability()
+    evidence = build_response_evidence(
+        response,
+        unavailable_order_facts=unavailable_order_facts,
+        capabilities=cap,
+    )
     data = _sanitized_payload(
         question=question, context=conversation_context, route=route, response=response,
         unavailable_order_facts=unavailable_order_facts,
     )
-    payload = json.dumps(data | {"verified_replies": replies}, ensure_ascii=False, separators=(",", ":"))
+    q_lower = question.casefold()
+    redacted_evidence = evidence.model_copy(update={
+        "resource_ids": tuple(rid for rid in evidence.resource_ids if rid.casefold() in q_lower),
+        "facts": tuple(
+            fact.model_copy(update={
+                "resource_id": fact.resource_id if fact.resource_id.casefold() in q_lower else "redacted",
+            })
+            for fact in evidence.facts
+        ),
+    })
+    payload = json.dumps(
+        data | {"evidence": redacted_evidence.model_dump(mode="json"), "verified_replies": replies},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
     started_at = time.monotonic()
     try:
@@ -564,7 +851,10 @@ async def synthesize_business_response(
                 deadline_at=synth_deadline,
                 operation="response_synthesis",
             )
-        answer = _validate_synthesized_answer(raw, replies)
+        answer = _validate_synthesized_answer(raw, replies, evidence=evidence, capabilities=cap)
+        provider_metrics.record_counter(
+            "synthesis_path_total", {"path": "B", "outcome": "succeeded"}
+        )
         log_stage_event(
             logger, stage="response_synthesis", operation="response_synthesis",
             outcome="succeeded", duration_seconds=time.monotonic() - started_at,
@@ -574,6 +864,9 @@ async def synthesize_business_response(
         raise
     except (ValueError, RecursionError) as exc:
         record_guardrail_outcome("unsupported_output")
+        provider_metrics.record_counter(
+            "synthesis_path_total", {"path": "B", "outcome": "deterministic_fallback"}
+        )
         log_dependency_failure(logger, "response_synthesis", exc)
         log_stage_event(
             logger, stage="response_synthesis", operation="response_synthesis",
@@ -583,6 +876,9 @@ async def synthesize_business_response(
         )
         return fallback
     except (ProviderDeadlineExceeded, ProviderBusyError, GenerationError, TimeoutError) as exc:
+        provider_metrics.record_counter(
+            "synthesis_path_total", {"path": "B", "outcome": "deterministic_fallback"}
+        )
         log_dependency_failure(logger, "response_synthesis", exc)
         log_stage_event(
             logger, stage="response_synthesis", operation="response_synthesis",

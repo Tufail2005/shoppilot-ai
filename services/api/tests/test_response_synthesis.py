@@ -860,7 +860,9 @@ def test_single_verified_reply_types_bypass_provider_admission_and_budget(monkey
 
     assert calls == []
     after_metrics = provider_metrics.snapshot()
-    assert after_metrics == before_metrics
+    for key in ("provider_admissions_total", "provider_caller_outcomes_total", "guardrail_outcomes_total"):
+        assert after_metrics.counters.get(key) == before_metrics.counters.get(key)
+    assert after_metrics.durations == before_metrics.durations
     bypass_records = [
         rec for rec in caplog.records
         if getattr(rec, "obs", {}).get("outcome") == "deterministic_bypass"

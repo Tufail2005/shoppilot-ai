@@ -693,37 +693,41 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ### Phase 28 (WS-9) — Grounding, Capability Consistency & Reliability
 
-- [ ] **T-28.1 — Implement `ApplicationCapability` projection and retire hardcoded KB abstention patches**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-28.1 — Implement `ApplicationCapability` projection and retire hardcoded KB abstention patches**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Low
   - **Objective:** Build a code-owned `ApplicationCapability` projection from `chat_tools.REGISTRY` and enabled workflow flags, inject it into planner and Path B/C prompts, and remove ad-hoc hardcoded cancellation abstention patches (`rag_prompt.py#L361-L375`, `chat_graph.py#L715-L720`) once capabilities match.
   - **Findings:** `F-011`.
   - **Prerequisites:** `T-26.4`.
   - **Expected Source Areas:** `services/api/app/services/rag_prompt.py`, `services/api/app/services/chat_graph.py`, `services/api/app/services/chat_tools.py`.
   - **Test & Acceptance Criteria:** AI accurately states supported vs. unsupported actions (e.g., supports cancellation/return, does not support live carrier tracking).
+  - **Verification Evidence (2026-12-11):** Added code-owned `ApplicationCapability` projection in `services/api/app/services/capabilities.py` (derived from `chat_tools.REGISTRY`, `enabled_confirmation_operations`, `confirmation_handlers`, `TICKET_WORKER_ENABLED`, and role visibility), injected it into `structured_planner.py`, `rag_prompt.py` (replacing the static `chat_scope` instruction block), and `generation.py` (enforcing `validate_capability_claims` in Path C). Verified by `test_t28_1_capabilities.py` + `test_structured_planner.py` (`73 passed`).
 
-- [ ] **T-28.2 — Implement `ResponseEvidence` contract for Path B multi-fact synthesis and outcome guard**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-28.2 — Implement `ResponseEvidence` contract for Path B multi-fact synthesis and outcome guard**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Medium
   - **Objective:** Add Path B grounded synthesis for multi-fact/complex responses using `ResponseEvidence` (`facts`, `resource_ids`, `monetary_values`, `statuses`, `eligibility`, `action_outcome`, `policy_conditions`, `citations`, `unavailable_fields`, `unsupported_capabilities`), rejecting any reply claiming `"cancelled"`, `"refunded"`, `"paid"`, or `"settled"` unless `action_outcome == "executed"`.
   - **Findings:** `F-002`, `F-011`.
   - **Prerequisites:** `T-21.3`, `T-26.4`.
   - **Expected Source Areas:** `services/api/app/services/chat_synthesis.py`, `services/api/tests/test_response_synthesis.py`.
   - **Test & Acceptance Criteria:** Multi-fact responses preserve exact IDs/amounts/statuses; forged completion prose is rejected.
+  - **Verification Evidence (2026-12-11):** Added `EvidenceFact`, `ResponseEvidence` (with single-customer scope validation), `build_response_evidence`, and `validate_outcome_guard` in `services/api/app/services/chat_synthesis.py` (preserving UUID redaction in LLM prompts, Path A zero-LLM bypass, and deterministic fallback on invalid/timed-out synthesis without repair calls). Verified by `test_t28_2_response_evidence.py` + `test_response_synthesis.py` (`57 passed`).
 
-- [ ] **T-28.3 — Verify SSE recovery, safe retry reconciliation, feedback persistence, and bounded observability**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-28.3 — Verify SSE recovery, safe retry reconciliation, feedback persistence, and bounded observability**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Low
   - **Objective:** Verify fresh-connection `client_request_id` reconciliation on lost commit ack, SSE interrupt/retry, feedback persistence, and add bounded-label metrics (`planner_route_total`, `synthesis_path_total`, `confirmation_events_total`, `commerce_mutations_total`, `ticket_worker_resolutions_total`).
   - **Findings:** `F-005`, `F-008`.
   - **Prerequisites:** `T-26.2`, `T-27.4`.
   - **Expected Source Areas:** `services/api/app/core/observability.py`, `services/api/app/routers/chat.py`, `services/api/tests/test_ai_reliability_recovery.py`.
   - **Test & Acceptance Criteria:** Journey 10 (interrupted mutation retry) and Journey 12 (provider failure fallback) pass; `/admin/metrics` exposes new counters without PII/IDs in labels.
+  - **Verification Evidence (2026-12-11):** Registered and wired all 5 bounded-label metrics (`planner_route_total`, `synthesis_path_total`, `confirmation_events_total`, `commerce_mutations_total`, `ticket_worker_resolutions_total`) in `observability.py`, `structured_planner.py`, `chat_synthesis.py`, `chat_graph.py`, and `ticket_worker.py`. Verified by `test_t28_3_observability_and_recovery.py` + `test_ai_reliability_recovery.py` (`23 passed`) and `apps/web` Vitest (`137 passed`, including `lib/chat.test.ts` & `lib/sse.test.ts`).
 
-- [ ] **T-28.4 — Investigate Phase 18A session-loss incident (`F-008`) under targeted auth-fault stress**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-28.4 — Investigate Phase 18A session-loss incident (`F-008`) under targeted auth-fault stress**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Medium
   - **Objective:** Run targeted Playwright stress + stalled-auth-gateway tests against `apps/web/proxy.ts` and `AccountBoundary` to either reproduce/fix the historical ~285s session-loss incident or verify bounded timeout behavior and document findings.
   - **Findings:** `F-008`.
   - **Prerequisites:** `T-19.1`.
   - **Expected Source Areas:** `apps/web/proxy.ts`, `apps/web/app/components/account-boundary.tsx`, `apps/web/e2e/`.
   - **Test & Acceptance Criteria:** Stalled auth check fails within bounded timeout (`< 10s`) returning sanitized `503` without clearing session cookies; findings documented.
+  - **Verification Evidence (2026-12-11):** Identified that `apps/web/proxy.ts` awaited `supabase.auth.getUser()` without a timeout (allowing a stalled auth gateway to hang up to the underlying ~285–300s socket timeout). Added `AUTH_CHECK_TIMEOUT_MS = 5000` (`getUserBounded`) in `apps/web/proxy.ts` so stalled auth checks fail within `5s` with `503` (`Cache-Control: no-store`) without clearing session cookies, while preserving `401`/revoked-token redirects and `AccountBoundary` / `chat-access.ts` non-logout on `503`. Verified by `apps/web/lib/supabase/proxy.test.ts` (`21 passed`) and `apps/web` Vitest (`138 passed`). Historical live ~285s browser hang remains unreproduced in current code; documented residual risk.
 
 ---
 

@@ -308,6 +308,7 @@ async def answer_query(
     require_topic: bool = False,
     chat_scope: bool = False,
     disclosure_user_id=None,
+    capabilities=None,
 ) -> RagAnswer:
     """Answer one knowledge-base question (Phase 6.8: metrics observED).
 
@@ -325,6 +326,8 @@ async def answer_query(
     scope = {"chat_scope": True} if chat_scope else {}
     if disclosure_user_id is not None:
         scope["disclosure_user_id"] = disclosure_user_id
+    if capabilities is not None:
+        scope["capabilities"] = capabilities
     try:
         answer = await _answer_query(
             pool,
@@ -368,6 +371,7 @@ async def _answer_query(
     require_topic: bool = False,
     chat_scope: bool = False,
     disclosure_user_id=None,
+    capabilities=None,
 ) -> RagAnswer:
     """Answer one knowledge-base question with validated citations.
 
@@ -410,6 +414,8 @@ async def _answer_query(
         memory = {"retrieval_query": retrieval_query, "topic_hint": topic_hint, "require_topic": require_topic}
     if chat_scope:
         memory["chat_scope"] = True
+    if capabilities is not None:
+        memory["capabilities"] = capabilities
 
     try:
         async with asyncio.timeout_at(deadline_at) as deadline:

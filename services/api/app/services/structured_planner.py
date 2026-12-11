@@ -26,7 +26,7 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from app.core.observability import log_stage_event
+from app.core.observability import log_stage_event, provider_metrics
 from app.core.provider_concurrency import (
     ADMISSION_DEADLINE_MARGIN_SECONDS,
     ProviderBusyError,
@@ -42,6 +42,7 @@ from app.schemas.request_plan import (
     TicketLookupParams,
 )
 from app.services import chat_selection, rag
+from app.services.capabilities import ApplicationCapability, build_application_capability
 from app.services.chat_intent import observe_classification, observe_selection, social_reply
 from app.services.chat_tools import corroborates
 from app.services.generation import GenerationError
@@ -365,6 +366,7 @@ async def plan_request(
     verified_reference_kind: str | None = None,
     verified_context: dict | None = None,
     deadline_at: float,
+    capabilities: ApplicationCapability | None = None,
 ) -> PlannerResult:
     """Plan one customer request via deterministic fast path or one structured LLM call."""
     fast_plan = try_fast_path(
@@ -378,6 +380,10 @@ async def plan_request(
     if fast_plan is not None:
         observe_classification("fast_path")
         observe_selection("deterministic")
+        provider_metrics.record_counter(
+            "planner_route_total",
+            {"intent": fast_plan.intent, "operation": fast_plan.operation, "outcome": "fast_path"},
+        )
         log_stage_event(
             logger,
             stage="structured_planner",
@@ -399,7 +405,8 @@ async def plan_request(
         verified_reference_kind=verified_reference_kind,
         verified_context=verified_context,
     )
-    instruction = PLANNER_INSTRUCTION
+    cap = capabilities if capabilities is not None else build_application_capability()
+    instruction = f"{PLANNER_INSTRUCTION}\n{cap.prompt_summary()}"
     if selected_product_id is not None or (verified_context and any(verified_context.values())):
         instruction += STRUCTURED_CONTEXT_INSTRUCTION
 
@@ -549,6 +556,10 @@ async def plan_request(
     if plan.operation == "clarify":
         observe_classification("clarify")
         observe_selection("ambiguous")
+        provider_metrics.record_counter(
+            "planner_route_total",
+            {"intent": plan.intent, "operation": plan.operation, "outcome": "clarify"},
+        )
         log_stage_event(
             logger,
             stage="structured_planner",
@@ -559,6 +570,10 @@ async def plan_request(
     elif plan.operation == "unsupported":
         observe_classification("classified")
         observe_selection("unsupported")
+        provider_metrics.record_counter(
+            "planner_route_total",
+            {"intent": plan.intent, "operation": plan.operation, "outcome": "unsupported"},
+        )
         log_stage_event(
             logger,
             stage="structured_planner",
@@ -569,6 +584,10 @@ async def plan_request(
     else:
         observe_classification("classified")
         observe_selection("model_selected")
+        provider_metrics.record_counter(
+            "planner_route_total",
+            {"intent": plan.intent, "operation": plan.operation, "outcome": "classified"},
+        )
         log_stage_event(
             logger,
             stage="structured_planner",

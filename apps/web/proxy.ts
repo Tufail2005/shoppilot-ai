@@ -5,6 +5,37 @@ import { NextResponse, type NextRequest } from "next/server";
 import { getSupabaseServerConfig } from "./lib/supabase/env";
 
 const PROTECTED_PREFIXES = ["/account", "/cart", "/chat", "/dashboard", "/orders", "/tickets"];
+export const AUTH_CHECK_TIMEOUT_MS = 5000;
+
+class AuthCheckTimeoutError extends Error {
+  readonly status = 503;
+  constructor() {
+    super("Auth check timed out");
+    this.name = "AuthCheckTimeoutError";
+  }
+}
+
+async function getUserBounded(
+  getUser: () => Promise<{ data: { user: { id: string } | null }; error: unknown }>,
+  timeoutMs: number,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      getUser(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new AuthCheckTimeoutError()), timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    if (err instanceof AuthCheckTimeoutError) {
+      return { data: { user: null }, error: err };
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export async function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
@@ -46,7 +77,7 @@ export async function proxy(request: NextRequest) {
   const {
     data: { user },
     error,
-  } = await supabase.auth.getUser();
+  } = await getUserBounded(() => supabase.auth.getUser(), AUTH_CHECK_TIMEOUT_MS);
 
   const isProtected = PROTECTED_PREFIXES.some((prefix) =>
     pathname === prefix || pathname.startsWith(`${prefix}/`),
@@ -55,10 +86,11 @@ export async function proxy(request: NextRequest) {
   if (isProtected && !user) {
     if (
       error &&
-      (isAuthRetryableFetchError(error) ||
-        error.status === undefined ||
-        error.status === 429 ||
-        error.status >= 500)
+      (error instanceof AuthCheckTimeoutError ||
+        isAuthRetryableFetchError(error) ||
+        (typeof (error as { status?: unknown }).status === "undefined") ||
+        (error as { status?: number }).status === 429 ||
+        ((error as { status?: number }).status ?? 0) >= 500)
     ) {
       // Verification is inconclusive. Keep protected routes closed and let
       // the user retry without clearing their existing session.

@@ -3,7 +3,7 @@ import type { SetAllCookies } from "@supabase/ssr";
 import { NextRequest } from "next/server";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { proxy } from "../../proxy";
+import { AUTH_CHECK_TIMEOUT_MS, proxy } from "../../proxy";
 
 const { getUser, captureCookies } = vi.hoisted(() => ({ getUser: vi.fn(), captureCookies: vi.fn() }));
 vi.mock("@supabase/ssr", () => ({
@@ -121,4 +121,22 @@ it.each([
   expect(response.headers.get("set-cookie")).toBeNull();
   expect(response.headers.get("cache-control")).toBe("no-store");
   expect(await response.text()).toContain("Account check unavailable");
+});
+
+it("bounds a stalled auth gateway check under 10s and returns 503 without clearing cookies", async () => {
+  expect(AUTH_CHECK_TIMEOUT_MS).toBeLessThan(10_000);
+  vi.useFakeTimers();
+  try {
+    getUser.mockImplementation(() => new Promise(() => {}));
+    const pending = proxy(new NextRequest("http://localhost/chat"));
+    await vi.advanceTimersByTimeAsync(AUTH_CHECK_TIMEOUT_MS + 50);
+    const response = await pending;
+    expect(response.status).toBe(503);
+    expect(response.headers.get("location")).toBeNull();
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.text()).toContain("Account check unavailable");
+  } finally {
+    vi.useRealTimers();
+  }
 });

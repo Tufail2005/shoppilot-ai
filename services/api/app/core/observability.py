@@ -798,6 +798,32 @@ _SERIES_SCHEMA: dict[str, dict[str, frozenset[str]]] = {
             "access_denied", "stale_candidate", "invalid_candidate", "resource_limit",
         }),
     },
+    # Phase 28 (T-28.3) bounded-label observability counters.
+    "planner_route_total": {
+        "intent": frozenset({"knowledge", "product", "order", "ticket", "refund", "chitchat", "clarify"}),
+        "operation": frozenset({
+            "rag_query", "search_products", "list_orders", "get_order",
+            "list_tickets", "get_ticket", "create_ticket", "check_return_policy",
+            "calculate_refund", "get_refund_status", "cancel_order",
+            "initiate_return", "prepare_order", "social_reply", "clarify", "unsupported",
+        }),
+        "outcome": frozenset({"fast_path", "classified", "clarify", "provider_failure", "invalid", "unsupported"}),
+    },
+    "synthesis_path_total": {
+        "path": frozenset({"A", "B", "C"}),
+        "outcome": frozenset({"succeeded", "deterministic_bypass", "deterministic_fallback", "abstained", "failed"}),
+    },
+    "confirmation_events_total": {
+        "operation": frozenset({"create_order", "cancel_order", "initiate_return", "create_ticket"}),
+        "outcome": frozenset({"created", "confirmed", "cancelled", "expired", "replayed", "failed"}),
+    },
+    "commerce_mutations_total": {
+        "operation": frozenset({"create_order", "pay", "cancel", "return", "refund_settle"}),
+        "outcome": frozenset({"succeeded", "replayed", "pending_approval", "rejected", "failed"}),
+    },
+    "ticket_worker_resolutions_total": {
+        "outcome": frozenset({"resolved", "escalated", "waiting_customer", "failed", "resumed"}),
+    },
 }
 
 _DURATION_SERIES = frozenset(

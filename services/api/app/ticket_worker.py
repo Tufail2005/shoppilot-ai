@@ -19,7 +19,7 @@ from pydantic import TypeAdapter
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from app.core.observability import record_guardrail_outcome
+from app.core.observability import provider_metrics, record_guardrail_outcome
 from app.core.provider_budget import SharedProviderBudget
 from app.core.provider_concurrency import ProviderBusyError, ProviderLimiters
 from app.core.provider_retry import SDK_RETRY_ATTEMPTS_DISABLED, RetryPolicy, provider_failure_kind, retry_after_seconds
@@ -174,6 +174,10 @@ class TicketWorker:
             self.counts["completed"] += 1
             if result["status"] in ("resolved","escalated","waiting_customer"):
                 self.counts[result["status"]] += 1
+                provider_metrics.record_counter(
+                    "ticket_worker_resolutions_total",
+                    {"outcome": result["status"]},
+                )
             if result["refund_decision_id"] is not None:
                 self.counts["refund_decision"] += 1
             logger.info(

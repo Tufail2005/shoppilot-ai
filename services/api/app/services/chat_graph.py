@@ -26,6 +26,7 @@ from app.repositories import checkpoints, conversation_memory, messages, product
 from app.schemas.chat import ConfirmationActionIn
 from app.schemas.rag import validate_rag_query
 from app.services import (
+    capabilities,
     chat_selection, chat_synthesis, chat_tools, confirmations as confirmations_service,
     ownership, plan_resolver, rag, rag_policy, structured_planner, tickets,
 )
@@ -715,6 +716,10 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
         prior_reference_loaded=True,
         selected_product_unavailable=work.product_id is not None and execution.selected_product_id is None,
     )
+    cap = capabilities.build_application_capability(
+        enabled_confirmation_operations=execution.enabled_confirmation_operations,
+        confirmation_handlers=execution.confirmation_handlers,
+    )
     planner_result = await structured_planner.plan_request(
         work.provider,
         work.limiters,
@@ -734,6 +739,7 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
             "conversation_summary": state.get("conversation_summary", []),
         },
         deadline_at=work.deadline_at,
+        capabilities=cap,
     )
     execution.planner_result = planner_result
     resolve_kwargs: dict[str, Any] = {}
@@ -789,14 +795,25 @@ async def _answer_with_secured_rag(execution: Execution) -> Grounded | Abstentio
     elif is_referential(work.question):
         await summarize(work)
         await reformulate(work)
+    cap = capabilities.build_application_capability(
+        enabled_confirmation_operations=execution.enabled_confirmation_operations,
+        confirmation_handlers=execution.confirmation_handlers,
+    )
     answer = await rag.answer_query(
         execution.pool, execution.embedding_provider, work.provider,
         query=query, user_role=authorization.actor_type, limiters=work.limiters,
         deadline_at=work.deadline_at, retrieval_query=work.retrieval_query,
         topic_hint=work.topic_hint, require_topic=work.require_topic, chat_scope=True,
+        capabilities=cap,
     )
     if answer == RagAnswer(INSUFFICIENT_EVIDENCE_MESSAGE, ()):
+        provider_metrics.record_counter(
+            "synthesis_path_total", {"path": "C", "outcome": "abstained"}
+        )
         return Abstention()
+    provider_metrics.record_counter(
+        "synthesis_path_total", {"path": "C", "outcome": "succeeded"}
+    )
     return Grounded(answer)
 
 
@@ -1251,6 +1268,10 @@ async def handle_confirmation(execution: Execution):
                                 confirmation_id=target_conf["id"],
                                 conversation_id=conversation_id,
                             )
+                provider_metrics.record_counter(
+                    "confirmation_events_total",
+                    {"operation": target_conf["operation_type"], "outcome": "cancelled"},
+                )
                 return ConfirmationOutcomeNotice(
                     "Okay, I cancelled that pending request.",
                     "cancelled",
@@ -1281,6 +1302,16 @@ async def handle_confirmation(execution: Execution):
                         target_resource_id=target_conf.get("target_resource_id"),
                         response_message_id=execution.message_id,
                     )
+        provider_metrics.record_counter(
+            "confirmation_events_total",
+            {"operation": op_type, "outcome": "confirmed"},
+        )
+        if op_type in {"create_order", "cancel_order", "initiate_return"}:
+            mut_op = "create_order" if op_type == "create_order" else ("cancel" if op_type == "cancel_order" else "return")
+            provider_metrics.record_counter(
+                "commerce_mutations_total",
+                {"operation": mut_op, "outcome": "succeeded"},
+            )
         execution.pending_verification_confirmation = finalized
         execution.pending_verification_result = result
         return None

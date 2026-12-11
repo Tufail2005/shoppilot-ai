@@ -177,3 +177,129 @@ def test_evaluate_review_accepts_inr_ticket_commerce_escalations():
     assert review["state"] == "actionable"
     assert review["actions"] == ["approve"]
     assert review["financial_execution_available"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "classified_issue,subject,description",
+    [
+        ("order_inquiry", "How do I cancel an order?", "Just asking about the cancellation process"),
+        ("policy_question", "Cancellation policy", "Can orders be cancelled after shipping?"),
+        ("ambiguous", "Order issue", "Something is wrong with my package"),
+        ("mixed", "Cancel or return?", "Not sure if I should cancel or return"),
+        ("damaged_item", "Item arrived broken", "The box is crushed"),
+    ],
+)
+async def test_ticket_graph_non_mutating_routes_never_call_execute_business_action(
+    classified_issue, subject, description
+):
+    claim = TicketClaim(id=uuid4(), token=uuid4(), attempt=1, queue_milliseconds=5)
+    ticket_id = uuid4()
+    customer_id = uuid4()
+    order_id = uuid4()
+    calls = []
+
+    async def fake_db_call(statement, *args):
+        calls.append(statement)
+        if "load_context" in statement:
+            return {
+                "ticket_id": ticket_id,
+                "customer_id": customer_id,
+                "order_id": order_id,
+                "generation": 1,
+                "subject": subject,
+                "description": description,
+                "reply": None,
+                "reply_kind": None,
+                "reviewed_knowledge": False,
+                "round": 0,
+                "work_scope": "standard",
+            }
+        if "read_linked_order" in statement:
+            return {"id": str(order_id), "status": "confirmed"}
+        if "retrieve_public" in statement:
+            return []
+        if "record_ticket_tool" in statement:
+            return None
+        raise AssertionError(f"Unexpected SQL: {statement}")
+
+    db = SimpleNamespace(call=AsyncMock(side_effect=fake_db_call))
+    generation = SimpleNamespace(
+        generate_memory=MagicMock(return_value=f'{{"issue":"{classified_issue}"}}')
+    )
+    embedding = SimpleNamespace(embed_query=MagicMock(return_value=[[0.1] * 768]))
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=1, ingestion_wait_seconds=1
+    )
+    try:
+        work = ticket_graph.Investigation(
+            database=db,
+            claim=claim,
+            generation=generation,
+            embedding=embedding,
+            limiters=limiters,
+            deadline=9999999999.0,
+        )
+        graph = ticket_graph.compile_graph()
+        result = await graph.ainvoke({}, context=work)
+    finally:
+        await limiters.aclose()
+
+    assert result["candidate"].route == classified_issue
+    assert not any("execute_business_action" in stmt for stmt in calls)
+
+
+@pytest.mark.anyio
+async def test_ticket_graph_assignment_without_order_cannot_execute_business_action():
+    claim = TicketClaim(id=uuid4(), token=uuid4(), attempt=1, queue_milliseconds=5)
+    calls = []
+
+    async def fake_db_call(statement, *args):
+        calls.append(statement)
+        if "load_context" in statement:
+            return {
+                "ticket_id": uuid4(),
+                "customer_id": uuid4(),
+                "order_id": None,
+                "generation": 1,
+                "subject": "Cancel my order",
+                "description": "Cancel it now",
+                "reply": None,
+                "reply_kind": None,
+                "reviewed_knowledge": False,
+                "round": 0,
+                "work_scope": "standard",
+            }
+        raise AssertionError(f"Unexpected SQL: {statement}")
+
+    db = SimpleNamespace(call=AsyncMock(side_effect=fake_db_call))
+    generation = SimpleNamespace(generate_memory=MagicMock(return_value='{"issue":"cancellation"}'))
+    embedding = SimpleNamespace(embed_query=MagicMock())
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=1, ingestion_wait_seconds=1
+    )
+    try:
+        work = ticket_graph.Investigation(
+            database=db,
+            claim=claim,
+            generation=generation,
+            embedding=embedding,
+            limiters=limiters,
+            deadline=9999999999.0,
+        )
+        result = await ticket_graph.compile_graph().ainvoke({}, context=work)
+    finally:
+        await limiters.aclose()
+
+    assert result["candidate"].route == "cancellation"
+    assert result["candidate"].evidence is None
+    assert not any("execute_business_action" in stmt for stmt in calls)
+
+
+def test_uuid5_idempotency_key_survives_lease_token_rotation_and_retries():
+    job_id = uuid4()
+    claim_attempt_1 = TicketClaim(id=job_id, token=uuid4(), attempt=1, queue_milliseconds=5)
+    claim_attempt_2 = TicketClaim(id=job_id, token=uuid4(), attempt=2, queue_milliseconds=20)
+    assert claim_attempt_1.token != claim_attempt_2.token
+    assert uuid5(claim_attempt_1.id, "cancel_order") == uuid5(claim_attempt_2.id, "cancel_order")
+    assert uuid5(claim_attempt_1.id, "initiate_return") == uuid5(claim_attempt_2.id, "initiate_return")

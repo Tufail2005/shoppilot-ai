@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from app.schemas.rag import validate_rag_query
+from app.services.capabilities import ApplicationCapability, build_application_capability
 
 INSUFFICIENT_EVIDENCE_MESSAGE = "I don't have enough information."
 
@@ -319,6 +320,7 @@ def build_rag_prompt(
     *,
     topic_hint: str | None = None,
     chat_scope: bool = False,
+    capabilities: ApplicationCapability | None = None,
 ) -> RagPrompt:
     """Serialize ranked whole chunks and number only evidence sent to Gemini."""
     validated_query = validate_rag_query(query)
@@ -359,20 +361,8 @@ def build_rag_prompt(
     hint = None
     instruction = SYSTEM_INSTRUCTION
     if chat_scope:
-        instruction += (
-            " This is the knowledge-based generation step of the "
-            "ShopPilot AI support agent. "
-            "This step receives retrieved documents, not live tool results. "
-            "Do not claim access to current catalog inventory, prices, "
-            "customer orders, tickets, payments or refund records. "
-            "Do not claim to perform business actions. "
-            "Account-specific information must come from authorized tools "
-            "outside this generation step. "
-            "Document-based product and policy guidance must remain general "
-            "or explicitly conditional. "
-            "If the question requires unavailable live information, abstain. "
-            "Do not include links, URLs or markup."
-        )
+        cap = capabilities if capabilities is not None else build_application_capability()
+        instruction += cap.rag_instruction()
     if topic_hint is not None and any(
         corroborates(topic_hint, source.document_title, source.content)
         for source in sources

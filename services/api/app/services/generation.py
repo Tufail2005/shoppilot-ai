@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.services import retrieval as retrieval_service
+from app.services.capabilities import ApplicationCapability, build_application_capability
 from app.services.embeddings import EmbeddingProvider
 from app.services.rag_output import MAX_OUTPUT_TOKENS, RESPONSE_FORMAT, parse_model_answer
 from app.services.rag_policy import (
@@ -570,6 +571,7 @@ async def generate_rag_answer(
     topic_hint: str | None = None,
     require_topic: bool = False,
     chat_scope: bool = False,
+    capabilities: ApplicationCapability | None = None,
 ) -> RagAnswer:
     """Retrieve authorized evidence, then generate and validate one answer."""
     chunks = await retrieval_service.retrieve(
@@ -581,10 +583,13 @@ async def generate_rag_answer(
         deadline_at=deadline_at,
     )
 
+    cap = capabilities if capabilities is not None else build_application_capability()
     if chat_scope:
-        prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint, chat_scope=True)
+        prompt = build_rag_prompt(
+            query, chunks, topic_hint=topic_hint, chat_scope=True, capabilities=cap
+        )
     else:
-        prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint)
+        prompt = build_rag_prompt(query, chunks, topic_hint=topic_hint, capabilities=cap)
 
     if require_topic:
         provider_metrics.record_counter("chat_memory_steps_total", {
@@ -661,7 +666,7 @@ async def generate_rag_answer(
             cited_sources,
             chat_scope=chat_scope,
             has_topic_hint=prompt.topic_hint is not None,
-        ):
+        ) or cap.validate_capability_claims(answer_text) is not None:
             record_guardrail_outcome("unsupported_output")
             answer_text, citations = INSUFFICIENT_EVIDENCE_MESSAGE, ()
 
