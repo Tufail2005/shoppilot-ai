@@ -1138,7 +1138,7 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
          chat_tools.BusinessResponse(tool=chat_tools.Tool.CALCULATE_REFUND, result=schema.Success[schema.RefundBasis](outcome="incomplete", payload=ref_basis), evidence=chat_tools.Evidence(orders=(order_id,))),
          False, None, 0, (),
          (1, 1, 0, 0, 0, 0, 0, 1)),
-        ("Unsupported business operation", "Cancel my order", '{"intent":"order","operation":"cancel_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
+        ("Unsupported business operation", "Pay for my order", '{"intent":"payment","operation":"simulate_payment","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          None, False, None, 0, (),
          (0, 1, 0, 0, 0, 0, 0, 1)),
         ("Context-dependent follow-up (business)", "How much could I get back for it?", '{"intent":"refund","operation":"calculate_refund","entity":{"type":"order","selector":"reference"},"parameters":{}}',

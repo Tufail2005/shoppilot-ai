@@ -37,6 +37,64 @@ class BrowserProvider:
                 "entity": {"type": "order", "selector": "reference", "position": 1},
                 "parameters": {},
             })
+        if m := re.match(r"^Buy product ([0-9a-f-]{36})$", question, re.I):
+            return json.dumps({
+                "intent": "purchase",
+                "operation": "prepare_order",
+                "entity": {"type": "product", "selector": "id", "id": m.group(1)},
+                "parameters": {"quantity": 1},
+            })
+        if m := re.match(r"^Cancel order ([0-9a-f-]{36}) because (.+)$", question, re.I):
+            return json.dumps({
+                "intent": "order",
+                "operation": "cancel_order",
+                "entity": {"type": "order", "selector": "id", "id": m.group(1)},
+                "parameters": {"reason": m.group(2).strip()},
+            })
+        if m := re.match(r"^Return order ([0-9a-f-]{36}) because (.+)$", question, re.I):
+            return json.dumps({
+                "intent": "refund",
+                "operation": "initiate_return",
+                "entity": {"type": "order", "selector": "id", "id": m.group(1)},
+                "parameters": {"reason": m.group(2).strip()},
+            })
+        if m := re.match(r"^My order ([0-9a-f-]{36}) arrived damaged$", question, re.I):
+            return json.dumps({
+                "intent": "ticket",
+                "operation": "create_ticket",
+                "entity": {"type": "order", "selector": "id", "id": m.group(1)},
+                "parameters": {
+                    "subject": "Order arrived damaged",
+                    "description": f"My order {m.group(1)} arrived damaged",
+                },
+            })
+        if m := re.match(r"^Please open a ticket:\s*(.+)$", question, re.I):
+            issue = m.group(1).strip()
+            return json.dumps({
+                "intent": "ticket",
+                "operation": "create_ticket",
+                "entity": {"type": "none", "selector": "none"},
+                "parameters": {
+                    "subject": issue,
+                    "description": issue,
+                },
+            })
+        if m := re.match(r"^Did my payment go through for order ([0-9a-f-]{36})\?$", question, re.I):
+            return json.dumps({
+                "intent": "order",
+                "operation": "get_order",
+                "entity": {"type": "order", "selector": "id", "id": m.group(1)},
+                "requested_fields": ["payment_status", "status"],
+                "parameters": {},
+            })
+        if m := re.match(r"^What is the status of my refund for order ([0-9a-f-]{36})\?$", question, re.I):
+            return json.dumps({
+                "intent": "refund",
+                "operation": "get_refund_status",
+                "entity": {"type": "order", "selector": "id", "id": m.group(1)},
+                "requested_fields": ["refund_status"],
+                "parameters": {},
+            })
         return json.dumps({
             "intent": "knowledge",
             "operation": "rag_query",

@@ -134,8 +134,14 @@ def compiled(monkeypatch):
         provider = Provider(pool, classification, selection)
         work = MemoryWork((0, when, message), question, asyncio.get_running_loop().time() + budget,
                           limiters(), provider)
-        execution = chat_graph.Execution(pool, None, {"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
-                                         message, work)
+        execution = chat_graph.Execution(
+            pool,
+            None,
+            {"customer": uuid.uuid4(), "conversation": uuid.uuid4()},
+            message,
+            work,
+            enabled_confirmation_operations=frozenset(),
+        )
         memory_reads.clear()
         answer = await graph.run(execution)
         return execution, provider, answer
@@ -264,9 +270,9 @@ def test_reference_kind_position_and_explicit_override(compiled, monkeypatch, qu
     ("Thanks, change my order",
      '{"intent":"order","operation":"cancel_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
      "order", chat_graph.ReplyTemplate.ORDER, 1),
-    ("Hello, where is my refund?",
-     '{"intent":"refund","operation":"get_refund_status","entity":{"type":"order","selector":"latest"},"parameters":{}}',
-     "refund", chat_graph.ReplyTemplate.REFUND_STATUS, 1),
+    ("Hello, refund my order",
+     '{"intent":"refund","operation":"unsupported","entity":{"type":"none","selector":"none"},"parameters":{},"unsupported_reason":"mutation_not_enabled"}',
+     "refund", chat_graph.ReplyTemplate.REFUND, 1),
     ("Open a ticket.",
      '{"intent":"ticket","operation":"create_ticket","entity":{"type":"none","selector":"none"},"parameters":{"subject":"Help","description":"Need help with my order"}}',
      "ticket", chat_graph.ReplyTemplate.TICKET, 1),

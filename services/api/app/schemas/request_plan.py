@@ -98,6 +98,7 @@ type RequestedField = Literal[
     "stock",
     "availability",
     "status",
+    "payment_status",
     "total",
     "created_at",
     "updated_at",
@@ -302,7 +303,7 @@ OPERATION_CONTRACTS: dict[PlanOperation, OperationContract] = {
         entity_types=frozenset({"order"}),
         allowed_selectors=_ORDER_SELECTORS,
         parameter_model=EmptyParameters,
-        executable_in_chat=False,
+        executable_in_chat=True,
     ),
     "cancel_order": OperationContract(
         allowed_intents=frozenset({"order"}),

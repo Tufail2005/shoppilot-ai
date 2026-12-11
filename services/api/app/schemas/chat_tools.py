@@ -168,6 +168,7 @@ class OrderItem(StrictToolModel):
 class OrderDetail(Order):
     items: Annotated[tuple[OrderItem, ...], Field(max_length=20)]
     has_more_items: bool
+    payment_status: Literal["pending", "succeeded", "failed", "expired"] | None = None
 
 
 class TicketMessage(StrictToolModel):
@@ -208,6 +209,22 @@ class RefundBasis(StrictToolModel):
     maximum_refundable: None = None
     currency: Currency
     reasons: tuple[Literal["missing_financial_data", "incomplete_merchandise_basis"], ...]
+
+
+class RefundStatus(StrictToolModel):
+    order_id: UUID
+    order_status: OrderStatus
+    payment_status: Literal["pending", "succeeded", "failed", "expired"] | None = None
+    has_refund_decision: bool
+    refund_amount: Money | None = None
+    currency: Currency
+    disposition: Literal["internally_approved", "pending_review", "approved", "rejected"] | None = None
+    settlement: Literal["not_settled", "pending_settlement", "settled", "failed"] | None = None
+    settlement_ref: str | None = None
+    escalation_status: Literal["open", "approved", "rejected"] | None = None
+    source_type: Literal["order_cancellation", "order_return", "ticket_refund"] | None = None
+    return_status: str | None = None
+    inventory_disposition: str | None = None
 
 
 type ReadFailure = Literal[

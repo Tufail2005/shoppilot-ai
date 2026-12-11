@@ -260,8 +260,12 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     const draft = page.getByRole("region", { name: "Ticket draft" });
     await page.locator("#chat-message").fill("Please open a ticket: The item arrived broken");
     await send.click();
-    await expect(draft.getByLabel("Subject")).toHaveValue("The item arrived broken");
-    await expect(draft.getByText(ownOrder.id, { exact: false })).toBeVisible();
+    await expect(draft).toHaveCount(0);
+    await expect(page.locator('[data-confirmation-operation="create_ticket"]').first()).toBeVisible({ timeout: 15_000 });
+    expect(writes).toBe(0);
+    await page.getByRole("button", { name: "Create ticket", exact: true }).click();
+    await expect(draft.getByLabel("Subject")).toHaveValue("");
+    await draft.getByLabel("Subject").fill("Cancelled draft");
     await draft.getByRole("button", { name: "Cancel" }).click();
     await expect(draft).toHaveCount(0);
     expect(writes).toBe(0);

@@ -1,6 +1,7 @@
 """Allowlisted customer operations. The registry never accepts identity from arguments."""
 
 import asyncio
+from datetime import datetime, timezone
 import json
 import re
 import unicodedata
@@ -19,12 +20,24 @@ from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
 from app.core.observability import provider_metrics
 from app.db import DATABASE_UNAVAILABLE_ERRORS
-from app.repositories import conversation_memory, products, ticket_messages, tool_runs
+from app.repositories import (
+    cancellations as cancellations_repository,
+    confirmations as confirmations_repository,
+    conversation_memory,
+    payments as payments_repository,
+    products,
+    refunds as refunds_repository,
+    returns as returns_repository,
+    ticket_jobs,
+    ticket_messages,
+    tool_runs,
+)
 from app.repositories import orders as order_rows
 from app.repositories import tickets as ticket_rows
 from app.schemas import chat_tools as schema
+from app.schemas.orders import OrderCreateItemIn
 from app.schemas.tickets import TicketOut
-from app.services import orders, ownership, tickets
+from app.services import cancellations, orders, ownership, returns, tickets
 from app.services.chat_selection import (
     ORDINALS, PRODUCT_ATTRIBUTE, PRODUCT_POLICY_SUBJECT, catalogue_count, conflicting_request, explicit_product_sku,
     explicit_read_variant, generic_product_question, list_request, normalized_request,
@@ -42,6 +55,7 @@ class Tool(StrEnum):
     CREATE_TICKET = "create_ticket"
     CHECK_RETURN_POLICY = "check_return_policy"
     CALCULATE_REFUND = "calculate_refund"
+    GET_REFUND_STATUS = "get_refund_status"
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,16 +186,45 @@ def order_summary(row):
     return {key: row[key] for key in ("id", "status", "total", "currency", "created_at")}
 
 
+async def _resolve_order_payment_status(
+    cursor,
+    *,
+    customer_id: UUID,
+    order_row: dict,
+) -> str | None:
+    order_id = order_row["id"]
+    latest_payments = await payments_repository.list_order_payments(
+        cursor,
+        order_id=order_id,
+        customer_id=customer_id,
+        limit=1,
+    )
+    order_status = str(order_row["status"])
+    expires_at = order_row.get("expires_at")
+    is_expired = expires_at is not None and expires_at <= datetime.now(timezone.utc)
+    if latest_payments:
+        p_status = str(latest_payments[0]["status"])
+        if p_status == "pending" and (order_status == "cancelled" or is_expired):
+            return "expired"
+        if p_status in ("pending", "succeeded", "failed"):
+            return p_status
+        return None
+    if order_status == "pending":
+        return "expired" if is_expired else "pending"
+    return None
+
+
 async def get_order(cursor, customer, args, scope, cutoff):
     order_id = await resolve(cursor, customer, args.selector, scope, cutoff, "order")
     row = await orders.get_order(cursor, user_id=customer, order_id=order_id, customer_view=True, item_limit=21)
+    payment_status = await _resolve_order_payment_status(cursor, customer_id=customer, order_row=row)
     items = tuple(schema.OrderItem(
         id=item["id"], product_id=item["product_id"], current_name=display(item["product_name"], 200),
         current_sku=display(item["product_sku"], 80), quantity=item["quantity"],
         unit_price_at_purchase=item["price"], line_total=item["line_total"],
     ) for item in row["items"][:20])
     more = len(row["items"]) > 20
-    return (schema.OrderDetail(**order_summary(row), items=items, has_more_items=more),
+    return (schema.OrderDetail(**order_summary(row), items=items, has_more_items=more, payment_status=payment_status),
             Evidence(orders=(order_id,), items=tuple(item["id"] for item in row["items"])), more)
 
 
@@ -241,6 +284,60 @@ async def calculate_refund(cursor, customer, args, scope, cutoff):
     ), Evidence(orders=(order_id,), items=tuple(item["id"] for item in items)), len(items) > 20
 
 
+async def get_refund_status(cursor, customer, args, scope, cutoff):
+    order_id = await resolve(cursor, customer, args.selector, scope, cutoff, "order")
+    row = await orders.get_order(cursor, user_id=customer, order_id=order_id, customer_view=True, item_limit=1)
+    payment_status = await _resolve_order_payment_status(cursor, customer_id=customer, order_row=row)
+    decisions = await order_rows.list_order_refund_decision_summaries(
+        cursor,
+        actor_id=customer,
+        order_id=order_id,
+    )
+    if not decisions:
+        return schema.RefundStatus(
+            order_id=order_id,
+            order_status=row["status"],
+            payment_status=payment_status,
+            has_refund_decision=False,
+            currency=row["currency"],
+        ), Evidence(orders=(order_id,)), False
+
+    latest = decisions[0]
+    disposition = str(latest["disposition"])
+    escalation_status = {
+        "pending_review": "open",
+        "approved": "approved",
+        "rejected": "rejected",
+    }.get(disposition)
+    return_status = None
+    inventory_disposition = None
+    if latest.get("source_type") == "order_return":
+        ret_row = await returns_repository.get_latest_return_for_order(
+            cursor,
+            order_id=order_id,
+            customer_id=customer,
+        )
+        if ret_row is not None:
+            return_status = str(ret_row["status"])
+            inventory_disposition = str(ret_row["inventory_disposition"])
+
+    return schema.RefundStatus(
+        order_id=order_id,
+        order_status=row["status"],
+        payment_status=payment_status,
+        has_refund_decision=True,
+        refund_amount=latest["calculated_amount"],
+        currency=latest["currency"],
+        disposition=disposition,
+        settlement=str(latest["settlement"]),
+        settlement_ref=latest.get("settlement_ref"),
+        escalation_status=escalation_status,
+        source_type=latest.get("source_type"),
+        return_status=return_status,
+        inventory_disposition=inventory_disposition,
+    ), Evidence(orders=(order_id,)), False
+
+
 def read(intent, capability, input_model, output_model, adapter, size=8192, *, classification="read"):
     return Definition(intent, "chat", capability, classification, input_model, output_model, adapter, 3, size)
 
@@ -259,6 +356,8 @@ REGISTRY = MappingProxyType({
                                  schema.ReturnPolicy, check_return_policy, 2048),
     Tool.CALCULATE_REFUND: read("refund", AICapability.READ_ORDER, schema.OrderLookup,
                                schema.RefundBasis, calculate_refund, 2048, classification="calculation"),
+    Tool.GET_REFUND_STATUS: read("refund", AICapability.READ_ORDER, schema.OrderLookup,
+                                 schema.RefundStatus, get_refund_status, 4096),
 })
 
 
@@ -534,6 +633,18 @@ def render(response: BusinessResponse, intent: str):
         else:
             lines.append("A complete historical merchandise subtotal is unavailable.")
         lines.append("The refundable amount is undetermined. Payment, currency, adjustments, and prior refunds could not be verified.")
+    elif isinstance(payload, schema.RefundStatus):
+        kind, ids = "order", (payload.order_id,)
+        if not payload.has_refund_decision:
+            lines = [f"Order {payload.order_id} — {payload.order_status}. No refund decision exists for this order."]
+        else:
+            amt = money(payload.refund_amount, payload.currency) if payload.refund_amount is not None else "unknown"
+            lines = [
+                f"Order {payload.order_id} — {payload.order_status}; refund amount: {amt}; "
+                f"disposition: {payload.disposition}; settlement: {payload.settlement}."
+            ]
+            if payload.settlement_ref:
+                lines.append(f"Settlement ref: {payload.settlement_ref}.")
     if (evidence.orders != (ids if kind in {"order", "order_list"} else ())
             or evidence.tickets != (ids if kind in {"ticket", "ticket_list"} else ())
             or len(set(ids)) != len(ids)
@@ -735,3 +846,393 @@ async def execute_confirmation(pool, *, user_id: UUID, args: schema.ConfirmTicke
             pool, tool=tool, outcome=outcome, scope={"customer": user_id}, message_id=None,
             attempt_id=attempt, started=started, deadline_at=deadline_at, count=int(outcome in {"created", "replayed"}),
         )
+
+
+async def execute_confirmed_create_order(
+    cursor,
+    consumed: dict,
+) -> dict:
+    """Execute confirmed ``create_order`` using authoritative DB prices/stock under FOR UPDATE."""
+    raw_items = (consumed.get("parameters_json") or {}).get("items") or []
+    order_items = [
+        OrderCreateItemIn(
+            product_id=UUID(str(entry["product_id"])),
+            quantity=int(entry["quantity"]),
+        )
+        for entry in raw_items
+    ]
+    if not order_items:
+        raise ValueError("create_order requires at least one item")
+    order, replayed = await orders.create_order(
+        cursor,
+        user_id=consumed["customer_id"],
+        mode="direct",
+        items=order_items,
+        client_request_id=consumed["client_request_id"],
+    )
+    return {
+        "order_id": str(order["id"]),
+        "status": str(order["status"]),
+        "total": str(order["total"]),
+        "currency": str(order["currency"]),
+        "replayed": replayed,
+    }
+
+
+async def verify_created_order_receipt(
+    cursor,
+    verified_row: dict,
+) -> dict | None:
+    """Verify the committed ``public.orders`` row created by a confirmed ``create_order``."""
+    order = await order_rows.get_order_by_creation_key(
+        cursor,
+        customer_id=verified_row["customer_id"],
+        client_request_id=verified_row["client_request_id"],
+    )
+    if order is None:
+        return None
+    return {
+        "order_id": str(order["id"]),
+        "status": str(order["status"]),
+        "total": str(order["total"]),
+        "currency": str(order["currency"]),
+    }
+
+
+async def execute_confirmed_cancel_order(
+    cursor,
+    consumed: dict,
+) -> dict:
+    """Execute confirmed ``cancel_order`` using the deterministic cancellations service."""
+    target_order_id = consumed.get("target_resource_id")
+    if target_order_id is None:
+        raise ValueError("cancel_order requires target_resource_id")
+    params = consumed.get("parameters_json") or {}
+    result, replayed = await cancellations.cancel_order(
+        cursor,
+        user_id=consumed["customer_id"],
+        order_id=UUID(str(target_order_id)),
+        client_request_id=consumed["client_request_id"],
+        reason=params.get("reason"),
+        allow_admin=False,
+    )
+    order = result["order"]
+    refund = result.get("refund_decision")
+    return {
+        "order_id": str(order["id"]),
+        "status": str(order["status"]),
+        "total": str(order["total"]),
+        "currency": str(order["currency"]),
+        "stock_restored": bool(result.get("stock_restored")),
+        "refund_decision_id": str(refund["id"]) if refund else None,
+        "refund_disposition": refund["disposition"] if refund else None,
+        "refund_settlement": refund["settlement"] if refund else None,
+        "escalation_id": str(refund["escalation_id"]) if refund and refund.get("escalation_id") else None,
+        "replayed": replayed,
+    }
+
+
+async def verify_cancelled_order_receipt(
+    cursor,
+    verified_row: dict,
+) -> dict | None:
+    """Verify persisted cancellation, order status, stock restoration, and refund/escalation state."""
+    customer_id = verified_row["customer_id"]
+    order_id = verified_row.get("target_resource_id")
+    client_request_id = verified_row["client_request_id"]
+    if order_id is None:
+        return None
+
+    cancellation = await cancellations_repository.get_cancellation_by_request_key(
+        cursor,
+        actor_id=customer_id,
+        client_request_id=client_request_id,
+    )
+    if (
+        cancellation is None
+        or cancellation["order_id"] != order_id
+        or cancellation["actor_id"] != customer_id
+    ):
+        return None
+
+    order_state = await confirmations_repository.get_authoritative_order_state(
+        cursor,
+        actor_id=customer_id,
+        order_id=order_id,
+        for_update=False,
+    )
+    if (
+        order_state is None
+        or order_state["customer_id"] != customer_id
+        or order_state["status"] not in ("cancelled", "refunded")
+    ):
+        return None
+
+    stock_restored = bool(cancellation["stock_restored"])
+    if stock_restored != (order_state["stock_restored_at"] is not None):
+        return None
+
+    refund_summary = None
+    if cancellation["refund_decision_id"] is not None:
+        refund_summary = await refunds_repository.get_refund_decision_summary(
+            cursor,
+            actor_id=customer_id,
+            refund_decision_id=cancellation["refund_decision_id"],
+        )
+        if refund_summary is None or refund_summary["order_id"] != order_id:
+            return None
+        if refund_summary["disposition"] == "pending_review":
+            if refund_summary.get("escalation_id") is None or refund_summary["settlement"] != "not_settled":
+                return None
+            if order_state["status"] != "cancelled":
+                return None
+        elif refund_summary["settlement"] == "settled":
+            if order_state["status"] != "refunded":
+                return None
+    else:
+        if order_state["status"] != "cancelled" or order_state["latest_payment_status"] == "succeeded":
+            return None
+
+    return {
+        "order_id": str(order_state["id"]),
+        "status": str(order_state["status"]),
+        "total": str(order_state["total"]),
+        "currency": str(order_state["currency"]),
+        "stock_restored": stock_restored,
+        "client_request_id": str(client_request_id),
+        "refund_decision_id": str(refund_summary["id"]) if refund_summary else None,
+        "refund_amount": str(refund_summary["calculated_amount"]) if refund_summary else None,
+        "refund_currency": str(refund_summary["currency"]) if refund_summary else None,
+        "refund_disposition": str(refund_summary["disposition"]) if refund_summary else None,
+        "refund_settlement": str(refund_summary["settlement"]) if refund_summary else None,
+        "settlement_ref": refund_summary.get("settlement_ref") if refund_summary else None,
+        "escalation_id": str(refund_summary["escalation_id"]) if refund_summary and refund_summary.get("escalation_id") else None,
+    }
+
+
+async def execute_confirmed_initiate_return(
+    cursor,
+    consumed: dict,
+) -> dict:
+    """Execute confirmed ``initiate_return`` using the deterministic returns service."""
+    target_order_id = consumed.get("target_resource_id")
+    if target_order_id is None:
+        raise ValueError("initiate_return requires target_resource_id")
+    params = consumed.get("parameters_json") or {}
+    reason = params.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("initiate_return requires a return reason")
+    result, replayed = await returns.initiate_return(
+        cursor,
+        user_id=consumed["customer_id"],
+        order_id=UUID(str(target_order_id)),
+        client_request_id=consumed["client_request_id"],
+        reason=reason,
+    )
+    ret = result["return_request"]
+    order = result["order"]
+    refund = result["refund_decision"]
+    return {
+        "return_id": str(ret["id"]),
+        "return_status": str(ret["status"]),
+        "inventory_disposition": str(ret["inventory_disposition"]),
+        "order_id": str(order["id"]),
+        "status": str(order["status"]),
+        "total": str(order["total"]),
+        "currency": str(order["currency"]),
+        "refund_decision_id": str(refund["id"]),
+        "refund_disposition": str(refund["disposition"]),
+        "refund_settlement": str(refund["settlement"]),
+        "escalation_id": str(refund["escalation_id"]) if refund.get("escalation_id") else None,
+        "replayed": replayed,
+    }
+
+
+async def verify_initiated_return_receipt(
+    cursor,
+    verified_row: dict,
+) -> dict | None:
+    """Verify persisted return record, pending_inspection state, order status, and refund/escalation state."""
+    customer_id = verified_row["customer_id"]
+    order_id = verified_row.get("target_resource_id")
+    client_request_id = verified_row["client_request_id"]
+    if order_id is None:
+        return None
+
+    ret = await returns_repository.get_return_by_request_key(
+        cursor,
+        customer_id=customer_id,
+        client_request_id=client_request_id,
+    )
+    if (
+        ret is None
+        or ret["order_id"] != order_id
+        or ret["customer_id"] != customer_id
+        or ret["inventory_disposition"] not in ("pending_inspection", "restocked", "damaged_discarded")
+    ):
+        return None
+
+    order_state = await confirmations_repository.get_authoritative_order_state(
+        cursor,
+        actor_id=customer_id,
+        order_id=order_id,
+        for_update=False,
+    )
+    if (
+        order_state is None
+        or order_state["customer_id"] != customer_id
+        or order_state["status"] not in ("delivered", "refunded")
+    ):
+        return None
+
+    decisions = await order_rows.list_order_refund_decision_summaries(
+        cursor,
+        actor_id=customer_id,
+        order_id=order_id,
+    )
+    return_decision_row = next((d for d in decisions if d.get("source_type") == "order_return"), None)
+    if return_decision_row is None:
+        return None
+    return_decision = await refunds_repository.get_refund_decision_summary(
+        cursor,
+        actor_id=customer_id,
+        refund_decision_id=return_decision_row["id"],
+    )
+    if return_decision is None or return_decision["order_id"] != order_id:
+        return None
+    if return_decision["disposition"] == "pending_review":
+        if return_decision.get("escalation_id") is None or return_decision["settlement"] != "not_settled":
+            return None
+        if order_state["status"] != "delivered":
+            return None
+    elif return_decision["settlement"] == "settled":
+        if order_state["status"] != "refunded":
+            return None
+
+    return {
+        "return_id": str(ret["id"]),
+        "return_status": str(ret["status"]),
+        "inventory_disposition": str(ret["inventory_disposition"]),
+        "order_id": str(order_state["id"]),
+        "status": str(order_state["status"]),
+        "total": str(order_state["total"]),
+        "currency": str(order_state["currency"]),
+        "client_request_id": str(client_request_id),
+        "refund_decision_id": str(return_decision["id"]),
+        "refund_amount": str(return_decision["calculated_amount"]),
+        "refund_currency": str(return_decision["currency"]),
+        "refund_disposition": str(return_decision["disposition"]),
+        "refund_settlement": str(return_decision["settlement"]),
+        "settlement_ref": return_decision.get("settlement_ref"),
+        "escalation_id": str(return_decision["escalation_id"]) if return_decision.get("escalation_id") else None,
+    }
+
+
+async def execute_confirmed_create_ticket(
+    cursor,
+    consumed: dict,
+) -> dict:
+    """Execute confirmed ``create_ticket`` with transaction-level duplicate prevention and AI assignment."""
+    customer_id = consumed["customer_id"]
+    client_request_id = consumed["client_request_id"]
+    params = consumed.get("parameters_json") or {}
+    subject = params.get("subject")
+    body = params.get("body")
+    raw_order_id = params.get("order_id")
+    if not isinstance(subject, str) or not subject.strip() or not isinstance(body, str) or not body.strip():
+        raise ValueError("create_ticket requires subject and body")
+    order_id = UUID(str(raw_order_id)) if raw_order_id is not None else None
+
+    fingerprint = tickets.creation_fingerprint(subject, body, order_id)
+    existing_attempt = await ticket_rows.get_creation_attempt(
+        cursor,
+        customer_id=customer_id,
+        client_request_id=client_request_id,
+    )
+    if existing_attempt is not None:
+        replayed = tickets._replay_creation(existing_attempt, fingerprint)
+        return {
+            "ticket_id": str(replayed["id"]),
+            "order_id": str(replayed["order_id"]) if replayed.get("order_id") else None,
+            "subject": str(replayed["subject"]),
+            "status": str(replayed["status"]),
+            "priority": str(replayed["priority"]),
+            "assigned_to_type": str(replayed["assigned_to_type"]),
+            "replayed": True,
+        }
+
+    duplicate = await tickets.find_matching_open_ticket(
+        cursor,
+        customer_id=customer_id,
+        order_id=order_id,
+        subject=subject,
+        body=body,
+        lock=True,
+    )
+    if duplicate is not None:
+        raise tickets.DuplicateOpenTicketError(duplicate)
+
+    created = await tickets.create_ticket(
+        cursor,
+        user_id=customer_id,
+        subject=subject,
+        description=body,
+        order_id=order_id,
+        client_request_id=client_request_id,
+        confirmation=True,
+    )
+    return {
+        "ticket_id": str(created["id"]),
+        "order_id": str(created["order_id"]) if created.get("order_id") else None,
+        "subject": str(created["subject"]),
+        "status": str(created["status"]),
+        "priority": str(created["priority"]),
+        "assigned_to_type": str(created["assigned_to_type"]),
+        "replayed": created.get("disposition") == "replayed",
+    }
+
+
+async def verify_created_ticket_receipt(
+    cursor,
+    verified_row: dict,
+) -> dict | None:
+    """Verify persisted ticket ID, ownership, order association, request identity, status, and AI assignment."""
+    customer_id = verified_row["customer_id"]
+    client_request_id = verified_row["client_request_id"]
+    params = verified_row.get("parameters_json") or {}
+    raw_order_id = params.get("order_id")
+    expected_order_id = UUID(str(raw_order_id)) if raw_order_id is not None else None
+    subject = params.get("subject")
+    body = params.get("body")
+    if not isinstance(subject, str) or not isinstance(body, str):
+        return None
+
+    ticket = await ticket_rows.get_creation_attempt(
+        cursor,
+        customer_id=customer_id,
+        client_request_id=client_request_id,
+    )
+    if ticket is None:
+        return None
+    expected_fp = tickets.creation_fingerprint(subject, body, expected_order_id)
+    actual_fp = ticket.get("creation_fingerprint")
+    if actual_fp is None or bytes(actual_fp) != expected_fp:
+        return None
+    if ticket["customer_id"] != customer_id or ticket.get("order_id") != expected_order_id:
+        return None
+    if ticket.get("assigned_to_type") not in ("ai", "admin"):
+        return None
+    if ticket["assigned_to_type"] == "ai":
+        scheduled = await ticket_jobs.creation_scheduled(cursor, customer_id, ticket["id"])
+        if not scheduled:
+            return None
+
+    return {
+        "ticket_id": str(ticket["id"]),
+        "order_id": str(ticket["order_id"]) if ticket.get("order_id") else None,
+        "subject": str(ticket["subject"]),
+        "status": str(ticket["status"]),
+        "priority": str(ticket["priority"]),
+        "assigned_to_type": str(ticket["assigned_to_type"]),
+        "client_request_id": str(client_request_id),
+    }

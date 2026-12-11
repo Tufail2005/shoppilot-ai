@@ -108,6 +108,7 @@ def _build_compiled_graph(monkeypatch, *, customer_id: uuid.UUID, conversation_i
     monkeypatch.setattr(chat_graph.conversation_memory, "load", read_memory)
     monkeypatch.setattr(chat_graph.conversation_memory, "previous_business_reference", AsyncMock(return_value=None))
     monkeypatch.setattr(chat_tools, "observe_run", AsyncMock())
+    monkeypatch.setattr(chat_tools.payments_repository, "list_order_payments", AsyncMock(return_value=[]))
     return graph
 
 

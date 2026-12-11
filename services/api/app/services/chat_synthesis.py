@@ -147,6 +147,7 @@ def _sanitized_payload(
     elif isinstance(payload, schema.OrderDetail):
         data = {
             "status": payload.status,
+            "payment_status": payload.payment_status,
             "total": chat_tools.money(payload.total, payload.currency),
             "created_at": payload.created_at.isoformat(),
             "has_more_items": payload.has_more_items,
@@ -198,6 +199,26 @@ def _sanitized_payload(
         }
         if uid := explicit_id(payload.order_id):
             data["order_id"] = uid
+    elif isinstance(payload, schema.RefundStatus):
+        data = {
+            "order_status": payload.order_status,
+            "payment_status": payload.payment_status,
+            "has_refund_decision": payload.has_refund_decision,
+            "refund_amount": (
+                chat_tools.money(payload.refund_amount, payload.currency)
+                if payload.refund_amount is not None
+                else None
+            ),
+            "disposition": payload.disposition,
+            "settlement": payload.settlement,
+            "settlement_ref": payload.settlement_ref,
+            "escalation_status": payload.escalation_status,
+            "source_type": payload.source_type,
+            "return_status": payload.return_status,
+            "inventory_disposition": payload.inventory_disposition,
+        }
+        if uid := explicit_id(payload.order_id):
+            data["order_id"] = uid
     elif isinstance(payload, schema.RefundBasis):
         data = {
             "order_status": payload.order_status,
@@ -209,6 +230,26 @@ def _sanitized_payload(
             ),
             "refundable_amount": "undetermined",
             "missing_or_unverified": list(payload.reasons),
+        }
+        if uid := explicit_id(payload.order_id):
+            data["order_id"] = uid
+    elif isinstance(payload, schema.RefundStatus):
+        data = {
+            "order_status": payload.order_status,
+            "payment_status": payload.payment_status,
+            "has_refund_decision": payload.has_refund_decision,
+            "refund_amount": (
+                chat_tools.money(payload.refund_amount, payload.currency)
+                if payload.refund_amount is not None
+                else None
+            ),
+            "disposition": payload.disposition,
+            "settlement": payload.settlement,
+            "settlement_ref": payload.settlement_ref,
+            "escalation_status": payload.escalation_status,
+            "source_type": payload.source_type,
+            "return_status": payload.return_status,
+            "inventory_disposition": payload.inventory_disposition,
         }
         if uid := explicit_id(payload.order_id):
             data["order_id"] = uid
@@ -329,6 +370,15 @@ def deterministic_fallback(
 
     if isinstance(payload, schema.OrderDetail):
         status_text = payload.status.replace("_", " ")
+        payment_note = ""
+        if payload.payment_status is not None:
+            payment_note = f" Payment status: {payload.payment_status}."
+            if re.search(r"\b(?:payment|paid|pay|went through|go through|charged)\b", q):
+                return (
+                    f"Payment status for your order placed on {payload.created_at.date().isoformat()} is "
+                    f"{payload.payment_status} (order status: {status_text}, total: "
+                    f"{chat_tools.money(payload.total, payload.currency)})."
+                )
         item_parts = [
             f"{item.quantity} × {item.current_name} at {chat_tools.money(item.unit_price_at_purchase, payload.currency)} each "
             f"({chat_tools.money(item.line_total, payload.currency)} for the line)"
@@ -339,7 +389,7 @@ def deterministic_fallback(
             items_desc += " Additional items are in this order."
         summary = (
             f"Your order placed on {payload.created_at.date().isoformat()} is currently {status_text} "
-            f"with a total of {chat_tools.money(payload.total, payload.currency)}.{items_desc}"
+            f"with a total of {chat_tools.money(payload.total, payload.currency)}.{payment_note}{items_desc}"
         )
         return f"{_UNAVAILABLE_ORDER_NOTE} {summary}" if unavailable_order_facts else summary
 
@@ -381,6 +431,30 @@ def deterministic_fallback(
             f"{chat_tools.money(payload.recorded_order_total, payload.currency)}.{subtotal_text} "
             "The final refundable amount cannot be determined in chat because payment, currency, "
             "adjustments, and prior refunds are not verified here."
+        )
+
+    if isinstance(payload, schema.RefundStatus):
+        order_status_text = payload.order_status.replace("_", " ")
+        if not payload.has_refund_decision:
+            return f"No refund has been requested or recorded for your order (order status: {order_status_text})."
+        amt = (
+            chat_tools.money(payload.refund_amount, payload.currency)
+            if payload.refund_amount is not None
+            else "the recorded amount"
+        )
+        if payload.settlement == "settled":
+            ref_note = f" (ref: {payload.settlement_ref})" if payload.settlement_ref else ""
+            return f"Your refund of {amt} is settled{ref_note} (order status: {order_status_text})."
+        if payload.disposition == "pending_review" or payload.escalation_status == "open":
+            return (
+                f"Your refund of {amt} is awaiting administrator approval "
+                f"(escalation status: open, settlement: {payload.settlement}, order status: {order_status_text})."
+            )
+        if payload.disposition == "rejected" or payload.escalation_status == "rejected":
+            return f"Your refund request for {amt} was rejected (order status: {order_status_text})."
+        return (
+            f"Your refund of {amt} has disposition {payload.disposition} and settlement status "
+            f"{payload.settlement} (order status: {order_status_text})."
         )
 
     return chat_tools._FAILURE_TEXT["unavailable"]

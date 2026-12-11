@@ -63,6 +63,42 @@ async def initiate_order_return(
     return dict(zip(columns, row, strict=True))
 
 
+async def get_latest_return_for_order(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> dict | None:
+    """Fetch the latest return row for an owned order."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s AND customer_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id, customer_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+
 _DISPOSE_RETURN_COLUMNS = """
     id,
     order_id,
@@ -99,5 +135,211 @@ async def dispose_order_return(
     row = await cursor.fetchone()
     if row is None:
         raise RuntimeError("dispose_order_return returned no row")
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def get_latest_return_for_order(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> dict | None:
+    """Fetch the latest return row for an owned order."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s AND customer_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id, customer_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+
+async def preview_order_return_eligibility(
+    cursor: AsyncCursor,
+    *,
+    actor_id: uuid.UUID,
+    order_id: uuid.UUID,
+) -> dict:
+    """Evaluate authoritative return eligibility without mutating database state."""
+    await cursor.execute(
+        """
+        SELECT
+            eligible,
+            reason_code,
+            order_status,
+            total,
+            currency,
+            delivered_at,
+            window_days,
+            return_deadline_date,
+            auto_approval_limit,
+            requires_admin_approval
+        FROM public.preview_order_return_eligibility(%s::uuid, %s::uuid)
+        """,
+        [actor_id, order_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        raise RuntimeError("preview_order_return_eligibility returned no row")
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def get_latest_return_for_order(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> dict | None:
+    """Fetch the latest return row for an owned order."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s AND customer_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id, customer_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+
+async def get_return_by_request_key(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    client_request_id: uuid.UUID,
+) -> dict | None:
+    """Fetch a customer return receipt by durable client_request_id."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE customer_id = %s AND client_request_id = %s
+        """,
+        [customer_id, client_request_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def get_latest_return_for_order(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> dict | None:
+    """Fetch the latest return row for an owned order."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s AND customer_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id, customer_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    columns = [column.name for column in cursor.description]
+    return dict(zip(columns, row, strict=True))
+
+
+async def get_latest_return_for_order(
+    cursor: AsyncCursor,
+    *,
+    order_id: uuid.UUID,
+    customer_id: uuid.UUID,
+) -> dict | None:
+    """Fetch the latest return row for an owned order."""
+    await cursor.execute(
+        """
+        SELECT
+            id,
+            order_id,
+            customer_id,
+            ticket_id,
+            reason,
+            status,
+            inventory_disposition,
+            restocked_at,
+            client_request_id,
+            created_at,
+            updated_at
+        FROM public.returns
+        WHERE order_id = %s AND customer_id = %s
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [order_id, customer_id],
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
     columns = [column.name for column in cursor.description]
     return dict(zip(columns, row, strict=True))

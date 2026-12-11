@@ -610,7 +610,6 @@ def test_missing_entity_target_and_invented_filters(monkeypatch):
         ("purchase", "prepare_order", {"type": "product", "selector": "id", "id": str(PRODUCT_ID)}, {"quantity": 1}),
         ("order", "cancel_order", {"type": "order", "selector": "latest"}, {}),
         ("refund", "initiate_return", {"type": "order", "selector": "latest"}, {"reason": "Too small"}),
-        ("refund", "get_refund_status", {"type": "order", "selector": "latest"}, {}),
         ("payment", "simulate_payment", {"type": "order", "selector": "latest"}, {}),
     ],
 )

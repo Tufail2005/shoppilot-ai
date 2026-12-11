@@ -212,7 +212,7 @@ def test_invalid_plans_are_rejected(payload):
 
 
 def test_future_mutations_remain_non_executable_in_chat():
-    for op in ("create_ticket", "cancel_order", "initiate_return", "simulate_payment", "prepare_order", "get_refund_status"):
+    for op in ("create_ticket", "cancel_order", "initiate_return", "simulate_payment", "prepare_order"):
         assert op in OPERATION_CONTRACTS
         assert op not in EXECUTABLE_CHAT_OPERATIONS
         assert OPERATION_CONTRACTS[op].executable_in_chat is False

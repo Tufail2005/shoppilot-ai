@@ -48,14 +48,21 @@ from app.core.observability import log_dependency_failure, log_stage_event
 from app.core.observability import provider_metrics as _metrics
 from app.core.provider_concurrency import ProviderLimiters
 from app.db import DATABASE_UNAVAILABLE_ERRORS
+from app.repositories import confirmations as confirmations_repository
 from app.repositories import conversations as conversations_repository
-from app.repositories import checkpoints, conversation_memory, tool_runs
+from app.repositories import checkpoints, conversation_memory, products as products_repository, tool_runs
 from app.repositories import feedback as feedback_repository
 from app.repositories import messages as messages_repository
-from app.schemas.chat import ChatIn, MessageOut, parse_citations
+from app.schemas.chat import ChatIn, ConfirmationActionIn, MessageOut, parse_citations
 from app.services import chat_tools, ownership
 from app.services import rag as rag_service
-from app.services.chat_graph import ChatGraph, CheckpointUnavailable, Execution
+from app.services.chat_graph import (
+    ChatGraph,
+    CheckpointUnavailable,
+    ConfirmationOutcomeNotice,
+    DEFAULT_CONFIRMATION_RECEIPT_VERIFIERS,
+    Execution,
+)
 from app.services.conversation_memory import MemoryWork, observe
 from app.services.rag_prompt import INSUFFICIENT_EVIDENCE_MESSAGE
 from app.services.ai_context import (
@@ -271,6 +278,7 @@ class PreparedChat:
     context: AIContext
     lease: ChatLease
     product_id: uuid.UUID | None = None
+    confirmation_action: ConfirmationActionIn | None = None
 
 
 def derive_title(message: str) -> str:
@@ -454,6 +462,8 @@ async def prepare_chat(
                             is_new_user_message=False,
                             context=context,
                             lease=lease,
+                            product_id=payload.product_id,
+                            confirmation_action=payload.confirmation,
                         )
 
                     inserted = await messages_repository.insert_user_message(
@@ -509,6 +519,8 @@ async def prepare_chat(
                             is_new_user_message=False,
                             context=context,
                             lease=lease,
+                            product_id=payload.product_id,
+                            confirmation_action=payload.confirmation,
                         )
 
                     await durable_admission.admit(cursor, "chat_send", user_id)
@@ -537,6 +549,7 @@ async def prepare_chat(
                         context=context,
                         lease=lease,
                         product_id=payload.product_id,
+                        confirmation_action=payload.confirmation,
                     )
     except HTTPException:
         await _release_quietly(lease)
@@ -584,6 +597,8 @@ async def prepare_chat(
             is_new_user_message=False,
             context=context,
             lease=lease,
+            product_id=payload.product_id,
+            confirmation_action=payload.confirmation,
         )
     except BaseException:
         # Any other failure (including cancellation) must not strand the
@@ -1005,6 +1020,7 @@ async def stream_chat(
         execution = Execution(
             pool, embedding_provider, scope, prepared.user_message["id"], work,
             authorization=prepared.context,
+            confirmation_action=prepared.confirmation_action,
         )
         task = asyncio.create_task(_run_graph(graph, execution))
         task.add_done_callback(_consume_task_exception)
@@ -1081,6 +1097,9 @@ async def stream_chat(
         yield sse_event(
             "assistant_message", message_payload(assistant_row)
         )
+        confirmation_card = await _build_stream_confirmation_card(pool, execution)
+        if confirmation_card is not None:
+            yield sse_event("confirmation", confirmation_card)
         yield sse_event(
             "done",
             {
@@ -1235,3 +1254,157 @@ def _outcome_for_http(exc: HTTPException) -> str:
         )
 
     return OUTCOME_FAILED
+
+
+def _serialize_confirmation_card(
+    row: dict,
+    *,
+    display_details: dict | None = None,
+    receipt: dict | None = None,
+    outcome: str | None = None,
+) -> dict:
+    db_now = row.get("db_now") or row["created_at"]
+    raw_status = str(row["status"])
+    effective_status = (
+        "expired"
+        if raw_status == "pending" and row["expires_at"] <= db_now
+        else raw_status
+    )
+    return {
+        "id": str(row["id"]),
+        "conversation_id": str(row["conversation_id"]),
+        "user_message_id": str(row["user_message_id"]),
+        "response_message_id": str(row["response_message_id"]) if row.get("response_message_id") else None,
+        "operation_type": str(row["operation_type"]),
+        "target_resource_id": str(row["target_resource_id"]) if row.get("target_resource_id") else None,
+        "status": effective_status,
+        "expires_at": row["expires_at"].isoformat(),
+        "consumed_at": row["consumed_at"].isoformat() if row.get("consumed_at") else None,
+        "created_at": row["created_at"].isoformat(),
+        "db_now": db_now.isoformat(),
+        "parameters": dict(row.get("parameters_json") or {}),
+        "display_details": display_details,
+        "receipt": receipt,
+        "outcome": outcome,
+    }
+
+
+async def _enrich_confirmation_display_details(cursor: AsyncCursor, row: dict) -> dict | None:
+    op_type = str(row["operation_type"])
+    params = row.get("parameters_json") or {}
+    if op_type == "create_order":
+        items = params.get("items") or []
+        if not items:
+            return None
+        pid = uuid.UUID(str(items[0]["product_id"]))
+        qty = int(items[0]["quantity"])
+        product = await products_repository.get_product_by_id(cursor, product_id=pid)
+        if product is None:
+            return None
+        unit_price = product["price"]
+        currency = str(product.get("currency") or "INR")
+        total = unit_price * qty
+        return {
+            "product_id": str(product["id"]),
+            "product_name": str(product["name"]),
+            "product_sku": str(product["sku"]),
+            "quantity": qty,
+            "unit_price": f"{unit_price:.2f}",
+            "currency": currency,
+            "total": f"{total:.2f}",
+        }
+    if op_type in ("cancel_order", "initiate_return"):
+        target_id = row.get("target_resource_id")
+        if target_id is None:
+            return None
+        order_state = await confirmations_repository.get_authoritative_order_state(
+            cursor,
+            actor_id=row["customer_id"],
+            order_id=target_id,
+            for_update=False,
+        )
+        if order_state is None:
+            return {"order_id": str(target_id), "reason": params.get("reason")}
+        total = order_state["total"]
+        currency = str(order_state.get("currency") or "INR")
+        auto_limit = "500.00" if currency == "INR" else "50.00"
+        is_paid = str(order_state["status"]) == "confirmed" or order_state.get("latest_payment_status") == "succeeded"
+        requires_admin = is_paid and float(total) > float(auto_limit)
+        return {
+            "order_id": str(target_id),
+            "order_status": str(order_state["status"]),
+            "total": f"{total:.2f}",
+            "currency": currency,
+            "is_paid": is_paid,
+            "auto_approval_limit": auto_limit,
+            "requires_admin_approval": requires_admin,
+            "reason": params.get("reason"),
+        }
+    if op_type == "create_ticket":
+        return {
+            "subject": params.get("subject"),
+            "description": params.get("body"),
+            "order_id": params.get("order_id"),
+            "priority": "medium",
+            "assigned_to_type": "ai",
+        }
+    return None
+
+
+async def _build_stream_confirmation_card(pool: AsyncConnectionPool, execution: Execution) -> dict | None:
+    if execution.confirmation_proposal is not None:
+        display_details = None
+        if execution.resolution is not None and hasattr(execution.resolution.execution, "display_details"):
+            display_details = execution.resolution.execution.display_details
+        return _serialize_confirmation_card(
+            execution.confirmation_proposal,
+            display_details=display_details,
+            outcome="pending",
+        )
+    if isinstance(execution.response, ConfirmationOutcomeNotice) and execution.response.confirmation is not None:
+        conf = execution.response.confirmation
+        display_details = None
+        try:
+            async with pool.connection() as conn:
+                async with conn.cursor() as cursor:
+                    display_details = await _enrich_confirmation_display_details(cursor, conf)
+        except Exception:
+            display_details = None
+        return _serialize_confirmation_card(
+            conf,
+            display_details=display_details,
+            receipt=execution.response.receipt,
+            outcome=execution.response.outcome,
+        )
+    return None
+
+
+async def list_conversation_confirmations(
+    cursor: AsyncCursor,
+    *,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+) -> list[dict]:
+    await get_conversation(cursor, user_id=user_id, conversation_id=conversation_id)
+    rows = await confirmations_repository.list_conversation_confirmations(
+        cursor,
+        customer_id=user_id,
+        conversation_id=conversation_id,
+    )
+    cards: list[dict] = []
+    for row in rows:
+        display_details = await _enrich_confirmation_display_details(cursor, row)
+        receipt = None
+        if row["status"] == "executed":
+            verifier = DEFAULT_CONFIRMATION_RECEIPT_VERIFIERS.get(row["operation_type"])
+            if verifier is not None:
+                receipt = await verifier(cursor, row)
+        cards.append(
+            _serialize_confirmation_card(
+                row,
+                display_details=display_details,
+                receipt=receipt,
+                outcome="executed" if row["status"] == "executed" else str(row["status"]),
+            )
+        )
+    return cards

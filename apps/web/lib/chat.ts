@@ -41,11 +41,53 @@ export type Conversation = {
   updated_at: string;
 };
 
+export type ConfirmationOperationType =
+  | "create_order"
+  | "cancel_order"
+  | "initiate_return"
+  | "create_ticket";
+
+export type ConfirmationStatus =
+  | "pending"
+  | "confirmed"
+  | "cancelled"
+  | "expired"
+  | "superseded"
+  | "executed"
+  | "failed";
+
+export type ConfirmationCard = {
+  id: string;
+  conversation_id: string;
+  user_message_id: string;
+  response_message_id: string | null;
+  operation_type: ConfirmationOperationType;
+  target_resource_id: string | null;
+  status: ConfirmationStatus;
+  expires_at: string;
+  consumed_at: string | null;
+  created_at: string;
+  db_now: string;
+  parameters: Record<string, unknown>;
+  display_details: Record<string, unknown> | null;
+  receipt: Record<string, unknown> | null;
+  outcome: string | null;
+};
+
+export type ConfirmationActionPayload = {
+  confirmation_id: string;
+  decision: "confirm" | "cancel";
+  operation_type: ConfirmationOperationType;
+  target_resource_id: string | null;
+  parameters: Record<string, unknown>;
+};
+
 export type ChatEvent =
   | { type: "conversation"; conversation: Conversation }
   | { type: "user_message"; message: ChatMessage }
   | { type: "status"; stage: string }
   | { type: "assistant_message"; message: ChatMessage }
+  | { type: "confirmation"; confirmation: ConfirmationCard }
   | {
       type: "done";
       conversation_id: string;
@@ -115,6 +157,61 @@ export function parseMessage(value: unknown): ChatMessage | null {
   };
 }
 
+const CONFIRMATION_OPS = new Set<string>([
+  "create_order",
+  "cancel_order",
+  "initiate_return",
+  "create_ticket",
+]);
+
+const CONFIRMATION_STATUSES = new Set<string>([
+  "pending",
+  "confirmed",
+  "cancelled",
+  "expired",
+  "superseded",
+  "executed",
+  "failed",
+]);
+
+export function parseConfirmationCard(value: unknown): ConfirmationCard | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.conversation_id !== "string" ||
+    typeof value.user_message_id !== "string" ||
+    (value.response_message_id !== null && value.response_message_id !== undefined && typeof value.response_message_id !== "string") ||
+    typeof value.operation_type !== "string" ||
+    !CONFIRMATION_OPS.has(value.operation_type) ||
+    (value.target_resource_id !== null && value.target_resource_id !== undefined && typeof value.target_resource_id !== "string") ||
+    typeof value.status !== "string" ||
+    !CONFIRMATION_STATUSES.has(value.status) ||
+    typeof value.expires_at !== "string" ||
+    typeof value.created_at !== "string" ||
+    typeof value.db_now !== "string" ||
+    !isRecord(value.parameters)
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    conversation_id: value.conversation_id,
+    user_message_id: value.user_message_id,
+    response_message_id: typeof value.response_message_id === "string" ? value.response_message_id : null,
+    operation_type: value.operation_type as ConfirmationOperationType,
+    target_resource_id: typeof value.target_resource_id === "string" ? value.target_resource_id : null,
+    status: value.status as ConfirmationStatus,
+    expires_at: value.expires_at,
+    consumed_at: typeof value.consumed_at === "string" ? value.consumed_at : null,
+    created_at: value.created_at,
+    db_now: value.db_now,
+    parameters: value.parameters,
+    display_details: isRecord(value.display_details) ? value.display_details : null,
+    receipt: isRecord(value.receipt) ? value.receipt : null,
+    outcome: typeof value.outcome === "string" ? value.outcome : null,
+  };
+}
+
 /**
  * Convert one raw SSE frame into a typed chat event. Malformed or
  * unknown frames return null and are ignored: a broken frame can never
@@ -174,6 +271,10 @@ export function parseChatEvent(raw: SseEvent): ChatEvent | null {
       return typeof payload.stage === "string"
         ? { type: "status", stage: payload.stage }
         : null;
+    case "confirmation": {
+      const confirmation = parseConfirmationCard(payload);
+      return confirmation ? { type: "confirmation", confirmation } : null;
+    }
     case "done":
       return typeof payload.conversation_id === "string" &&
         typeof payload.user_message_id === "string" &&
@@ -748,6 +849,25 @@ export async function getMessages(
   };
 }
 
+export async function fetchConfirmations(
+  token: string,
+  conversationId: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<ConfirmationCard[]> {
+  const data = await requestJson<{ items?: unknown[] }>(
+    `/conversations/${encodeURIComponent(conversationId)}/confirmations`,
+    token,
+    { method: "GET" },
+    fetchImpl,
+  );
+  if (!Array.isArray(data.items)) {
+    return [];
+  }
+  return data.items
+    .map((item) => parseConfirmationCard(item))
+    .filter((item): item is ConfirmationCard => item !== null);
+}
+
 export async function setFeedback(
   token: string,
   messageId: string,
@@ -777,6 +897,7 @@ export type StreamChatOptions = {
   clientMessageId: string;
   message: string;
   productId?: string | null;
+  confirmation?: ConfirmationActionPayload;
   signal?: AbortSignal;
   timeoutMs?: number;
   fetchImpl?: FetchLike;
@@ -824,6 +945,7 @@ export async function* streamChat(
           client_message_id: options.clientMessageId,
           message: options.message,
           ...(options.productId ? { product_id: options.productId } : {}),
+          ...(options.confirmation ? { confirmation: options.confirmation } : {}),
         }),
         cache: "no-store",
         signal: options.signal,
@@ -887,6 +1009,12 @@ export async function* streamChat(
               event.message.reply_to_message_id !== userId
             ) continue;
             assistantId = event.message.id;
+            break;
+          case "confirmation":
+            if (
+              assistantId === null ||
+              event.confirmation.conversation_id !== options.conversationId
+            ) continue;
             break;
           case "done":
             if (

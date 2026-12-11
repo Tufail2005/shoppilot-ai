@@ -15,6 +15,7 @@ import {
   ChatApiError,
   ChatTimeoutError,
   chatReducer,
+  fetchConfirmations,
   getMessages,
   initialChatState,
   isRetryableHttpStatus,
@@ -23,13 +24,15 @@ import {
   setFeedback,
   streamChat,
   type ChatMessage,
+  type ConfirmationActionPayload,
+  type ConfirmationCard,
   type Conversation,
   type FeedbackRating,
 } from "@/lib/chat";
+import { ConfirmationCardView } from "./confirmation-card";
 import { createClient } from "@/lib/supabase/browser";
 import { chatHref } from "@/lib/chat-location";
 import { statusLabel, type OrderSummary } from "@/lib/commerce";
-import { ticketIntent } from "@/lib/ticket-intent";
 import { TicketEditor } from "../tickets/ticket-editor";
 
 const PAGE_SIZE = 50;
@@ -46,6 +49,7 @@ function newId(): string {
 type PendingSend = {
   conversationId: string;
   optimistic: ChatMessage & { client_message_id: string };
+  confirmation?: ConfirmationActionPayload;
 };
 
 type SelectedOrder = Pick<OrderSummary, "id" | "status">;
@@ -98,6 +102,9 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
   const [draft, setDraft] = useState("");
   const [ticketDraft, setTicketDraft] = useState<TicketDraft | null>(null);
   const [createdTicket, setCreatedTicket] = useState<string | null>(null);
+  const [confirmations, setConfirmations] = useState<ConfirmationCard[]>([]);
+  const [submittingConfirmationId, setSubmittingConfirmationId] = useState<string | null>(null);
+  const [uncertainConfirmationId, setUncertainConfirmationId] = useState<string | null>(null);
 
   const [chat, dispatch] = useReducer(chatReducer, initialChatState);
 
@@ -158,6 +165,9 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     setDraft("");
     setTicketDraft(null);
     setCreatedTicket(null);
+    setConfirmations([]);
+    setSubmittingConfirmationId(null);
+    setUncertainConfirmationId(null);
   }, [invalidateConversationRequests]);
 
   const invalidateCustomerRequests = useCallback(() => {
@@ -204,6 +214,21 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     [],
   );
 
+  const refreshConfirmations = useCallback(
+    async (authToken: string, conversationId: string) => {
+      const version = conversationVersion.current;
+      try {
+        const cards = await fetchConfirmations(authToken, conversationId);
+        if (conversationVersion.current === version && selectedIdRef.current === conversationId) {
+          setConfirmations(cards);
+        }
+      } catch {
+        // Keep existing state if confirmation fetch fails transiently.
+      }
+    },
+    [],
+  );
+
   const loadMessages = useCallback(
     async (authToken: string, conversationId: string, append: boolean) => {
       if (selectedIdRef.current !== conversationId || loadingHistoryRef.current || sendingRef.current) return;
@@ -237,6 +262,9 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
           messages: data.items,
           append,
         });
+        if (!append) {
+          void refreshConfirmations(authToken, conversationId);
+        }
       } catch (error) {
         if (conversationVersion.current === version) {
           setLoadError(
@@ -252,7 +280,7 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
         }
       }
     },
-    [],
+    [refreshConfirmations],
   );
 
   const selectConversation = useCallback(
@@ -367,12 +395,6 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     }
 
     setDraft("");
-    const issue = ticketIntent(content);
-    if (issue) {
-      setCreatedTicket(null);
-      setTicketDraft({ ...issue, order: orderRef.current });
-      return;
-    }
 
     const conversationId = selectedIdRef.current ?? newId();
     const clientMessageId = newId();
@@ -430,9 +452,24 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
         clientMessageId: optimistic.client_message_id,
         message: optimistic.content,
         productId: productRef.current?.id ?? null,
+        confirmation: attempt.confirmation,
         signal: controller.signal,
       })) {
         if (!isCurrent()) return;
+        if (chatEvent.type === "confirmation") {
+          const incoming = chatEvent.confirmation;
+          setConfirmations((prev) => {
+            const updated = prev.map((c) => {
+              if (c.id === incoming.id) return incoming;
+              if (incoming.status === "pending" && c.status === "pending") {
+                return { ...c, status: "superseded" as const };
+              }
+              return c;
+            });
+            return updated.some((c) => c.id === incoming.id) ? updated : [...updated, incoming];
+          });
+          continue;
+        }
         if (chatEvent.type === "user_message" && savedConversationRef.current !== conversationId) {
           savedConversationRef.current = conversationId;
           window.history.replaceState(null, "", chatHref(
@@ -482,7 +519,14 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
         activeRequestIdRef.current = null;
         cancelRequestedRef.current = false;
         sendingRef.current = false;
-    reconcilingRef.current = false;
+        reconcilingRef.current = false;
+        if (attempt.confirmation) {
+          setSubmittingConfirmationId(null);
+          setUncertainConfirmationId(attempt.confirmation.confirmation_id);
+          void refreshConfirmations(authToken, conversationId).finally(() => {
+            setUncertainConfirmationId((cur) => (cur === attempt.confirmation?.confirmation_id ? null : cur));
+          });
+        }
         void refreshConversations(authToken);
       }
     }
@@ -494,6 +538,39 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     }
     cancelRequestedRef.current = true;
     abortRef.current.abort();
+  }
+
+  async function handleConfirmationDecision(card: ConfirmationCard, decision: "confirm" | "cancel") {
+    if (!token || sendingRef.current || loadingHistory || loadingHistoryRef.current || submittingConfirmationId) {
+      return;
+    }
+    const conversationId = selectedIdRef.current ?? card.conversation_id;
+    const clientMessageId = newId();
+    const label = decision === "confirm" ? "Confirm" : "Cancel";
+    setSubmittingConfirmationId(card.id);
+    setUncertainConfirmationId(null);
+    const optimistic: PendingSend["optimistic"] = {
+      id: `optimistic:${clientMessageId}`,
+      role: "user",
+      content: label,
+      citations: [],
+      created_at: new Date().toISOString(),
+      feedback_rating: null,
+      client_message_id: clientMessageId,
+      reply_to_message_id: null,
+      optimistic: true,
+    };
+    await sendMessage(token, {
+      conversationId,
+      optimistic,
+      confirmation: {
+        confirmation_id: card.id,
+        decision,
+        operation_type: card.operation_type,
+        target_resource_id: card.target_resource_id,
+        parameters: card.parameters,
+      },
+    });
   }
 
   async function retryMessage(authToken: string, attempt: PendingSend) {
@@ -808,6 +885,24 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
                         className="sp-button !text-xs aria-pressed:border-[var(--accent)] aria-pressed:text-[var(--accent)]">Not helpful</button>
                     </div>
                   )}
+                  {message.role === "assistant" &&
+                    !message.optimistic &&
+                    confirmations
+                      .filter(
+                        (card) =>
+                          card.user_message_id === message.reply_to_message_id ||
+                          (card.response_message_id !== null &&
+                            card.response_message_id === message.reply_to_message_id),
+                      )
+                      .map((card) => (
+                        <ConfirmationCardView
+                          key={`${card.id}:${message.id}`}
+                          card={card}
+                          submitting={submittingConfirmationId === card.id}
+                          uncertain={uncertainConfirmationId === card.id}
+                          onDecision={handleConfirmationDecision}
+                        />
+                      ))}
                 </article>
               );
             })}

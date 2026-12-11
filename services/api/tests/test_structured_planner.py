@@ -558,7 +558,7 @@ def test_parse_request_plan_rejects_malformed_and_oversized_json(raw_text: str):
 
 
 def test_future_mutations_remain_non_executable():
-    for op in ("create_ticket", "cancel_order", "initiate_return", "simulate_payment", "prepare_order", "get_refund_status"):
+    for op in ("create_ticket", "cancel_order", "initiate_return", "simulate_payment", "prepare_order"):
         assert op not in EXECUTABLE_CHAT_OPERATIONS
 
 

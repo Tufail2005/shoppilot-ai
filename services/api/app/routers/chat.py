@@ -40,6 +40,8 @@ from app.db import DATABASE_UNAVAILABLE_ERRORS, get_db
 from app.schemas.chat import (
     ChatIn,
     ChatMessageIn,
+    ConfirmationCardOut,
+    ConfirmationListOut,
     ConversationListOut,
     ConversationOut,
     FeedbackIn,
@@ -241,6 +243,26 @@ async def list_messages(
     )
 
 
+@router.get("/{conversation_id}/confirmations", response_model=ConfirmationListOut)
+async def list_confirmations(
+    conversation_id: uuid.UUID,
+    current_user: Annotated[dict, Depends(customer_access)],
+    pool: Annotated[AsyncConnectionPool, Depends(get_db)],
+):
+    """List durable confirmation cards and verified receipts for an owned conversation."""
+    user_id = uuid.UUID(current_user["id"])
+
+    async with pool.connection() as conn:
+        async with conn.cursor() as cursor:
+            items = await chat_service.list_conversation_confirmations(
+                cursor,
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+
+    return ConfirmationListOut(items=items)
+
+
 @router.post("/{conversation_id}/messages")
 async def send_message(
     conversation_id: uuid.UUID,
@@ -270,6 +292,7 @@ async def send_message(
         client_message_id=payload.client_message_id,
         message=payload.message,
         product_id=payload.product_id,
+        confirmation=payload.confirmation,
     )
 
     deadline_at = asyncio.get_running_loop().time() + get_settings().rag_request_deadline_seconds + 20

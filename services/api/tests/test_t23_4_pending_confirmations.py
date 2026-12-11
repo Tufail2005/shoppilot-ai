@@ -152,6 +152,7 @@ def test_schema_columns_constraints_and_indexes():
             "customer_id": "uuid",
             "conversation_id": "uuid",
             "user_message_id": "uuid",
+            "response_message_id": "uuid",
             "operation_type": "text",
             "target_resource_id": "uuid",
             "parameters_json": "jsonb",
@@ -691,7 +692,7 @@ def test_rls_and_effective_privileges():
 
         # Scoped functions have SECURITY DEFINER, empty search_path, and API-only EXECUTE
         for fn in (
-            "public.consume_pending_confirmation(uuid,uuid,uuid,text,uuid,bytea,text)",
+            "public.consume_pending_confirmation(uuid,uuid,uuid,text,uuid,bytea,text,uuid)",
             "public.cancel_pending_confirmation(uuid,uuid,uuid)",
             "public.supersede_pending_confirmation(uuid,uuid,uuid)",
         ):

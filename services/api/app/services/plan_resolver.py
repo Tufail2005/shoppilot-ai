@@ -19,7 +19,12 @@ from fastapi import HTTPException
 from psycopg import AsyncCursor, Error
 from psycopg_pool import PoolClosed, PoolTimeout, TooManyRequests
 
-from app.repositories import conversation_memory, products
+from app.repositories import (
+    confirmations as confirmations_repository,
+    conversation_memory,
+    products,
+    returns as returns_repository,
+)
 from app.repositories import orders as order_rows
 from app.repositories import tickets as ticket_rows
 from app.schemas import chat_tools as schema
@@ -36,7 +41,7 @@ from app.schemas.request_plan import (
     TicketLookupParams,
     UnsupportedReason,
 )
-from app.services import chat_selection, chat_tools, ownership, tickets
+from app.services import chat_selection, chat_tools, confirmations as confirmations_service, ownership, tickets
 from app.services.ai_context import AICapability, AIContext, AIExecutionMode
 from app.services.chat_intent import social_reply
 from app.services.conversation_memory import MemoryKey
@@ -44,6 +49,7 @@ from app.services.conversation_memory import MemoryKey
 
 type ResolutionStatus = Literal[
     "resolved",
+    "prepare_confirmation",
     "clarify",
     "unsupported",
     "resource_unavailable",
@@ -184,7 +190,24 @@ class ResolvedChitchatExecution:
     kind: Literal["chitchat"] = "chitchat"
 
 
-type ResolvedExecution = ResolvedToolExecution | ResolvedRagExecution | ResolvedChitchatExecution
+@dataclass(frozen=True, slots=True)
+class ResolvedConfirmationProposal:
+    """Execution-ready confirmation proposal for ``prepare_confirmation``."""
+
+    operation_type: str
+    target_resource_id: UUID | None
+    parameters: dict[str, Any]
+    summary: str
+    display_details: dict[str, Any] | None = None
+    kind: Literal["confirmation_proposal"] = "confirmation_proposal"
+
+
+type ResolvedExecution = (
+    ResolvedToolExecution
+    | ResolvedRagExecution
+    | ResolvedChitchatExecution
+    | ResolvedConfirmationProposal
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,9 +243,9 @@ class PlanResolutionResult:
     message: str | None = None
 
     def __post_init__(self) -> None:
-        if self.status == "resolved" and self.execution is None:
+        if self.status in ("resolved", "prepare_confirmation") and self.execution is None:
             raise ValueError("Resolved outcome requires execution payload")
-        if self.status != "resolved" and self.execution is not None:
+        if self.status not in ("resolved", "prepare_confirmation") and self.execution is not None:
             raise ValueError("Non-resolved outcome cannot carry execution payload")
 
 
@@ -665,12 +688,285 @@ def _contextual_target(entity_type, op, text, context, previous):
     return clarify(_ambiguity_for(entity_type) if recent[entity_type] else "unclear_reference")
 
 
+async def _resolve_confirmation_proposal(
+    cursor: AsyncCursor,
+    *,
+    op: PlanOperation,
+    plan: RequestPlan,
+    context: AIContext,
+    resolution_context: PlanResolutionContext,
+) -> PlanResolutionResult:
+    """Resolve and validate a confirmation-gated mutation proposal without executing it."""
+    confirmation_op = "create_order" if op == "prepare_order" else op
+    required_cap = {
+        "cancel_order": AICapability.READ_ORDER,
+        "initiate_return": AICapability.READ_ORDER,
+        "create_ticket": AICapability.CREATE_TICKET,
+        "create_order": AICapability.SEARCH_PRODUCTS,
+    }.get(confirmation_op)
+    if required_cap is None or not context.has_capability(required_cap):
+        return _denied(op)
+
+    try:
+        resolved_id: UUID | None = None
+        target_resource_id: UUID | None = None
+        display_details: dict[str, Any] | None = None
+
+        if confirmation_op in ("cancel_order", "initiate_return"):
+            prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+            resolved_id, err = await _resolve_entity_target(
+                cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+            )
+            if err is not None:
+                return err
+            if resolved_id is None:
+                return _clarify(op, reason="unclear_reference", missing=("order_id",))
+            target_resource_id = resolved_id
+            if confirmation_op == "cancel_order":
+                order_state = await confirmations_repository.get_authoritative_order_state(
+                    cursor,
+                    actor_id=context.customer_id,
+                    order_id=resolved_id,
+                    for_update=False,
+                )
+                if order_state is None:
+                    return _unavailable_resource(op)
+                order_status = str(order_state["status"])
+                if order_status not in ("pending", "confirmed"):
+                    return PlanResolutionResult(
+                        status="resource_unavailable",
+                        operation=op,
+                        message=f"Order {resolved_id} cannot be cancelled because its status is '{order_status}'.",
+                    )
+                if order_status == "pending" and order_state.get("latest_payment_status") == "succeeded":
+                    return PlanResolutionResult(
+                        status="resource_unavailable",
+                        operation=op,
+                        message=f"Order {resolved_id} has conflicting payment state and cannot be cancelled automatically.",
+                    )
+                reason = getattr(plan.parameters, "reason", None)
+                total = Decimal(order_state["total"]).quantize(Decimal("0.01"))
+                currency = str(order_state.get("currency") or "INR")
+                auto_limit = Decimal("500.00") if currency == "INR" else Decimal("50.00")
+                is_paid = order_status == "confirmed"
+                requires_admin_approval = is_paid and (total > auto_limit)
+                raw_params: dict[str, Any] = {"order_id": str(resolved_id), "reason": reason}
+                display_details = {
+                    "order_id": str(resolved_id),
+                    "order_status": order_status,
+                    "total": str(total),
+                    "currency": currency,
+                    "is_paid": is_paid,
+                    "auto_approval_limit": str(auto_limit),
+                    "requires_admin_approval": requires_admin_approval,
+                    "reason": reason,
+                }
+            else:
+                reason = getattr(plan.parameters, "reason", None)
+                if not isinstance(reason, str) or not reason.strip():
+                    return _clarify(
+                        op,
+                        reason="unclear_intent",
+                        missing=("return_reason",),
+                        message="Please tell me the reason for your return.",
+                    )
+                elig = await returns_repository.preview_order_return_eligibility(
+                    cursor,
+                    actor_id=context.customer_id,
+                    order_id=resolved_id,
+                )
+                if not elig["eligible"]:
+                    code = elig["reason_code"]
+                    if code == "ineligible_status":
+                        msg = f"Order {resolved_id} cannot be returned because its status is '{elig['order_status']}'."
+                    elif code == "active_return_exists":
+                        msg = f"A return request already exists for order {resolved_id}."
+                    elif code == "refund_decision_exists":
+                        msg = f"A refund decision already exists for order {resolved_id}."
+                    elif code == "return_window_expired":
+                        msg = f"The {elig['window_days']}-day return window for order {resolved_id} has expired."
+                    elif code == "missing_delivery_evidence":
+                        msg = f"Delivery evidence for order {resolved_id} could not be verified."
+                    elif code == "final_sale":
+                        msg = f"Order {resolved_id} contains final sale items that cannot be returned."
+                    else:
+                        msg = f"Order {resolved_id} is not eligible for a return."
+                    return PlanResolutionResult(
+                        status="resource_unavailable",
+                        operation=op,
+                        message=msg,
+                    )
+                total = Decimal(elig["total"]).quantize(Decimal("0.01"))
+                currency = str(elig.get("currency") or "INR")
+                auto_limit = (
+                    Decimal(elig["auto_approval_limit"]).quantize(Decimal("0.01"))
+                    if elig.get("auto_approval_limit") is not None
+                    else None
+                )
+                raw_params = {"order_id": str(resolved_id), "reason": reason.strip()}
+                display_details = {
+                    "order_id": str(resolved_id),
+                    "order_status": str(elig["order_status"]),
+                    "total": str(total),
+                    "currency": currency,
+                    "window_days": elig.get("window_days"),
+                    "return_deadline_date": str(elig["return_deadline_date"]) if elig.get("return_deadline_date") else None,
+                    "auto_approval_limit": str(auto_limit) if auto_limit is not None else None,
+                    "requires_admin_approval": bool(elig.get("requires_admin_approval")),
+                    "reason": reason.strip(),
+                }
+        elif confirmation_op == "create_ticket":
+            order_id: UUID | None = None
+            if plan.entity.type == "order" and plan.entity.selector != "none":
+                prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+                resolved_id, err = await _resolve_entity_target(
+                    cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+                )
+                if err is not None:
+                    return err
+                if resolved_id is None:
+                    return _clarify(op, reason="unclear_reference", missing=("order_id",))
+                order_id = resolved_id
+            subject = getattr(plan.parameters, "subject", None)
+            description = getattr(plan.parameters, "description", None)
+            if not isinstance(subject, str) or len(subject.strip()) < 3:
+                return _clarify(
+                    op,
+                    reason="unclear_intent",
+                    missing=("ticket_subject",),
+                    message="Please describe the issue you'd like me to open a support ticket for.",
+                )
+            clean_subject = subject.strip()
+            clean_body = description.strip() if isinstance(description, str) and description.strip() else clean_subject
+            raw_params = {
+                "subject": clean_subject,
+                "body": clean_body,
+                "order_id": str(order_id) if order_id is not None else None,
+            }
+            existing_ticket = await tickets.find_matching_open_ticket(
+                cursor,
+                customer_id=context.customer_id,
+                order_id=order_id,
+                subject=clean_subject,
+                body=clean_body,
+                lock=False,
+            )
+            if existing_ticket is not None:
+                order_note = f" for order {existing_ticket['order_id']}" if existing_ticket.get("order_id") else ""
+                return PlanResolutionResult(
+                    status="resource_unavailable",
+                    operation=op,
+                    message=(
+                        f"An open support ticket already exists{order_note} for this issue "
+                        f"(Ticket ID: {existing_ticket['id']}, subject: {existing_ticket['subject']}, "
+                        f"status: {existing_ticket['status']}). View it at /tickets/{existing_ticket['id']}."
+                    ),
+                )
+            display_details = {
+                "subject": clean_subject,
+                "description": clean_body,
+                "order_id": str(order_id) if order_id is not None else None,
+                "priority": "medium",
+                "assigned_to_type": "ai",
+            }
+        elif confirmation_op == "create_order":
+            prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+            resolved_id, err = await _resolve_entity_target(
+                cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+            )
+            if err is not None:
+                return err
+            if resolved_id is None:
+                return _clarify(
+                    op,
+                    reason="unclear_reference",
+                    missing=("product_target",),
+                    message=chat_selection.PRODUCT_CLARIFICATION,
+                )
+            quantity = int(getattr(plan.parameters, "quantity", 1))
+            if quantity < 1 or quantity > 100:
+                return _invalid(op)
+            product = await products.get_product_by_id(cursor, product_id=resolved_id)
+            if product is None:
+                return _unavailable_resource(op)
+            stock = int(product["stock"])
+            if stock <= 0:
+                return PlanResolutionResult(
+                    status="resource_unavailable",
+                    operation=op,
+                    message=f"{product['name']} is currently out of stock.",
+                )
+            if stock < quantity:
+                return PlanResolutionResult(
+                    status="resource_unavailable",
+                    operation=op,
+                    message=f"Insufficient stock for {product['name']}. Available: {stock}.",
+                )
+            unit_price = Decimal(product["price"]).quantize(Decimal("0.01"))
+            currency = str(product.get("currency") or "INR")
+            total = (unit_price * quantity).quantize(Decimal("0.01"))
+            raw_params = {"items": [{"product_id": str(resolved_id), "quantity": quantity}]}
+            display_details = {
+                "product_id": str(product["id"]),
+                "product_name": str(product["name"]),
+                "product_sku": str(product["sku"]),
+                "quantity": quantity,
+                "unit_price": str(unit_price),
+                "currency": currency,
+                "total": str(total),
+                "available_stock": stock,
+            }
+        else:
+            return _unsupported(op, reason="mutation_not_enabled")
+
+        canonical = confirmations_service.canonicalize_parameters(
+            confirmation_op,
+            raw_params,
+            target_resource_id=target_resource_id,
+        )
+    except confirmations_service.ConfirmationCapabilityDeniedError:
+        return _unsupported(op, reason="mutation_not_enabled")
+    except confirmations_service.ConfirmationValidationError:
+        return _invalid(op)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return _denied(op)
+        if exc.status_code == 404:
+            return _unavailable_resource(op)
+        if exc.status_code == 409:
+            return _clarify(op, reason="unclear_reference", message=chat_tools._FAILURE_TEXT["ambiguous"])
+        return PlanResolutionResult(status="unavailable", operation=op, message=chat_tools._FAILURE_TEXT["unavailable"])
+    except _DB_ERRORS:
+        return PlanResolutionResult(status="unavailable", operation=op, message=chat_tools._FAILURE_TEXT["unavailable"])
+
+    if confirmation_op == "create_order" and display_details is not None:
+        summary = (
+            f"create order for {display_details['quantity']} x {display_details['product_name']} "
+            f"({display_details['currency']} {display_details['total']})"
+        )
+    else:
+        target_label = f"order {target_resource_id}" if target_resource_id is not None else confirmation_op.replace("_", " ")
+        summary = f"{confirmation_op.replace('_', ' ')} for {target_label}"
+    return PlanResolutionResult(
+        status="prepare_confirmation",
+        operation=op,
+        execution=ResolvedConfirmationProposal(
+            operation_type=confirmation_op,
+            target_resource_id=target_resource_id,
+            parameters=canonical.parameters_dict,
+            summary=summary,
+            display_details=display_details,
+        ),
+    )
+
+
 async def validate_and_resolve(
     cursor: AsyncCursor,
     *,
     plan: RequestPlan,
     context: AIContext,
     resolution_context: PlanResolutionContext,
+    enabled_confirmation_operations: frozenset[str] = frozenset(),
 ) -> PlanResolutionResult:
     """Deterministically validate ``plan`` against capabilities, grounding, and DB ownership."""
     if type(plan) is not RequestPlan:
@@ -689,6 +985,16 @@ async def validate_and_resolve(
     if op == "unsupported":
         return _unsupported(op, reason=plan.unsupported_reason or "out_of_scope")
     if op not in EXECUTABLE_CHAT_OPERATIONS:
+        if op in enabled_confirmation_operations and (
+            op in confirmations_service.ALLOWED_AI_OPERATIONS or op == "prepare_order"
+        ):
+            return await _resolve_confirmation_proposal(
+                cursor,
+                op=op,
+                plan=plan,
+                context=context,
+                resolution_context=resolution_context,
+            )
         return _unsupported(op, reason="mutation_not_enabled")
 
     contract = OPERATION_CONTRACTS[op]
@@ -865,6 +1171,7 @@ async def validate_and_resolve(
             chat_tools.Tool.GET_ORDER,
             chat_tools.Tool.CHECK_RETURN_POLICY,
             chat_tools.Tool.CALCULATE_REFUND,
+            chat_tools.Tool.GET_REFUND_STATUS,
         ):
             assert resolved_id is not None
             args = schema.OrderLookup(selector=schema.ByID(by="id", id=str(resolved_id)))

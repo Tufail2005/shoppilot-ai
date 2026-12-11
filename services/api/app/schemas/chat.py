@@ -14,7 +14,7 @@ message body reuses the Phase 6.4 :func:`validate_rag_query` rule so the
 import json
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
@@ -88,6 +88,18 @@ class MessageListOut(BaseModel):
     offset: int
 
 
+class ConfirmationActionIn(BaseModel):
+    """Explicit UI confirmation or rejection payload bound to a pending confirmation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirmation_id: uuid.UUID
+    decision: Literal["confirm", "cancel"]
+    operation_type: Literal["create_order", "cancel_order", "initiate_return", "create_ticket"] | None = None
+    target_resource_id: uuid.UUID | None = None
+    parameters: dict[str, Any] | None = None
+
+
 class ChatMessageIn(BaseModel):
     """HTTP body of one chat send.
 
@@ -101,6 +113,7 @@ class ChatMessageIn(BaseModel):
     client_message_id: uuid.UUID
     message: str
     product_id: uuid.UUID | None = None
+    confirmation: ConfirmationActionIn | None = None
 
     @field_validator("message")
     @classmethod
@@ -117,6 +130,7 @@ class ChatIn(BaseModel):
     client_message_id: uuid.UUID
     message: str
     product_id: uuid.UUID | None = None
+    confirmation: ConfirmationActionIn | None = None
 
     @field_validator("message")
     @classmethod
@@ -142,3 +156,25 @@ class FeedbackIn(BaseModel):
 class FeedbackOut(BaseModel):
     message_id: uuid.UUID
     rating: FeedbackRating
+
+
+class ConfirmationCardOut(BaseModel):
+    id: uuid.UUID
+    conversation_id: uuid.UUID
+    user_message_id: uuid.UUID
+    response_message_id: uuid.UUID | None = None
+    operation_type: Literal["create_order", "cancel_order", "initiate_return", "create_ticket"]
+    target_resource_id: uuid.UUID | None = None
+    status: Literal["pending", "confirmed", "cancelled", "expired", "superseded", "executed", "failed"]
+    expires_at: datetime
+    consumed_at: datetime | None = None
+    created_at: datetime
+    db_now: datetime
+    parameters: dict[str, Any]
+    display_details: dict[str, Any] | None = None
+    receipt: dict[str, Any] | None = None
+    outcome: str | None = None
+
+
+class ConfirmationListOut(BaseModel):
+    items: list[ConfirmationCardOut]

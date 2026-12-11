@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 import uuid
 
 from app.core.admission import admit
@@ -15,6 +16,100 @@ from app.repositories import ticket_messages as ticket_messages_repository
 from app.repositories import tickets as tickets_repository
 
 from app.services import auth as auth_service, ownership
+
+
+class DuplicateOpenTicketError(Exception):
+    """Raised when an open ticket already exists for the same order and issue."""
+
+    def __init__(self, ticket: dict) -> None:
+        self.ticket = ticket
+        super().__init__(f"Open ticket {ticket['id']} already exists for this issue")
+
+
+_ISSUE_STOPWORDS = frozenset({
+    "the", "a", "an", "my", "our", "your", "this", "that", "it", "is", "was", "are", "were",
+    "be", "been", "being", "have", "has", "had", "do", "does", "did", "i", "me", "we", "you",
+    "to", "of", "in", "on", "at", "for", "with", "about", "from", "by", "as", "and", "or",
+    "please", "help", "need", "want", "would", "like", "can", "could", "open", "create",
+    "file", "submit", "raise", "support", "ticket", "issue", "problem", "order", "item",
+    "product", "parcel", "package", "box", "received", "got",
+})
+
+_ISSUE_CATEGORIES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("damaged", frozenset({"damaged", "damage", "broken", "broke", "cracked", "defective", "dented", "torn", "wet", "shattered", "scratched"})),
+    ("wrong_item", frozenset({"wrong", "incorrect", "different", "mistake", "switched", "mismatched"})),
+    ("payment", frozenset({"payment", "paid", "pay", "charge", "charged", "billing", "card", "transaction", "double", "duplicate", "declined", "failed"})),
+    ("missing", frozenset({"missing", "never", "lost", "undelivered", "incomplete", "absent"})),
+    ("refund", frozenset({"refund", "refunded", "reimbursement", "money"})),
+    ("delivery", frozenset({"delivery", "shipping", "late", "delayed", "delay", "stuck"})),
+)
+
+
+def _normalize_issue_text(text: str | None) -> str:
+    if not text:
+        return ""
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", text.lower())).strip()
+
+
+def _issue_tokens(text: str | None) -> set[str]:
+    norm = _normalize_issue_text(text)
+    if not norm:
+        return set()
+    return {tok for tok in norm.split(" ") if len(tok) >= 2 and tok not in _ISSUE_STOPWORDS}
+
+
+def _issue_categories(tokens: set[str]) -> set[str]:
+    return {name for name, keywords in _ISSUE_CATEGORIES if tokens & keywords}
+
+
+def _issues_match(
+    existing_subject: str,
+    existing_description: str | None,
+    new_subject: str,
+    new_body: str | None,
+) -> bool:
+    if _normalize_issue_text(existing_subject) == _normalize_issue_text(new_subject):
+        return True
+    existing_tokens = _issue_tokens(f"{existing_subject} {existing_description or ''}")
+    new_tokens = _issue_tokens(f"{new_subject} {new_body or ''}")
+    if not existing_tokens or not new_tokens:
+        return False
+    shared = existing_tokens & new_tokens
+    min_len = min(len(existing_tokens), len(new_tokens))
+    if shared and (len(shared) / min_len) >= 0.5:
+        return True
+    existing_cats = _issue_categories(existing_tokens)
+    new_cats = _issue_categories(new_tokens)
+    if existing_cats and new_cats and (existing_cats & new_cats):
+        return True
+    return False
+
+
+async def find_matching_open_ticket(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    order_id: uuid.UUID | None,
+    subject: str,
+    body: str | None,
+    lock: bool = False,
+) -> dict | None:
+    """Find an open ticket for the same customer, order (or unlinked), and issue."""
+    if lock:
+        await cursor.execute(
+            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext(%s), pg_catalog.hashtext(%s))",
+            (str(customer_id), str(order_id) if order_id is not None else "no-order"),
+        )
+    candidates = await tickets_repository.list_open_tickets_for_duplicate_check(
+        cursor,
+        customer_id=customer_id,
+        order_id=order_id,
+        lock=lock,
+    )
+    for row in candidates:
+        if _issues_match(row["subject"], row.get("description"), subject, body):
+            return row
+    return None
 
 
 def _checked_processing(result: dict) -> dict:
