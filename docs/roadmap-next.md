@@ -641,16 +641,17 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ### Phase 27 (WS-8) — Autonomous AI Ticket Resolution
 
-- [ ] **T-27.1 — Implement AI ticket categorization, order association, and duplicate-ticket prevention**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-27.1 — Implement AI ticket categorization, order association, and duplicate-ticket prevention**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Medium
   - **Objective:** Enhance ticket creation/triage so AI-created and worker-claimed tickets categorize the issue (`cancellation`, `return_refund`, `damaged_item`, `order_inquiry`, `policy_question`), associate `order_id` when unambiguous, and prevent duplicate open tickets for the same `(customer_id, order_id)`.
   - **Findings:** `F-006`, `F-007`.
   - **Prerequisites:** `T-26.5`.
   - **Expected Source Areas:** `services/api/app/services/tickets.py`, `services/api/app/services/ticket_graph.py`.
   - **Test & Acceptance Criteria:** Duplicate open ticket requests on same order reference/update existing ticket; categorization persists.
+  - **Verification Evidence (2026-12-11):** Added forward migration `supabase/migrations/20261211130000_ticket_categorization.sql` (`public.tickets.category`), deterministic `categorize_and_prioritize_ticket` in `services/api/app/services/tickets.py`, consolidated `find_matching_open_ticket(..., lock=True)` across both chat and `POST /tickets` (`/tickets/new`) entry points (`409` on duplicate open issue, unrelated issues allowed on same order, foreign-order `404`), and cleaned up duplicate repository definitions in `repositories/tickets.py`. Verified by `test_t27_1_ticket_intake_unit.py` (`4/4`) and `test_t27_1_manual_intake_categorization_and_duplicate_race` (`201`/`409` concurrent race).
 
-- [ ] **T-27.2 — Upgrade `TicketGraph` to invoke shared business services (`cancellations`, `returns`, `refunds`)**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** High
+- [x] **T-27.2 — Upgrade `TicketGraph` to invoke shared business services (`cancellations`, `returns`, `refunds`)**
+  - **Priority:** P0 | **Status:** Complete (2026-12-11) | **Complexity:** High
   - **Objective:** Extend `TicketGraph.investigate()` beyond read/calc-only so the AI ticket agent evaluates policy/DB eligibility deterministically and invokes shared services (`cancel_order`, `initiate_return`, `settle_refund` within currency-matched `auto_approval_limit`: `₹500.00` INR / `$50.00` USD) using deterministic `client_request_id = uuid5(job_id, op)` idempotency.
   - **Findings:** `F-006`, `F-004`.
   - **Prerequisites:** `T-25.1`, `T-25.2`, `T-25.3`, `T-27.1`.
@@ -658,30 +659,35 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
   - **Expected Source Areas:** `services/api/app/services/ticket_graph.py`, `supabase/migrations/` (if worker needs scoped `SECURITY DEFINER` execute grants for shared business actions).
   - **Security Requirements:** `shoppilot_ticket_worker` keeps least-privilege role + fencing tokens; `> ₹500.00` INR (`> $50.00` USD) or damaged/disputed cases **must** escalate rather than self-approve.
   - **Test & Acceptance Criteria:** Worker resolves eligible `<= ₹500` INR (`<= $50` USD) ticket with real DB cancellation/refund settlement; above-threshold ticket creates `escalation` without settling.
+  - **Verification Evidence (2026-12-11):** Added fenced `SECURITY DEFINER` `shoppilot_ticket.execute_business_action(uuid, uuid, text, uuid, text)` (`20261211140000_ticket_worker_autonomous_resolution.sql`, granted only to `shoppilot_ticket_worker`), delegating to shared Phase 25 functions (`cancel_order_with_restoration`, `create_cancellation_refund_decision`, `initiate_order_return`, `settle_refund_decision`) under `lock_scope` + `nonfinancial` guard, and wired `TicketGraph` (`cancellation`, `return_refund`, `damaged_item`, `order_inquiry`, `policy_question`) with `uuid5(claim.id, op)` idempotency and stage-timing/provider-call telemetry.
 
-- [ ] **T-27.3 — Enforce DB-evidence-gated ticket resolution and safe terminal failure handling**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-27.3 — Enforce DB-evidence-gated ticket resolution and safe terminal failure handling**
+  - **Priority:** P0 | **Status:** Complete (2026-12-11) | **Complexity:** Medium
   - **Objective:** Ensure `TicketGraph` / `shoppilot_ticket.complete()` transitions a ticket to `resolved` **only** when backed by verified DB receipts (cancelled order, settled refund, verified fact projection, or cited public RAG answer)—never solely from LLM prose; exhausted retries or unresolvable cases transition to `escalated` or `failed` job leaving ticket open for review.
   - **Findings:** `F-006`.
   - **Prerequisites:** `T-27.2`.
   - **Expected Source Areas:** `services/api/app/services/ticket_graph.py`, `services/api/app/ticket_worker.py`.
   - **Test & Acceptance Criteria:** Attempted `resolved` without DB receipt is rejected; terminal failures leave ticket in reviewable state.
+  - **Verification Evidence (2026-12-11):** Updated `shoppilot_ticket.complete_fenced` and `receipt_refund_id` (`20261211140000_ticket_worker_autonomous_resolution.sql`) to require committed DB cancellation/return/settlement/order/knowledge receipts before transitioning to `resolved`, routing above-limit refunds to `escalated` (`refund_decision`), missing orders to `waiting_customer` (`kind='order'`), and ineligible orders (`shipped`) or damaged items to `escalated`.
 
-- [ ] **T-27.4 — Implement post-approval workflow resumption and customer notification**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-27.4 — Implement post-approval workflow resumption and customer notification**
+  - **Priority:** P0 | **Status:** Complete (2026-12-11) | **Complexity:** Medium
   - **Objective:** When an administrator approves a `refund_decision` escalation (`POST /admin/escalations/{id}/approve`), enqueue/execute bounded settlement resumption that revalidates `escalations.status == 'approved'`, order state, and cumulative cap, settles the refund, posts a customer-visible `ticket_messages` update, and resolves the ticket.
   - **Findings:** `F-006`, `PD-04`.
   - **Prerequisites:** `T-25.3`, `T-27.3`.
   - **Expected Source Areas:** `services/api/app/services/escalations.py`, `services/api/app/services/ticket_graph.py`.
   - **Test & Acceptance Criteria:** Journey 7 (`> ₹500` INR / `> $50` USD refund → escalation → admin approve → settlement → customer notified → ticket `resolved`) passes end-to-end.
+  - **Verification Evidence (2026-12-11):** Extended `escalation_decisions_scope_shape`, `check_escalation_receipt`, `decide_escalation`, `evaluate_review` (`escalations.py`), and `complete_ticket_escalation_resumption(uuid, uuid)` for ticket-linked `order_cancellation` / `order_return` escalations in `INR`/`USD` (preserving legacy Phase 13 synthetic behavior and paid-cancellation approval-only safeguard). Verified Journey C (`approve` -> settle -> 1 deduplicated `ticket_messages` notification -> `resolved`), Journey E (`reject` -> `returns.status = 'rejected'` -> `closed`), and bounded recovery via `POST /admin/refunds/reconcile` and `shoppilot_ticket.recover_approved_resumptions`.
 
-- [ ] **T-27.5 — Verify worker crash recovery, lease expiry, fencing, and dev deployment configuration**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-27.5 — Verify worker crash recovery, lease expiry, fencing, and dev deployment configuration**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Status:** Complete (2026-12-11) — Phase 27 & Gate 5 Complete | **Complexity:** Low
   - **Objective:** Verify `TicketWorker` crash recovery (reclaimed expired lease with new fencing token + `client_request_id` idempotency prevents double refund/cancel), and document/verify dev `docker-compose.yml` profile activation (`TICKET_WORKER_ENABLED=1`).
   - **Findings:** `F-006`.
   - **Prerequisites:** `T-27.4`.
   - **Expected Source Areas:** `services/api/tests/test_phase_12_queue.py`, `docker-compose.yml`, `services/api/README.md`.
   - **Test & Acceptance Criteria:** Simulated worker crash mid-execution recovers cleanly with zero duplicate mutations.
+  - **Verification Evidence (2026-12-11):** Verified stale-token rejection on both `execute_business_action` and `complete`, crash-before-`complete` recovery via `recover_expired` + `uuid5` idempotent replay (`1` refund decision, `1` stock restoration), `recover_approved_resumptions(10)` in `TicketWorker.serve()`, and `docker-compose.yml` `ticket-worker` profile (`TICKET_WORKER_ENABLED=${TICKET_WORKER_ENABLED:-1}` validated with `docker compose --profile ticket-worker config --quiet`).
+  - **Phase 27 Regression Summary (2026-12-11):** Offline unit suites `224/224` + `41/41` `test_phase_6_12_units.py` (`265/265`); shared-process disposable PostgreSQL (`Invoke-Phase610Tests.ps1 -Mode Targeted -Offline -PortOffset 2000`) `151/151` across 8 modules (`50` migrations, `RLS: (19, 19)`, `8/8` ticket private, `39/39` application tables with RLS); `-Mode Fresh` (`50` migrations, `39/39` RLS); frontend `137/137` Vitest + `tsc --noEmit` + `eslint` (`0` errors) + `next build`; disposable browser verification (`-Mode Browser -Offline -PortOffset 2000`) `40` host Playwright (`13` expected skips, `0` failed) + `commerce.spec.ts:32` (`1`) + `phase13.spec.ts:39,52` (`2`), clean teardown.
 
 ---
 
@@ -851,7 +857,7 @@ The longest sequential dependency chain to a complete, demonstrable AI customer 
 | **Gate 2 — Commerce Lifecycle** | Phases 23–24 | `order_status` trigger enforces valid transitions; simulated payment (`succeeded`/`failed`/retry) works; 30-min pending expiry restores stock once; `0` duplicate payments; `0` overselling under concurrency. **Status (2026-12-10): Closed (Passed)** — Phase 23 (`T-23.1`–`T-23.5`, `38/38` RLS, `40` migrations, populated upgrade) and Phase 24 (`T-24.1`–`T-24.4`: `51/51` offline unit, `131/131` Order A & `25/25` Order B Postgres concurrency/payment/expiry/history, `126/126` Vitest, `33` host Playwright + `3` browser journeys) all passed. |
 | **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04` approved: `USD 50.00` inclusive for historical USD refunds; `INR 500.00` inclusive for future INR refunds; higher amounts require human approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. **Status (2026-12-11): Closed (Passed)** — Phase 25 (`T-25.1`–`T-25.5`, `45` migrations, `39/39` RLS, `69/69` offline unit, `276/276` shared-process Postgres across 20 modules, `Fresh` & `34-to-45` populated upgrade, `133/133` Vitest, `tsc`/`lint`/`build`, and `38` host Playwright + `3` browser journeys) passed; paid-cancellation approval-only safeguard documented for owner acknowledgement; `POST /admin/refunds/reconcile` provides bounded manual recovery for interrupted direct-commerce settlements (automatic background settlement sweep & ticket-worker settlement remain scoped to `T-27.4`/`T-27.5`). |
 | **Gate 4 — AI Business Actions** | Phase 26 | AI order creation (handoff to UI payment), cancellation, return initiation, ticket creation, and payment/refund status reads work; `pending_confirmations` (10-min TTL) cannot be replayed; unsupported actions blocked; outcomes match DB receipts. **Status (2026-12-11): Closed (Passed, Controlled-Provider Criteria)** — All seven Phase 26 tasks (`T-26.1`–`T-26.7`) complete; `264/264` offline unit + `41/41` `test_phase_6_12_units.py`, `225/225` shared-process PostgreSQL (`48` migrations, `39/39` RLS), `137/137` Vitest + `tsc`/`lint`/`build`, and `40` host Playwright + `3` browser journeys passed; Journey 10, Journey 11, inline confirmation cards, duplicate ticket prevention, and AI payment prohibition (`PD-06`) verified; live-Gemini semantic accuracy remains deferred to `T-29.1`/`T-30.3`. |
-| **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (per approved `PD-04`: `<= ₹500.00` INR / `<= $50.00` USD inclusive), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. |
+| **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (per approved `PD-04`: `<= ₹500.00` INR / `<= $50.00` USD inclusive), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. **Status (2026-12-11): Closed (Passed, Controlled-Provider Criteria)** — `T-27.1`–`T-27.5` complete (`50` migrations, `39/39` RLS, `265/265` offline unit, `151/151` shared-process Postgres, `Fresh` & `Phase23Upgrade`, `137/137` Vitest + `tsc`/`lint`/`build`, and `43` browser tests passed); live-Gemini ticket classification remains deferred to `T-29.1`/`T-30.3`. |
 | **Gate 6 — Final Product Acceptance** | Phases 28–30 | All 13 customer journeys pass E2E (backend + Playwright); `0` security/RLS/privilege failures; live Gemini P95/call-count targets measured under authorized run; `F-008` investigated; accepted limitations documented. |
 
 ---

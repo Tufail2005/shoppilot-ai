@@ -52,3 +52,16 @@ async def decision_receipt(cursor: AsyncCursor, params: tuple) -> dict | None:
         "SELECT shoppilot_ticket.admin_escalation_decision(%s,%s,%s,%s,%s,%s)", params,
     )
     return (await cursor.fetchone())[0]
+
+
+async def complete_ticket_resumption(
+    cursor: AsyncCursor,
+    *,
+    actor_id,
+    escalation_id,
+) -> dict:
+    await cursor.execute(
+        "SELECT public.complete_ticket_escalation_resumption(%s, %s)",
+        (actor_id, escalation_id),
+    )
+    return (await cursor.fetchone())[0]

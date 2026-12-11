@@ -82,11 +82,13 @@ def test_worker_login_and_effective_privileges(queue_db):
             conn.execute("create temporary table ticket_worker_ddl_probe(id int)")
         worker_functions = {
             "claim(uuid)", "start(uuid, uuid)", "heartbeat(uuid, uuid)",
-            "release_job(uuid, uuid, text, integer)", "recover_expired(smallint)", "load_context(uuid, uuid)",
+            "release_job(uuid, uuid, text, integer)", "recover_expired(smallint)",
+            "recover_approved_resumptions(smallint)", "load_context(uuid, uuid)",
             "read_linked_order(uuid, uuid)", "search_product(uuid, uuid, text)",
             "retrieve_public(uuid, uuid, text)", "complete(uuid, uuid, jsonb)", "receipt(uuid, smallint, bytea)",
             "record_ticket_tool(uuid, uuid, smallint, text, text, integer, smallint, boolean)",
             "read_return_facts(uuid, uuid)",
+            "execute_business_action(uuid, uuid, text, uuid, text)",
         }
         api_functions = {
             "authorize_creation(uuid, uuid)", "enqueue_initial(uuid, uuid)", "creation_scheduled(uuid, uuid)",

@@ -23,6 +23,7 @@ services:
       - path: ./services/api/.env.ticket-worker
         required: false
     environment:
+      TICKET_WORKER_ENABLED: "${TICKET_WORKER_ENABLED:-1}"
       TICKET_WORKER_HEALTH_PATH: /tmp/shoppilot-ticket-worker-health
     healthcheck:
       test: ["CMD", "python", "-m", "app.ticket_worker", "--health-check"]

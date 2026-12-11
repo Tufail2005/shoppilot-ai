@@ -44,6 +44,48 @@ _ISSUE_CATEGORIES: tuple[tuple[str, frozenset[str]], ...] = (
     ("delivery", frozenset({"delivery", "shipping", "late", "delayed", "delay", "stuck"})),
 )
 
+TICKET_CATEGORIES = frozenset({
+    "cancellation",
+    "return_refund",
+    "damaged_item",
+    "order_inquiry",
+    "policy_question",
+    "general",
+})
+TICKET_PRIORITIES = frozenset({"low", "medium", "high", "urgent"})
+
+
+def categorize_and_prioritize_ticket(subject: str, description: str | None) -> tuple[str, str]:
+    """Deterministically classify issue category and priority from ticket text."""
+    tokens = _issue_tokens(f"{subject} {description or ''}")
+    if tokens & {"damaged", "damage", "broken", "broke", "cracked", "defective", "dented", "torn", "wet", "shattered", "scratched", "missing", "wrong", "incorrect"}:
+        category = "damaged_item"
+    elif tokens & {"policy", "policies", "window", "days", "rule", "rules", "warranty", "terms"}:
+        category = "policy_question"
+    elif tokens & {"cancel", "cancelled", "cancellation"}:
+        category = "cancellation"
+    elif tokens & {"return", "refund", "refunded", "reimbursement", "money", "chargeback", "charge", "charged", "billing"}:
+        category = "return_refund"
+    elif tokens & {"eligible", "eligibility"}:
+        category = "policy_question"
+    elif tokens & {"status", "delivery", "shipping", "shipped", "delivered", "tracking", "where", "late", "delayed", "delay", "stock", "price"}:
+        category = "order_inquiry"
+    else:
+        category = "general"
+
+    if (tokens & {"urgent", "emergency", "immediately", "asap", "fraud", "unauthorized"}) or (
+        (tokens & {"double", "duplicate"}) and (tokens & {"charge", "charged", "payment", "billing"})
+    ):
+        priority = "urgent"
+    elif category == "damaged_item" or bool(tokens & {"damaged", "broken", "defective", "missing", "lost", "charged"}):
+        priority = "high"
+    elif category in ("policy_question", "order_inquiry") and not (tokens & {"late", "delayed", "delay", "stuck"}):
+        priority = "low"
+    else:
+        priority = "medium"
+
+    return category, priority
+
 
 def _normalize_issue_text(text: str | None) -> str:
     if not text:
@@ -269,6 +311,18 @@ async def create_ticket(
 
     # The authenticated user determines customer_id.
     # Never accept customer_id from the request body.
+    duplicate = await find_matching_open_ticket(
+        cursor,
+        customer_id=user_id,
+        order_id=order_id,
+        subject=subject,
+        body=description,
+        lock=True,
+    )
+    if duplicate is not None:
+        raise DuplicateOpenTicketError(duplicate)
+
+    category, priority = categorize_and_prioritize_ticket(subject, description)
     ticket = await tickets_repository.create_ticket(
         cursor,
         customer_id=user_id,
@@ -277,6 +331,8 @@ async def create_ticket(
         description=description,
         client_request_id=client_request_id,
         creation_fingerprint=fingerprint,
+        priority=priority,
+        category=category,
     )
 
     if ticket is None:
@@ -310,6 +366,7 @@ async def create_ticket(
             "ticket_id": str(ticket["id"]),
             "status": ticket["status"],
             "priority": ticket["priority"],
+            "category": category,
             "assigned_to_type": ticket["assigned_to_type"],
             **scheduling_audit,
         },

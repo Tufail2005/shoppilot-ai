@@ -218,6 +218,8 @@ async def create_ticket(
     description: str | None,
     client_request_id: uuid.UUID | None,
     creation_fingerprint: bytes | None,
+    priority: str = "medium",
+    category: str = "general",
 ) -> dict | None:
     await cursor.execute(
         f"""
@@ -228,16 +230,17 @@ async def create_ticket(
             description,
             status,
             priority,
+            category,
             client_request_id,
             creation_fingerprint,
             ai_scheduling_required
         )
-        VALUES (%s, %s, %s, %s, 'open', 'medium', %s, %s, true)
+        VALUES (%s, %s, %s, %s, 'open', %s, %s, %s, %s, true)
         ON CONFLICT (customer_id, client_request_id)
         WHERE client_request_id IS NOT NULL DO NOTHING
         RETURNING {_TICKET_COLUMNS}
         """,
-        [customer_id, order_id, subject, description, client_request_id, creation_fingerprint],
+        [customer_id, order_id, subject, description, priority, category, client_request_id, creation_fingerprint],
     )
 
     row = await cursor.fetchone()
@@ -248,35 +251,6 @@ async def create_ticket(
     column_names = [column.name for column in cursor.description]
 
     return dict(zip(column_names, row, strict=True))
-
-
-async def list_open_tickets_for_duplicate_check(
-    cursor: AsyncCursor,
-    *,
-    customer_id: uuid.UUID,
-    order_id: uuid.UUID | None,
-    lock: bool = False,
-) -> list[dict]:
-    order_clause = "order_id = %s" if order_id is not None else "order_id IS NULL"
-    lock_clause = "FOR UPDATE" if lock else ""
-    params: list = [customer_id]
-    if order_id is not None:
-        params.append(order_id)
-    await cursor.execute(
-        f"""
-        SELECT {_TICKET_COLUMNS}
-        FROM public.tickets
-        WHERE customer_id = %s
-          AND {order_clause}
-          AND status NOT IN ('resolved', 'closed')
-        ORDER BY created_at DESC, id DESC
-        {lock_clause}
-        """,
-        params,
-    )
-    rows = await cursor.fetchall()
-    column_names = [column.name for column in cursor.description]
-    return [dict(zip(column_names, row, strict=True)) for row in rows]
 
 
 async def get_creation_attempt(

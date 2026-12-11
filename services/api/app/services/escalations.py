@@ -1,6 +1,7 @@
 """Administrator escalation review and committed decision publication."""
 
 import asyncio
+from datetime import datetime
 import uuid
 from decimal import Decimal, InvalidOperation
 
@@ -196,6 +197,10 @@ def evaluate_review(facts: dict) -> dict:
 
     # Verified associations only: the linked decision must belong to the same
     # ticket, job and order. proposed_action is never used to resolve a row.
+    is_ticket_commerce = (
+        escalation_type == "refund_decision"
+        and facts.get("decision_source_type") in ("order_cancellation", "order_return")
+    )
     if escalation_type in _FINANCIAL_TYPES:
         ticket_key = _parse_uuid(facts.get("ticket_id"))
         job_key = _parse_uuid(facts.get("ticket_job_id"))
@@ -205,6 +210,7 @@ def evaluate_review(facts: dict) -> dict:
         keys = (ticket_key, job_key, decision_ticket, decision_job, decision_order)
         calculated = _amount(facts.get("calculated_amount"))
         reserved = _amount(facts.get("reserved_amount"))
+        allowed_currencies = ("USD", "INR") if is_ticket_commerce else ("USD",)
         if (
             any(key is _INVALID for key in keys)
             or calculated is _INVALID
@@ -214,7 +220,7 @@ def evaluate_review(facts: dict) -> dict:
             or decision_ticket != ticket_key
             or decision_job != job_key
             or decision_order != ticket_order
-            or facts.get("decision_currency") != "USD"
+            or facts.get("decision_currency") not in allowed_currencies
             or facts.get("settlement") != "not_settled"
             or calculated is None
             or calculated <= 0
@@ -246,6 +252,24 @@ def evaluate_review(facts: dict) -> dict:
         or facts.get("latest_generation") != facts.get("job_generation")
     ):
         review["state"] = "stale"
+        return review
+
+    if is_ticket_commerce:
+        source_type = facts.get("decision_source_type")
+        order_status = facts.get("order_status")
+        if source_type == "order_cancellation" and order_status != "cancelled":
+            review["state"] = "stale"
+            return review
+        if source_type == "order_return" and (
+            order_status != "delivered" or facts.get("return_status") != "requested"
+        ):
+            review["state"] = "stale"
+            return review
+        review["state"] = "actionable"
+        review["actions"] = (
+            ["approve"] if source_type == "order_cancellation" else ["approve", "reject"]
+        )
+        review["financial_execution_available"] = True
         return review
 
     review["state"] = "actionable"
@@ -369,11 +393,22 @@ def _detail(facts: dict) -> dict:
             and facts.get("decision_ticket_id") == facts.get("ticket_id")
             and facts.get("decision_job_id") == facts.get("ticket_job_id")
             and facts.get("decision_order_id") == facts.get("ticket_order_id")
-            and facts.get("decision_currency") == "USD"
+            and (
+                facts.get("decision_currency") == "USD"
+                or (
+                    facts.get("decision_source_type") in ("order_cancellation", "order_return")
+                    and facts.get("decision_currency") in ("USD", "INR")
+                )
+            )
             and reserved is not None
-            and facts.get("facts_revision") is not None
-            and facts.get("policy_id") is not None
-            and facts.get("policy_version") is not None
+            and (
+                facts.get("decision_source_type") in ("order_cancellation", "order_return")
+                or (
+                    facts.get("facts_revision") is not None
+                    and facts.get("policy_id") is not None
+                    and facts.get("policy_version") is not None
+                )
+            )
         )
         is_commerce_refund = (
             facts.get("scope") == "commerce"
@@ -548,19 +583,40 @@ async def decide(
                         refund_decision_id=result.refund.decision_id,
                     )
                     if (
-                        action == "approve"
-                        and summary is not None
+                        summary is not None
                         and summary["source_type"] in ("order_cancellation", "order_return")
-                        and summary["settlement"] in ("not_settled", "pending_settlement", "failed")
                     ):
-                        settled = await refunds_service.settle_refund(
+                        resumption = await escalations_repository.complete_ticket_resumption(
                             cursor,
                             actor_id=user_id,
-                            refund_decision_id=result.refund.decision_id,
+                            escalation_id=escalation_id,
                         )
-                        result.refund.settlement = settled["settlement"]
-                        result.refund.settled_at = settled["settled_at"]
-                        result.refund.settlement_ref = settled["settlement_ref"]
+                        if not resumption.get("skipped") and resumption.get("settlement"):
+                            result.refund.settlement = resumption["settlement"]
+                            raw_settled_at = resumption.get("settled_at")
+                            result.refund.settled_at = (
+                                datetime.fromisoformat(raw_settled_at)
+                                if isinstance(raw_settled_at, str)
+                                else raw_settled_at
+                            )
+                            result.refund.settlement_ref = resumption.get("settlement_ref")
+                        elif (
+                            resumption.get("skipped")
+                            and action == "approve"
+                            and summary["settlement"] in ("not_settled", "pending_settlement", "failed")
+                        ):
+                            settled = await refunds_service.settle_refund(
+                                cursor,
+                                actor_id=user_id,
+                                refund_decision_id=result.refund.decision_id,
+                            )
+                            result.refund.settlement = settled["settlement"]
+                            result.refund.settled_at = settled["settled_at"]
+                            result.refund.settlement_ref = settled["settlement_ref"]
+                        else:
+                            result.refund.settlement = summary["settlement"]
+                            result.refund.settled_at = summary["settled_at"]
+                            result.refund.settlement_ref = summary["settlement_ref"]
                     elif summary is not None:
                         result.refund.settlement = summary["settlement"]
                         result.refund.settled_at = summary["settled_at"]

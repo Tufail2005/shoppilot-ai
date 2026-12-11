@@ -112,13 +112,17 @@ async def reconcile_unsettled_refunds(
     for decision_id in decision_ids:
         try:
             async with cursor.connection.transaction():
-                settled.append(
-                    await settle_refund(
-                        cursor,
-                        actor_id=actor_id,
-                        refund_decision_id=decision_id,
-                    )
+                row = await settle_refund(
+                    cursor,
+                    actor_id=actor_id,
+                    refund_decision_id=decision_id,
                 )
+                if row.get("escalation_id") is not None:
+                    await cursor.execute(
+                        "SELECT public.complete_ticket_escalation_resumption(%s, %s)",
+                        (actor_id, row["escalation_id"]),
+                    )
+                settled.append(row)
         except HTTPException:
             continue
     return settled

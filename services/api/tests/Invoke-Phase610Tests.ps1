@@ -336,6 +336,8 @@ try {
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261211100000_pending_confirmation_integrity_and_finalization.sql') -Destination $scratchMigrations
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261211110000_scoped_order_lock_and_expiry_time.sql') -Destination $scratchMigrations
             Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261211120000_confirmation_response_binding_and_receipts.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261211130000_ticket_categorization.sql') -Destination $scratchMigrations
+            Copy-Item -LiteralPath (Join-Path $repo 'supabase\migrations\20261211140000_ticket_worker_autonomous_resolution.sql') -Destination $scratchMigrations
             Invoke-IsolatedSupabase migration up --local
             Invoke-TestPython -B $prep after-phase23 --snapshot $phase23Snapshot
         }

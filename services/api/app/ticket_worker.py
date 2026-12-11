@@ -176,7 +176,12 @@ class TicketWorker:
                 self.counts[result["status"]] += 1
             if result["refund_decision_id"] is not None:
                 self.counts["refund_decision"] += 1
-            logger.info("Ticket outcome committed: %s", result["status"])
+            logger.info(
+                "Ticket outcome committed: status=%s provider_calls=%d stage_timings_ms=%s",
+                result["status"],
+                work.provider_calls,
+                work.stage_timings_ms,
+            )
         else:
             record_guardrail_outcome("stale_candidate")
 
@@ -210,6 +215,9 @@ class TicketWorker:
                     if now >= next_sweep:
                         self.counts["recovered"] += await self.database.call(
                             "SELECT shoppilot_ticket.recover_expired(25::smallint)"
+                        )
+                        self.counts["resumed_approvals"] += await self.database.call(
+                            "SELECT shoppilot_ticket.recover_approved_resumptions(10::smallint)"
                         )
                         next_sweep = now+5
                         if self.health_path is not None:

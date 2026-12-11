@@ -2,7 +2,7 @@ import uuid
 from typing import Annotated
 
 from anyio import CancelScope, create_task_group
-from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -147,14 +147,20 @@ async def create_ticket(
     await admit_attempt(pool, "ticket_attempt", user_id)
     async with pool.connection() as conn:
         async with conn.cursor() as cursor:
-            ticket = await tickets_service.create_ticket(
-                cursor,
-                user_id=user_id,
-                subject=payload.subject,
-                description=payload.description,
-                order_id=payload.order_id,
-                client_request_id=payload.client_request_id,
-            )
+            try:
+                ticket = await tickets_service.create_ticket(
+                    cursor,
+                    user_id=user_id,
+                    subject=payload.subject,
+                    description=payload.description,
+                    order_id=payload.order_id,
+                    client_request_id=payload.client_request_id,
+                )
+            except tickets_service.DuplicateOpenTicketError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"An open ticket ({exc.ticket['id']}) already exists for this issue.",
+                ) from None
 
     return ticket
 
