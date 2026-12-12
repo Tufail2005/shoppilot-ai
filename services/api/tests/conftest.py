@@ -182,6 +182,19 @@ def pytest_collection_finish(session):
         assert_empty_rag_corpus()
 
 
+@pytest.fixture(autouse=True)
+def _clear_t29_caches():
+    """Keep bounded in-memory query caches isolated across unit/integration tests."""
+    from app.services.embeddings import clear_query_embedding_cache
+    from app.services.retrieval import invalidate_public_rag_cache
+
+    clear_query_embedding_cache()
+    invalidate_public_rag_cache()
+    yield
+    clear_query_embedding_cache()
+    invalidate_public_rag_cache()
+
+
 @pytest.fixture
 def clean_rag_corpus():
     """Detect unexpected corpus data before setup and after fixture teardown."""

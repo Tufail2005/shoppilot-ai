@@ -17,7 +17,7 @@ _DAY_COUNT = r"(?P<days>[0-9]{1,4})(?:[ -](?P<unit>calendar|business|working))?[
 _START = r"(?:of|after|from) (?P<start>delivery|dispatch|shipment|purchase)"
 _RETURN_PERIOD = r"(?:time limit|deadline|window|period)"
 _RETURN_KEY = rf"\breturn (?:request |policy )?{_RETURN_PERIOD}\b"
-_SUBJECT = r"(?:(?:an?|the|eligible|purchased) )?(?:item|items|product|products|purchase|purchases|order|orders|merchandise)"
+_SUBJECT = r"(?:(?:an?|the|eligible|purchased) )?(?:item|items|product|products|purchase|purchases|order|orders|merchandise|electronics)"
 _RETURN_REQUEST = (
     r"\b(?:request|ask for) (?:a |the )?return\b|\breturns? (?:are|is) (?:allowed|accepted|permitted)\b"
     r"|\b(?:can|may|must) be returned\b|\ba return (?:may|can|must) be requested\b"
@@ -31,9 +31,9 @@ _WINDOW = re.compile(
     r"(?:request|ask for) (?:a |the )?return within "
     r"|returns? (?:are|is) (?:allowed|accepted|permitted) (?:within|for) "
     rf"|(?:customers|you) (?:can|may) return {_SUBJECT} within "
-    rf"|{_SUBJECT} (?:can|may) be returned within "
+    rf"|{_SUBJECT} (?:can|may|must) be (?:unopened and )?returned within "
     rf"|a return (?:may|can|must) be requested within ){_DAY_COUNT}(?: {_START})?"
-    r"(?:, including day (?P<inclusive>[0-9]{1,4}))?[.!]?"
+    r"(?:, including day (?P<inclusive>[0-9]{1,4}))?(?: for a (?:full )?refund)?[.!]?"
 )
 _NONCURRENT = re.compile(r"\b(?:superseded|no longer current|formerly|(?:historical|draft) (?:notice|policy))\b")
 

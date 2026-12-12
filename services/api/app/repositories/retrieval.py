@@ -69,6 +69,28 @@ async def retrieve_chunks(
     return [dict(zip(column_names, row, strict=True)) for row in rows]
 
 
+async def get_public_kb_fingerprint(cursor: AsyncCursor) -> str:
+    """Return a lightweight cross-process fingerprint of ready public documents."""
+    await cursor.execute(
+        """
+        SELECT
+            COUNT(*)::bigint,
+            COALESCE(MAX(updated_at), 'epoch'::timestamptz)::text,
+            COALESCE(
+                SUM(pg_catalog.hashtext(id::text || ':' || version::text || ':' || updated_at::text)::bigint),
+                0
+            )::bigint
+        FROM public.documents
+        WHERE status = 'ready'
+          AND visibility = 'public'
+        """
+    )
+    row = await cursor.fetchone()
+    if not row:
+        return "0:epoch:0"
+    return f"{row[0]}:{row[1]}:{row[2]}"
+
+
 async def citations_still_visible(cursor, *, pairs, user_id, role, visibility) -> bool:
     chunks, documents = zip(*pairs)
     await cursor.execute(

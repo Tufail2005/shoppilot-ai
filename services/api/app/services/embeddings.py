@@ -102,7 +102,19 @@ from app.core.provider_timeouts import (
 )
 
 
+from app.core.ttl_cache import BoundedTTLCache, normalize_query_key
+
 logger = logging.getLogger(__name__)
+
+_QUERY_EMBEDDING_CACHE: BoundedTTLCache[tuple[str, int, str, str], tuple[float, ...]] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=300.0
+)
+
+
+def clear_query_embedding_cache() -> None:
+    """Clear the bounded in-memory query-embedding cache."""
+    _QUERY_EMBEDDING_CACHE.clear()
+
 
 EMBEDDING_MODEL = "gemini-embedding-2"
 
@@ -305,16 +317,28 @@ class GeminiEmbeddingProvider:
         deadline_at: float | None = None,
     ) -> list[list[float]]:
         """Embed query texts with the query-side prompt format."""
-        formatted = (
-            _format_query_text(text)
-            for text in _validated_texts(texts, method="query")
-        )
-        return self._embed(
+        validated = _validated_texts(texts, method="query")
+        cache_key: tuple[str, int, str, str] | None = None
+        if len(validated) == 1:
+            cache_key = (
+                self._model,
+                EMBEDDING_DIMENSIONS,
+                QUERY_EMBEDDING_PREFIX,
+                normalize_query_key(validated[0]),
+            )
+            cached = _QUERY_EMBEDDING_CACHE.get(cache_key)
+            if cached is not None:
+                return [list(cached)]
+        formatted = (_format_query_text(text) for text in validated)
+        result = self._embed(
             formatted,
             cancel_event=cancel_event,
             deadline_at=deadline_at,
             operation="query_embedding",
         )
+        if cache_key is not None and len(result) == 1:
+            _QUERY_EMBEDDING_CACHE.set(cache_key, tuple(result[0]))
+        return result
 
     def _embed(
         self,

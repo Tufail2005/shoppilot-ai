@@ -475,6 +475,9 @@ async def delete_document(
             commit_started = True
             await conn.commit()
             committed = True
+            from app.services.retrieval import invalidate_public_rag_cache
+
+            invalidate_public_rag_cache()
             removal = cleanup.request(pool, storage, storage_path, stage="delete_requested")
 
     except asyncio.CancelledError:
@@ -583,6 +586,9 @@ async def update_document_visibility(
 
             try:
                 await conn.commit()
+                from app.services.retrieval import invalidate_public_rag_cache
+
+                invalidate_public_rag_cache()
             except Exception as exc:
                 # Commit failure: the UPDATE statement succeeded, so
                 # the commit outcome is UNCERTAIN — the visibility
@@ -919,6 +925,9 @@ async def _renew_claim_until_finished(
                     )
 
                 await conn.commit()
+                from app.services.retrieval import invalidate_public_rag_cache
+
+                invalidate_public_rag_cache()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -1053,6 +1062,9 @@ async def _ingest_registered_document(
             return recorded
 
         _record_document_lifecycle("ready")
+        from app.services.retrieval import invalidate_public_rag_cache
+
+        invalidate_public_rag_cache()
         return finalized
 
     except asyncio.CancelledError:

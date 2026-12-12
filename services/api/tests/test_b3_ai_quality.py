@@ -154,6 +154,7 @@ def test_read_variants_use_real_registry_and_owned_adapter(monkeypatch, prompt, 
     monkeypatch.setattr(plan_resolver.tickets, "get_ticket", ticket)
     monkeypatch.setattr(chat_tools.ticket_rows, "list_customer_page", rows)
     monkeypatch.setattr(chat_tools.orders, "get_order", order)
+    monkeypatch.setattr(chat_tools.payments_repository, "list_order_payments", AsyncMock(return_value=[]))
     monkeypatch.setattr(chat_tools.tickets, "get_ticket", ticket)
     messages = AsyncMock(side_effect=AssertionError("summary reads must not fetch ticket messages"))
     monkeypatch.setattr(chat_tools.ticket_messages, "visible_excerpts", messages)

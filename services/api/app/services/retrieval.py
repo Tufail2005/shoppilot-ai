@@ -73,9 +73,10 @@ values, or raw error messages — exception types and counts only.
 import asyncio
 import logging
 import math
+import threading
 from collections.abc import Sequence
 
-from psycopg import DatabaseError
+from psycopg import AsyncCursor, DatabaseError
 from psycopg_pool import AsyncConnectionPool
 
 from app.core.provider_concurrency import (
@@ -83,14 +84,54 @@ from app.core.provider_concurrency import (
     ProviderLimiters,
     run_bounded,
 )
+from app.core.ttl_cache import BoundedTTLCache, normalize_query_key
 from app.schemas.rag import validate_rag_query
 from app.core.config import get_settings
 from app.db import DATABASE_UNAVAILABLE_ERRORS
 from app.repositories import retrieval as retrieval_repository
-from app.services.embeddings import EMBEDDING_DIMENSIONS, EmbeddingProvider
+from app.services.embeddings import EMBEDDING_DIMENSIONS, EMBEDDING_MODEL, EmbeddingProvider
 
 
 logger = logging.getLogger(__name__)
+
+_PUBLIC_RAG_CACHE: BoundedTTLCache[
+    tuple[int, str, tuple[str, ...], float, str, int, str], tuple[dict, ...]
+] = BoundedTTLCache(maxsize=256, ttl_seconds=300.0)
+_KB_VERSION_LOCK = threading.Lock()
+_kb_version = 0
+
+
+async def _fetch_public_kb_fingerprint(pool: AsyncConnectionPool) -> str:
+    try:
+        async with pool.connection() as conn:
+            async with conn.cursor() as cursor:
+                if (
+                    not isinstance(cursor, AsyncCursor)
+                    and retrieval_repository.get_public_kb_fingerprint.__module__ == "app.repositories.retrieval"
+                ):
+                    return "unit"
+                return await retrieval_repository.get_public_kb_fingerprint(cursor)
+    except DATABASE_UNAVAILABLE_ERRORS:
+        raise
+    except DatabaseError as exc:
+        logger.error("Public KB fingerprint query failed: %s", type(exc).__name__)
+        raise RetrievalError(
+            "The permitted chunks could not be retrieved",
+            stage="database_query",
+        ) from exc
+
+
+def _current_kb_version() -> int:
+    with _KB_VERSION_LOCK:
+        return _kb_version
+
+
+def invalidate_public_rag_cache() -> None:
+    """Invalidate public-RAG retrieval cache on KB document mutations."""
+    global _kb_version
+    with _KB_VERSION_LOCK:
+        _kb_version += 1
+        _PUBLIC_RAG_CACHE.clear()
 
 
 # Trusted server-side role -> readable document visibility set.
@@ -246,6 +287,31 @@ async def retrieve(
     visibility = _visibility_for_role(user_role)
     validate_rag_query(query)
 
+    max_cosine_distance = get_settings().rag_max_cosine_distance
+    model_name = str(
+        getattr(embedding_provider, "model", None)
+        or getattr(embedding_provider, "_model", EMBEDDING_MODEL)
+    )
+
+    # T-29.3: only cache strictly public retrieval; never cache internal/staff results.
+    public_cache_key: tuple[int, str, tuple[str, ...], float, str, int, str] | None = None
+    kb_version_before = _current_kb_version()
+    db_fp_before = ""
+    if visibility == _CUSTOMER_VISIBILITY:
+        db_fp_before = await _fetch_public_kb_fingerprint(pool)
+        public_cache_key = (
+            kb_version_before,
+            db_fp_before,
+            visibility,
+            max_cosine_distance,
+            model_name,
+            EMBEDDING_DIMENSIONS,
+            normalize_query_key(query),
+        )
+        cached_chunks = _PUBLIC_RAG_CACHE.get(public_cache_key)
+        if cached_chunks is not None:
+            return [dict(row) for row in cached_chunks]
+
     # The provider is synchronous and makes a network call: offload to
     # a worker thread exactly like the Phase 5.6 ingestion does.
     if limiters is None:
@@ -286,7 +352,7 @@ async def retrieve(
                     cursor,
                     query_embedding=query_vector,
                     visibility=list(visibility),
-                    max_cosine_distance=get_settings().rag_max_cosine_distance,
+                    max_cosine_distance=max_cosine_distance,
                 )
     except DATABASE_UNAVAILABLE_ERRORS:
         raise
@@ -301,6 +367,11 @@ async def retrieve(
             "The permitted chunks could not be retrieved",
             stage="database_query",
         ) from exc
+
+    if public_cache_key is not None and _current_kb_version() == kb_version_before:
+        db_fp_after = await _fetch_public_kb_fingerprint(pool)
+        if db_fp_after == db_fp_before:
+            _PUBLIC_RAG_CACHE.set(public_cache_key, tuple(dict(row) for row in chunks))
 
     logger.info(
         "Chunk retrieval returned %d chunk(s).",

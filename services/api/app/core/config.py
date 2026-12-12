@@ -83,7 +83,7 @@ class Settings(BaseSettings):
     # Provider timeouts and the overall RAG pipeline deadline, in seconds.
     # The deadline should exceed the combined provider timeouts.
     gemini_embedding_timeout_seconds: float = 10.0
-    gemini_generation_timeout_seconds: float = 30.0
+    gemini_generation_timeout_seconds: float = 20.0
     rag_request_deadline_seconds: float = 60.0
     rag_max_cosine_distance: float = Field(default=1.0, gt=0, le=2, allow_inf_nan=False)
 
@@ -92,11 +92,11 @@ class Settings(BaseSettings):
     # Retry windows limit when another attempt may start; timeouts are not retried.
     gemini_embedding_max_concurrency: int = 4
     gemini_generation_max_concurrency: int = 2
-    rag_provider_concurrency_wait_seconds: float = 2.0
+    rag_provider_concurrency_wait_seconds: float = 4.0
     ingestion_provider_concurrency_wait_seconds: float = 20.0
     gemini_retry_max_attempts: int = 2
     gemini_retry_initial_delay_seconds: float = 0.25
-    gemini_retry_window_seconds: float = 7.5
+    gemini_retry_window_seconds: float = 10.0
 
     # Phase 6.11: database pool reliability. Every value is per process.
     # The statement timeout is a user-settable GUC; the least-privilege
