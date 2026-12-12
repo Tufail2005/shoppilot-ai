@@ -301,20 +301,28 @@ def manual_phase16(env, folder):
                     "select now() - interval '5 minutes'" if expired else "select now() + interval '30 minutes'"
                 ).fetchone()[0]
                 oid = conn.execute(
-                    "insert into public.orders(customer_id, status, total_amount, currency, expires_at) "
-                    "values (%s, %s, %s, %s, %s) returning id",
+                    "insert into public.orders(customer_id, status, total, currency, expires_at) "
+                    "values (%s, %s::public.order_status, %s, %s, %s) returning id",
                     (owner_id, status, prod[3], prod[4], exp),
                 ).fetchone()[0]
                 conn.execute(
-                    "insert into public.order_items(order_id, product_id, quantity, unit_price, currency) "
-                    "values (%s, %s, 1, %s, %s)",
-                    (oid, prod[0], prod[3], prod[4]),
+                    "insert into public.order_items(order_id, product_id, quantity, price) "
+                    "values (%s, %s, 1, %s)",
+                    (oid, prod[0], prod[3]),
                 )
                 if paid:
+                    req_id = uuid.uuid4()
                     conn.execute(
-                        "insert into public.payments(order_id, customer_id, amount, currency, status, provider, idempotency_key) "
-                        "values (%s, %s, %s, %s, 'succeeded', 'simulated', %s)",
-                        (oid, owner_id, prod[3], prod[4], f"manual-pay-{oid}"),
+                        "insert into public.payments(order_id, customer_id, amount, currency, status, client_request_id, request_fingerprint) "
+                        "values (%s, %s, %s, %s, 'succeeded', %s, sha256(%s::text::bytea))",
+                        (oid, owner_id, prod[3], prod[4], req_id, str(req_id)),
+                    )
+                if status == "delivered":
+                    conn.execute(
+                        "insert into public.audit_logs(actor_id, actor_type, action, resource, metadata, created_at) "
+                        "values (%s, 'admin', 'order.fulfilment_updated', 'public.orders', "
+                        "jsonb_build_object('order_id', %s::text, 'previous_status', 'shipped', 'new_status', 'delivered'), now() - interval '1 day')",
+                        (admin.id, str(oid)),
                     )
                 created_orders.append(oid)
                 return oid
