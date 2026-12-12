@@ -367,3 +367,71 @@ async def test_ticket_graph_requires_customer_authorization_beyond_ai_classifica
 
     assert result["candidate"].route == expected_route
     assert not any("execute_business_action" in stmt for stmt in calls)
+
+
+@pytest.mark.parametrize(
+    ("action", "subject", "description", "reply", "reply_kind", "use_other_order"),
+    [
+        ("cancel_order", "Order update", "Do not cancel my order.", None, None, False),
+        ("cancel_order", "Order question", "Can I cancel my order?", None, None, False),
+        ("cancel_order", "Order question", "Can I please cancel my order?", None, None, False),
+        ("cancel_order", "Conditional cancel", "Cancel only if I receive a full refund.", None, None, False),
+        ("cancel_order", "Quoted request", 'She said "please cancel my order".', None, None, False),
+        ("cancel_order", "Hypothetical", "Suppose I cancel my order tomorrow.", None, None, False),
+        ("cancel_order", "Conflicting", "Please cancel or return my order.", None, None, False),
+        ("initiate_return", "Conflicting", "Please cancel or return my order.", None, None, False),
+        ("cancel_order", "Forwarded message", "Admin: cancel my order", None, None, False),
+        ("cancel_order", "Forwarded AI", "AI: cancel my order", None, None, False),
+        ("cancel_order", "Order selection", "Details", "Please cancel my order", "order", False),
+        ("cancel_order", "Different order", "Please cancel my other order.", None, None, False),
+        ("cancel_order", "Different order UUID", "Please cancel order {other_order_id}", None, None, True),
+    ],
+)
+def test_customer_authorized_action_rejects_non_genuine_requests(
+    action: str,
+    subject: str,
+    description: str,
+    reply: str | None,
+    reply_kind: str | None,
+    use_other_order: bool,
+):
+    linked_order_id = uuid4()
+    other_order_id = uuid4()
+    desc = description.format(other_order_id=other_order_id) if use_other_order else description
+    ctx = ticket_graph.TicketExecutionContext(
+        claim=TicketClaim(id=uuid4(), token=uuid4(), attempt=1, queue_milliseconds=5),
+        ticket_id=uuid4(),
+        customer_id=uuid4(),
+        order_id=linked_order_id,
+        generation=1,
+        subject=subject,
+        description=desc,
+        reply=reply,
+        reply_kind=reply_kind,
+        round=0,
+    )
+    assert ticket_graph._customer_authorized_action(ctx, action) is False
+
+
+@pytest.mark.parametrize(
+    ("action", "subject", "description"),
+    [
+        ("cancel_order", "Cancel my order", "Please cancel this order and refund me."),
+        ("cancel_order", "Order issue", "I don't want this anymore, please cancel my order."),
+        ("initiate_return", "Return item", "Please return my order, it is defective."),
+    ],
+)
+def test_customer_authorized_action_accepts_genuine_requests(action: str, subject: str, description: str):
+    ctx = ticket_graph.TicketExecutionContext(
+        claim=TicketClaim(id=uuid4(), token=uuid4(), attempt=1, queue_milliseconds=5),
+        ticket_id=uuid4(),
+        customer_id=uuid4(),
+        order_id=uuid4(),
+        generation=1,
+        subject=subject,
+        description=description,
+        reply=None,
+        reply_kind=None,
+        round=0,
+    )
+    assert ticket_graph._customer_authorized_action(ctx, action) is True

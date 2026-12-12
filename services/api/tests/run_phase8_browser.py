@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -100,7 +101,16 @@ async def serve_browser_worker():
     from app.ticket_worker import TicketWorker
 
     class OrderClassifier:
-        def generate_memory(self, *_args, **_kwargs):
+        def generate_memory(self, _instruction, payload, *_args, **_kwargs):
+            text = payload.lower()
+            if any(word in text for word in ("damaged", "broken", "cracked", "defective")):
+                return '{"issue":"damaged_item"}'
+            if any(word in text for word in ("return", "send back")):
+                return '{"issue":"return_refund"}'
+            if "cancel" in text:
+                return '{"issue":"cancellation"}'
+            if any(word in text for word in ("policy", "return window", "how many days")):
+                return '{"issue":"policy_question"}'
             return '{"issue":"order"}'
 
     async with AsyncConnectionPool(os.environ["TICKET_BROWSER_WORKER_DSN"], min_size=1,
@@ -247,14 +257,76 @@ def manual_phase16(env, folder):
     from tests.test_phase_13_handoff import HandoffFixtures
     from tests.test_phase_13_live import human_followup
 
-    password = getpass("Choose a temporary disposable fixture password: ")
+    password = os.environ.get("PHASE13_MANUAL_PASSWORD")
+    if not password:
+        password = (
+            getpass("Choose a temporary disposable fixture password: ")
+            if sys.stdin.isatty()
+            else f"Manual-{uuid.uuid4().hex[:12]}!"
+        )
     admin = create_user(role="admin", password=password)
     customer = create_user(password=password)
+    other_customer = create_user(password=password)
     pdf = Path(folder) / f"manual-workspaces-{uuid.uuid4().hex[:8]}.pdf"
     pdf.write_bytes(_build_pdf(["Synthetic administrator guide. Returns are allowed within 30 days."]))
+    public_doc = None
+    created_orders = []
     with psycopg.connect(ADMIN_DATABASE_URL, autocommit=True) as conn:
         fixtures = HandoffFixtures(conn)
+        worker_password = uuid.uuid4().hex
+        conn.execute(sql.SQL("alter role shoppilot_ticket_worker password {}").format(sql.Literal(worker_password)))
+        worker_dsn = make_conninfo(ADMIN_DATABASE_URL, user="shoppilot_ticket_worker", password=worker_password)
+        worker_cmd = [sys.executable, "-B", "-m", "tests.run_phase8_browser", "--ticket-browser-worker"]
         try:
+            public_doc = conn.execute(
+                "insert into public.documents(title,storage_path,status,visibility) "
+                "values ('Store returns policy',%s,'ready','public') returning id",
+                (f"manual-public-{uuid.uuid4()}.pdf",),
+            ).fetchone()[0]
+            public_vector = "[1,0.1," + ",".join(["0"] * 766) + "]"
+            conn.execute(
+                "insert into public.document_chunks(document_id,chunk_index,content,embedding) "
+                "values (%s,0,%s,%s::extensions.vector)",
+                (public_doc, "Customers may return eligible products within 30 days.", public_vector),
+            )
+
+            products = conn.execute(
+                "select id, sku, name, price, currency, stock from public.products order by price asc"
+            ).fetchall()
+            low_prod = next((p for p in products if p[4] == "INR" and p[3] <= Decimal("500.00") and p[5] >= 5), products[0])
+            high_prod = next((p for p in products if p[4] == "INR" and p[3] > Decimal("500.00") and p[5] >= 5), products[-1])
+
+            def _seed_order(owner_id, prod, status, *, paid=False, expired=False):
+                exp = conn.execute(
+                    "select now() - interval '5 minutes'" if expired else "select now() + interval '30 minutes'"
+                ).fetchone()[0]
+                oid = conn.execute(
+                    "insert into public.orders(customer_id, status, total_amount, currency, expires_at) "
+                    "values (%s, %s, %s, %s, %s) returning id",
+                    (owner_id, status, prod[3], prod[4], exp),
+                ).fetchone()[0]
+                conn.execute(
+                    "insert into public.order_items(order_id, product_id, quantity, unit_price, currency) "
+                    "values (%s, %s, 1, %s, %s)",
+                    (oid, prod[0], prod[3], prod[4]),
+                )
+                if paid:
+                    conn.execute(
+                        "insert into public.payments(order_id, customer_id, amount, currency, status, provider, idempotency_key) "
+                        "values (%s, %s, %s, %s, 'succeeded', 'simulated', %s)",
+                        (oid, owner_id, prod[3], prod[4], f"manual-pay-{oid}"),
+                    )
+                created_orders.append(oid)
+                return oid
+
+            pending_order = _seed_order(customer.id, low_prod, "pending")
+            expired_order = _seed_order(customer.id, low_prod, "pending", expired=True)
+            paid_low_order = _seed_order(customer.id, low_prod, "confirmed", paid=True)
+            paid_high_order = _seed_order(customer.id, high_prod, "confirmed", paid=True)
+            delivered_order = _seed_order(customer.id, low_prod, "delivered", paid=True)
+            damaged_order = _seed_order(customer.id, high_prod, "delivered", paid=True)
+            foreign_order = _seed_order(other_customer.id, low_prod, "confirmed", paid=True)
+
             review = fixtures.ticket()
             escalation = fixtures.escalation(review, fixtures.job(review))
             handoff, returning = [conn.execute(
@@ -278,25 +350,56 @@ def manual_phase16(env, folder):
             assert state["return_to_ai"]["eligible"]
             overview = conn.execute("select shoppilot_ticket.admin_overview(%s)", (admin.id,)).fetchone()[0]
             base = env["E2E_BASE_URL"]
-            print(f"Disposable stack: {env['TEST_STACK_ID']}\nLogin: {base}/login\n"
-                  f"Administrator: {admin.email}; customer: {customer.email}; use the password you chose.\n"
-                  f"1. {base}/dashboard — open tickets {overview['tickets']['by_status']['open']}; "
-                  f"pending escalations {overview['escalations']['pending']}; "
-                  f"live claims {overview['jobs']['running_live']}; ready documents {overview['documents']['ready']}.\n"
-                  f"2. {pdf} — upload as internal; expected Ready. Confirm public visibility, then delete.\n"
-                  f"3. {base}/dashboard/escalations/{escalation} — reject the nonfinancial verify-facts proposal.\n"
-                  f"   {base}/dashboard/tickets/{handoff} — take over, send a reply and private note.\n"
-                  f"   {base}/tickets/{handoff} — verify as customer in a separate browser profile.\n"
-                  f"   {base}/dashboard/tickets/{returning} — return to AI; input {input_id}; "
-                  "expect a queued nonfinancial successor, with no worker started.\n"
-                  "Cleanup: return here and press Enter; the runner tears down this disposable stack.", flush=True)
-            input()
+
+            with server(worker_cmd, env=env | {"TICKET_BROWSER_WORKER_DSN": worker_dsn}):
+                print(
+                    f"Disposable stack: {env['TEST_STACK_ID']}\n"
+                    f"Customer URL: {base}/login\n"
+                    f"Administrator URL: {base}/dashboard\n"
+                    f"Temporary credentials (password={password}):\n"
+                    f"  Customer: {customer.email}\n"
+                    f"  Administrator: {admin.email}\n"
+                    f"  Other Customer (J13): {other_customer.email}\n"
+                    f"Worker configuration: active TicketWorker (--ticket-browser-worker, role=shoppilot_ticket_worker, offline BrowserProvider/OrderClassifier)\n"
+                    f"Public knowledge-base fixture: document_id={public_doc}, title='Store returns policy', visibility='public', content='Customers may return eligible products within 30 days.'\n"
+                    f"Available test products:\n"
+                    + "\n".join(f"  - {p[1]} | {p[2]} | {p[3]} {p[4]} | stock={p[5]} | id={p[0]}" for p in products)
+                    + "\nTest order references:\n"
+                    f"  - pending_order (J4): {pending_order}\n"
+                    f"  - expired_order (J5): {expired_order}\n"
+                    f"  - paid_low_order <=500 INR (J6): {paid_low_order}\n"
+                    f"  - paid_high_order >500 INR (J7 direct): {paid_high_order}\n"
+                    f"  - delivered_order (J8): {delivered_order}\n"
+                    f"  - damaged_order (J9): {damaged_order}\n"
+                    f"  - foreign_order (J13): {foreign_order}\n"
+                    f"Admin workspace fixtures:\n"
+                    f"  1. {base}/dashboard — open tickets {overview['tickets']['by_status']['open']}; pending escalations {overview['escalations']['pending']}; live claims {overview['jobs']['running_live']}; ready documents {overview['documents']['ready']}.\n"
+                    f"  2. {pdf} — upload as internal; expected Ready. Confirm public visibility, then delete.\n"
+                    f"  3. {base}/dashboard/escalations/{escalation} — reject the nonfinancial verify-facts proposal.\n"
+                    f"     {base}/dashboard/tickets/{handoff} — take over, send a reply and private note.\n"
+                    f"     {base}/tickets/{handoff} — verify as customer in a separate browser profile.\n"
+                    f"     {base}/dashboard/tickets/{returning} — return to AI; input {input_id}; expect a queued nonfinancial successor.\n"
+                    "Cleanup: press Enter (if interactive) or stop the runner to tear down this disposable stack.",
+                    flush=True,
+                )
+                if sys.stdin.isatty():
+                    input()
+                else:
+                    threading.Event().wait()
         finally:
+            if public_doc is not None:
+                conn.execute("delete from public.documents where id=%s", (public_doc,))
             cleanup_browser_documents(conn, env, pdf.stem)
+            for oid in created_orders:
+                conn.execute("delete from public.returns where order_id=%s", (oid,))
+                conn.execute("delete from public.order_cancellations where order_id=%s", (oid,))
+                conn.execute("delete from public.payments where order_id=%s", (oid,))
+                conn.execute("delete from public.order_items where order_id=%s", (oid,))
+                conn.execute("delete from public.orders where id=%s", (oid,))
             fixtures.cleanup()
+            delete_user(other_customer)
             delete_user(admin)
             delete_user(customer)
-
 
 def cleanup_browser_documents(conn, env, title_pattern):
     paths = [row[0] for row in conn.execute(

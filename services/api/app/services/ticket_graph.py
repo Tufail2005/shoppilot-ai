@@ -160,27 +160,72 @@ def _customer_authorized_action(
     context: TicketExecutionContext,
     action: Literal["cancel_order", "initiate_return"],
 ) -> bool:
-    """Require explicit customer request in ticket text; AI classification alone is insufficient."""
+    """Require explicit, unambiguous customer request for the linked order."""
+    if context.order_id is None:
+        return False
     parts = [context.subject, context.description or ""]
     if context.reply and context.reply_kind in ("details", "refund_confirmation", None):
         parts.append(context.reply)
-    text = " ".join(p.strip().lower() for p in parts if p and p.strip())
-    if not text:
+    raw_parts = [p.strip() for p in parts if p and p.strip()]
+    if not raw_parts:
         return False
-    is_question = bool(
-        re.search(
-            r"\b(return policy|cancellation policy|what is the|how many days|can i|would i be allowed|am i eligible|what happens if)\b",
-            text,
-        )
-    )
-    has_request_verb = bool(
-        re.search(r"\b(please|want to|need to|like to|request|process|go ahead|confirm)\b", text)
-    )
-    if is_question and not has_request_verb:
+    if any(p.lstrip().startswith(">") for p in raw_parts):
+        return False
+    text = " ".join(p.lower() for p in raw_parts)
+
+    # Reject admin/AI-attributed text, quoted/hypothetical phrasing, questions, conditionals, and negations.
+    if re.search(
+        r"(?:\b(?:admin|administrator|ai|assistant|agent|support|staff|system|bot|moderator)\s*:"
+        r"|\[(?:admin|administrator|ai|assistant|agent|support|staff|system|bot)\]"
+        r"|\b(?:admin|administrator|ai|assistant|support agent)\s+(?:said|wrote|replied|approved|confirmed|cancelled|canceled)\b)",
+        text,
+    ):
+        return False
+    if re.search(r'["“”`]|(?:^|\s)\'[^\']+\'(?:\s|$|[.,!?])', text):
+        return False
+    if re.search(
+        r"\b(said|wrote|told me|asked me|quoted|example|if i were|suppose|what if|hypothetically|"
+        r"for example|e\.g\.|might|maybe|perhaps|considering|thinking about|thinking of|wondering if|would like to know)\b",
+        text,
+    ):
+        return False
+    if "?" in text or re.search(
+        r"\b(return policy|cancellation policy|what is|how many|how do i|can i|could i|would i|should i|am i|is it possible|would i be allowed|eligible|allowed|what happens if)\b",
+        text,
+    ):
+        return False
+    if re.search(
+        r"\b(only if|if i receive|if i get|if you can|if possible|unless|provided that|as long as|depending on|in case|on condition|conditional)\b",
+        text,
+    ):
+        return False
+    if re.search(
+        r"\b(do not|don't|dont|never|not|no|stop|avoid|refrain from|won't|wont|wouldn't|shouldn't|without)"
+        r"\s+(?:\w+\s+){0,3}(cancel|cancellation|cancelling|canceling|return|returning|refund|send back|proceed|process)\b"
+        r"|\b(keep my order|keep the order)\b",
+        text,
+    ):
+        return False
+
+    # Reject requests targeting a different order.
+    expected_order = str(context.order_id).lower()
+    for uid in re.findall(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", text):
+        if uid != expected_order:
+            return False
+    for match in re.finditer(r"\border\s*(?:#|no\.?|number|id)?\s*[:#-]?\s*([a-z0-9-]*\d[a-z0-9-]*)\b", text):
+        if not expected_order.startswith(match.group(1)):
+            return False
+    if re.search(r"\b(other|another|different|wrong|second|previous|next)\s+order\b|\bnot\s+this\s+order\b", text):
+        return False
+
+    has_cancel = bool(re.search(r"\b(cancel|cancellation|cancelling|canceling)\b", text))
+    has_return = bool(re.search(r"\b(return|returning|send back)\b", text))
+    has_refund = bool(re.search(r"\brefund\b", text))
+    if has_cancel and has_return:
         return False
     if action == "cancel_order":
-        return bool(re.search(r"\b(cancel|cancellation)\b", text))
-    return bool(re.search(r"\b(return|refund|send back)\b", text))
+        return has_cancel
+    return (has_return or has_refund) and not has_cancel
 
 
 async def investigate(state: State, runtime: Runtime[Investigation]):
