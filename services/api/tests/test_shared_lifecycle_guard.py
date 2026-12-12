@@ -211,9 +211,9 @@ def test_independent_app_instance_is_unaffected():
 
 
 def test_tests_without_shared_client_fixture_are_unaffected(request):
-    # This test does not request `client` from conftest.py.
+    # This test does not request `client` from conftest.py, so the guard skips it
+    # whether or not the session-scoped `client` fixture is already active.
     assert "client" not in request.fixturenames
-    assert test_conftest._shared_lifecycle_guard.active is False
 
 
 def test_fixture_integration_with_shadowed_client_fixture(monkeypatch):

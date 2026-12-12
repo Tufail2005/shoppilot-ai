@@ -156,6 +156,33 @@ async def classify(_state, runtime: Runtime[Investigation]):
     return {"issue": issue}
 
 
+def _customer_authorized_action(
+    context: TicketExecutionContext,
+    action: Literal["cancel_order", "initiate_return"],
+) -> bool:
+    """Require explicit customer request in ticket text; AI classification alone is insufficient."""
+    parts = [context.subject, context.description or ""]
+    if context.reply and context.reply_kind in ("details", "refund_confirmation", None):
+        parts.append(context.reply)
+    text = " ".join(p.strip().lower() for p in parts if p and p.strip())
+    if not text:
+        return False
+    is_question = bool(
+        re.search(
+            r"\b(return policy|cancellation policy|what is the|how many days|can i|would i be allowed|am i eligible|what happens if)\b",
+            text,
+        )
+    )
+    has_request_verb = bool(
+        re.search(r"\b(please|want to|need to|like to|request|process|go ahead|confirm)\b", text)
+    )
+    if is_question and not has_request_verb:
+        return False
+    if action == "cancel_order":
+        return bool(re.search(r"\b(cancel|cancellation)\b", text))
+    return bool(re.search(r"\b(return|refund|send back)\b", text))
+
+
 async def investigate(state: State, runtime: Runtime[Investigation]):
     started = time.monotonic()
     work = runtime.context
@@ -165,7 +192,10 @@ async def investigate(state: State, runtime: Runtime[Investigation]):
     question = context.reply if context.reply_kind == "details" else context.description or context.subject
     if issue == "cancellation" and context.order_id and context.work_scope != "nonfinancial":
         order = await work.tool("get_order", "SELECT shoppilot_ticket.read_linked_order(%s,%s)")
-        if isinstance(order, dict) and order.get("status") in ("pending", "confirmed"):
+        if not _customer_authorized_action(context, "cancel_order"):
+            issue = "order_inquiry"
+            evidence = order
+        elif isinstance(order, dict) and order.get("status") in ("pending", "confirmed"):
             action_key = str(uuid5(work.claim.id, "cancel_order"))
             evidence = await work.tool(
                 "cancel_order",
@@ -177,7 +207,10 @@ async def investigate(state: State, runtime: Runtime[Investigation]):
             evidence = order
     elif issue == "return_refund" and context.order_id and context.work_scope != "nonfinancial":
         order = await work.tool("get_order", "SELECT shoppilot_ticket.read_linked_order(%s,%s)")
-        if isinstance(order, dict) and order.get("status") == "delivered":
+        if not _customer_authorized_action(context, "initiate_return"):
+            issue = "return_inquiry"
+            evidence = order
+        elif isinstance(order, dict) and order.get("status") == "delivered":
             action_key = str(uuid5(work.claim.id, "initiate_return"))
             evidence = await work.tool(
                 "initiate_return",

@@ -88,6 +88,10 @@ def test_profile_deletion_graph_matches_the_schema(conn):
     assert {(table, column): rule for table, column, rule in rows} == {
         ("profiles", "id"): "c",
         ("orders", "customer_id"): "r",
+        ("order_cancellations", "actor_id"): "r",
+        ("payments", "customer_id"): "r",
+        ("pending_confirmations", "customer_id"): "c",
+        ("returns", "customer_id"): "r",
         ("tickets", "customer_id"): "r",
         ("tickets", "assigned_admin_id"): "r",
         ("ticket_messages", "sender_id"): "n",

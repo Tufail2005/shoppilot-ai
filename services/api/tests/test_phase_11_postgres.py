@@ -252,14 +252,14 @@ def test_confirmed_ticket_keeps_keyed_and_legacy_contract(client, customers, com
     owner, _ = customers
     *_, foreign, ticket = commerce
     headers = user_headers(owner.access_token)
-    payload = {"subject": "  Synthetic confirmed ticket  ", "client_request_id": str(uuid4())}
+    payload = {"subject": "  Warranty coverage inquiry  ", "client_request_id": str(uuid4())}
     first = client.post("/tickets", headers=headers, json=payload)
     assert first.status_code == 201
-    assert first.json()["subject"] == "Synthetic confirmed ticket" and first.json()["assigned_to_type"] == "ai"
+    assert first.json()["subject"] == "Warranty coverage inquiry" and first.json()["assigned_to_type"] == "ai"
     assert client.post("/tickets", headers=headers, json=payload).json() == first.json()
     assert client.post("/tickets", headers=headers, json=payload | {"subject": "Different"}).status_code == 409
     assert client.post("/tickets", headers=headers, json=payload | {"confirmed": True}).status_code == 422
-    assert client.post("/tickets", headers=headers, json={"subject": "Legacy ticket"}).status_code == 201
+    assert client.post("/tickets", headers=headers, json={"subject": "Billing invoice question"}).status_code == 201
     assert client.post("/tickets", headers=headers, json={"subject": "Link foreign order",
                        "client_request_id": str(uuid4()), "order_id": str(foreign)}).status_code == 404
     with database() as conn:

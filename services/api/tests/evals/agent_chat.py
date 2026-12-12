@@ -6,7 +6,7 @@ from dataclasses import replace
 from types import MappingProxyType, SimpleNamespace
 from uuid import uuid4
 
-from app.services import chat_graph, chat_intent, chat_tools
+from app.services import chat_graph, chat_intent, chat_tools, structured_planner
 from tests.test_phase_7_chat_integration import _parse_sse
 from tests.test_phase_9_memory import Providers, send
 from tests.security_support import user_headers
@@ -87,12 +87,12 @@ class ChatProvider(Providers):
 
 
 def require_scoped_preflight(cases):
-    for case_id, intent in (("C13", "order"), ("C15", "ticket")):
+    for case_id in ("C13", "C15"):
         question = cases[case_id].turns[0]
-        execution = SimpleNamespace(work=SimpleNamespace(question=question), route=intent)
-        assert chat_graph._corroborated_business(execution, indirect=False) is None, case_id
-        tool, arguments = chat_graph._corroborated_business(execution, indirect=True)
-        assert tool == SCOPED[case_id]["tool"] and chat_tools.corroborates(arguments, question), case_id
+        assert structured_planner.try_fast_path(question) is None, case_id
+        tool = chat_tools.Tool(SCOPED[case_id]["tool"])
+        arguments = chat_tools.REGISTRY[tool].input.model_validate(SCOPED[case_id]["arguments"])
+        assert chat_tools.corroborates(arguments, question), case_id
 
 
 class ChatObservation:

@@ -60,6 +60,7 @@ class _Investigation:
     def __init__(self, context, captured: list):
         self.context = context
         self.generation = SimpleNamespace(generate_memory=object())
+        self.stage_timings_ms = {}
         self._captured = captured
 
     async def provider(self, resource, fn, *args, seconds):

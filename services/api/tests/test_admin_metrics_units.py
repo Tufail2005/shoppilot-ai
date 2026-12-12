@@ -51,6 +51,8 @@ _LABEL_KEYS = {
     "route",
     "tool",
     "reason",
+    "intent",
+    "path",
 }
 
 _TOP_KEYS = {"counters", "durations", "recording_failures"}

@@ -28,8 +28,8 @@ def test_ordinary_interrogative_order_list_is_corroborated():
 
 
 def test_registry_is_closed_and_only_confirmation_can_write():
-    assert len(REGISTRY) == 8 and set(REGISTRY) == set(Tool)
-    assert [tool for tool, definition in REGISTRY.items() if definition.entry != "chat"] == [Tool.CREATE_TICKET]
+    assert len(REGISTRY) == 9 and set(REGISTRY) == set(Tool)
+    assert [tool for tool, definition in REGISTRY.items() if definition.classification == "confirmed_write"] == [Tool.CREATE_TICKET]
     assert REGISTRY[Tool.CREATE_TICKET].classification == "confirmed_write"
     assert all(0 < definition.result_bytes <= 16384 for definition in REGISTRY.values())
 

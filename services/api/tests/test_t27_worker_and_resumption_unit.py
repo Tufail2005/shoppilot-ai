@@ -303,3 +303,67 @@ def test_uuid5_idempotency_key_survives_lease_token_rotation_and_retries():
     assert claim_attempt_1.token != claim_attempt_2.token
     assert uuid5(claim_attempt_1.id, "cancel_order") == uuid5(claim_attempt_2.id, "cancel_order")
     assert uuid5(claim_attempt_1.id, "initiate_return") == uuid5(claim_attempt_2.id, "initiate_return")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("ai_issue", "subject", "description", "expected_route"),
+    [
+        ("cancellation", "Order status", "Where is my package? It is late.", "order_inquiry"),
+        ("cancellation", "Policy question", "Can I cancel a pending order?", "order_inquiry"),
+        ("return_refund", "Delivery question", "What is the return policy for electronics?", "return_inquiry"),
+    ],
+)
+async def test_ticket_graph_requires_customer_authorization_beyond_ai_classification(
+    ai_issue: str,
+    subject: str,
+    description: str,
+    expected_route: str,
+):
+    claim = TicketClaim(id=uuid4(), token=uuid4(), attempt=1, queue_milliseconds=5)
+    order_id = uuid4()
+    calls = []
+
+    async def fake_db_call(statement, *args):
+        calls.append(statement)
+        if "load_context" in statement:
+            return {
+                "ticket_id": uuid4(),
+                "customer_id": uuid4(),
+                "order_id": order_id,
+                "generation": 1,
+                "subject": subject,
+                "description": description,
+                "reply": None,
+                "reply_kind": None,
+                "reviewed_knowledge": False,
+                "round": 0,
+                "work_scope": "standard",
+            }
+        if "read_linked_order" in statement:
+            return {"id": str(order_id), "status": "confirmed" if ai_issue == "cancellation" else "delivered"}
+        if "record_ticket_tool" in statement:
+            return None
+        raise AssertionError(f"Unexpected SQL: {statement}")
+
+    db = SimpleNamespace(call=AsyncMock(side_effect=fake_db_call))
+    generation = SimpleNamespace(generate_memory=MagicMock(return_value=f'{{"issue":"{ai_issue}"}}'))
+    embedding = SimpleNamespace(embed_query=MagicMock())
+    limiters = ProviderLimiters(
+        embedding_limit=1, generation_limit=1, rag_wait_seconds=1, ingestion_wait_seconds=1
+    )
+    try:
+        work = ticket_graph.Investigation(
+            database=db,
+            claim=claim,
+            generation=generation,
+            embedding=embedding,
+            limiters=limiters,
+            deadline=9999999999.0,
+        )
+        result = await ticket_graph.compile_graph().ainvoke({}, context=work)
+    finally:
+        await limiters.aclose()
+
+    assert result["candidate"].route == expected_route
+    assert not any("execute_business_action" in stmt for stmt in calls)

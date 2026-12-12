@@ -350,6 +350,9 @@ def test_checkpoint_write_failure_does_not_publish_or_poison_retry(client, custo
             assert "assistant_message" not in events
         finally:
             app.state.chat_graph = previous
+    from app.services import embeddings as _embeddings, retrieval as _retrieval
+    _embeddings.clear_query_embedding_cache()
+    _retrieval.invalidate_public_rag_cache()
     result = success(send(client, owner, conversation, "What is the return policy?", key=key))
     assert result["assistant_message"]["reply_to_message_id"] == events["user_message"]["id"]
     assert len(fake_providers.embedded) == 2
@@ -732,6 +735,9 @@ def test_assistant_persistence_failure_retries_and_pending_errors_are_sanitized(
         events = dict(_parse_sse(send(client, owner, conversation, question, key=key).text))
     assert events["error"]["code"] == "persistence_failed"
     assert "assistant_message" not in events
+    from app.services import embeddings as _embeddings, retrieval as _retrieval
+    _embeddings.clear_query_embedding_cache()
+    _retrieval.invalidate_public_rag_cache()
     assistant = success(send(client, owner, conversation, question, key=key))["assistant_message"]
     assert assistant["reply_to_message_id"] == events["user_message"]["id"]
     assert len(fake_providers.embedded) == 2

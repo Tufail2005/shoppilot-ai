@@ -1,4 +1,4 @@
-﻿"""Phase 6.8 unit tests: the in-process metrics registry.
+"""Phase 6.8 unit tests: the in-process metrics registry.
 
 Covers (Plan v3 section 5, correction C6; registry only â€” no call-site
 instrumentation, no admin endpoint):
@@ -741,7 +741,7 @@ class TestCallerDuration:
 class TestInventoryConsistency:
     """Every metric name, label, value, and boundary in one place."""
 
-    def test_complete_inventory_of_36_series(self):
+    def test_complete_inventory_of_42_series(self):
         import app.core.observability as obs
 
         assert set(obs._SERIES_SCHEMA) == {
@@ -770,6 +770,7 @@ class TestInventoryConsistency:
             "document_lifecycle_outcomes_total",
             "document_claim_events_total",
             "document_stale_recovery_total",
+            "order_expiry_sweep_total",
             "document_storage_cleanup_total",
             # database family (Phase 6.11)
             "db_checkout_seconds",
@@ -791,8 +792,14 @@ class TestInventoryConsistency:
             # guardrail family (Phase 14.2)
             "guardrail_request_rejections_total",
             "guardrail_outcomes_total",
+            # Phase 28 (T-28.3) bounded-label observability counters
+            "planner_route_total",
+            "synthesis_path_total",
+            "confirmation_events_total",
+            "commerce_mutations_total",
+            "ticket_worker_resolutions_total",
         }
-        assert len(obs._SERIES_SCHEMA) == 36
+        assert len(obs._SERIES_SCHEMA) == 42
 
         assert obs._DURATION_SERIES == frozenset(
             {
@@ -806,7 +813,7 @@ class TestInventoryConsistency:
                 "ai_tool_execution_seconds",
             }
         )
-        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 28
+        assert len(obs._SERIES_SCHEMA) - len(obs._DURATION_SERIES) == 34
 
     def test_every_bounded_vocabulary_matches_the_contract(self):
         import app.core.observability as obs

@@ -1,4 +1,4 @@
-﻿"""Phase 6.9.2a FastAPI authorization tests with real JWTs.
+"""Phase 6.9.2a FastAPI authorization tests with real JWTs.
 
 These tests deliberately do NOT override ``get_current_user``: every
 request carries a real GoTrue access token that the app verifies
@@ -156,7 +156,7 @@ def test_customer_cannot_patch_ticket(client, customer):
 
     created = client.post(
         "/tickets",
-        json={"subject": "JWT patch probe"},
+        json={"subject": "Unable to update profile address"},
         headers=_auth(user.access_token),
     )
     assert created.status_code == 201, created.text

@@ -125,6 +125,7 @@ def _run_graph(
     plan_payload: dict | None,
     selected_product_id: uuid.UUID | None = None,
     rag_answer: RagAnswer | None = None,
+    enabled_confirmation_operations: frozenset[str] | None = None,
 ) -> tuple[chat_graph.Execution, RagAnswer, _ControlledProvider]:
     now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
     message_id = uuid.uuid4()
@@ -152,6 +153,11 @@ def _run_graph(
         {"customer": customer_id, "conversation": conversation_id},
         message_id,
         work,
+        **(
+            {"enabled_confirmation_operations": enabled_confirmation_operations}
+            if enabled_confirmation_operations is not None
+            else {}
+        ),
     )
     answer = asyncio.run(graph.run(execution))
     return execution, answer, provider
@@ -286,6 +292,8 @@ def test_t21_5_offline_routing_and_response_correctness_evaluation(monkeypatch):
 
     monkeypatch.setattr(chat_tools.orders, "get_order", fake_get_order)
     monkeypatch.setattr(chat_tools.orders, "list_orders", fake_list_orders)
+    monkeypatch.setattr(chat_tools.payments_repository, "list_order_payments", AsyncMock(return_value=[]))
+    monkeypatch.setattr(chat_graph, "DEFAULT_ENABLED_CONFIRMATION_OPERATIONS", frozenset())
     monkeypatch.setattr(chat_tools.order_rows, "count_customer_orders", AsyncMock(return_value=2))
     monkeypatch.setattr(chat_tools.products, "search_catalog", fake_search_catalog)
     monkeypatch.setattr(chat_tools.tickets, "get_ticket", fake_get_ticket)
@@ -482,6 +490,7 @@ def test_t21_5_offline_routing_and_response_correctness_evaluation(monkeypatch):
             plan_payload=case.plan,
             selected_product_id=product_id if case.use_selected_product else None,
             rag_answer=rag_grounded if case.require_citations else None,
+            enabled_confirmation_operations=frozenset(),
         )
 
         assert execution.route == case.expected_route, f"{case.case_id} route: {execution.route} != {case.expected_route}"
@@ -991,10 +1000,10 @@ def test_t21_5_focused_semantic_remediation_and_heldout_paraphrases(monkeypatch)
                 "parameters": {},
             },
         )
-        assert execution.route == "ticket"
+        assert execution.route == "clarify"
         assert execution.resolution is not None
-        assert execution.resolution.status == "unsupported"
-        assert chat_graph.ReplyTemplate.TICKET.value in answer.answer
+        assert execution.resolution.status == "clarify"
+        assert chat_graph.ReplyTemplate.CLARIFY.value in answer.answer
 
     with pytest.raises(ValueError):
         schema.ConfirmTicket.model_validate({"description": "missing subject", "order_id": None, "client_request_id": str(uuid.uuid4())})

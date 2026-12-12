@@ -65,6 +65,12 @@ class _NoGeneration:
             self.release.wait(timeout=15)
         return '{"intent":"knowledge"}'
 
+    def plan_request(self, *args, **kwargs):
+        self.entered.set()
+        if self.block:
+            self.release.wait(timeout=15)
+        return '{"intent":"knowledge","operation":"rag_query","entity":{"type":"none","selector":"none"},"parameters":{}}'
+
     def generate(self, *args, **kwargs):  # pragma: no cover - never reached
         raise AssertionError("generation must not run")
 

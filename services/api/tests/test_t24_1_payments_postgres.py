@@ -549,9 +549,13 @@ def test_concurrent_payments_and_concurrent_payment_vs_cancellation(
         assert final_stock == 8
     else:
         assert final_status == "cancelled"
-        assert r_pay == 409
-        assert succeeded_count == 0
         assert final_stock == 11
+        if r_pay == 409:
+            assert succeeded_count == 0
+        else:
+            # T-25.1 allows cancelling a newly confirmed order: payment settled (1) and cancellation restored stock once.
+            assert r_can != 409
+            assert succeeded_count == 1
 
 
 def test_transaction_rollback_after_insert_and_after_confirmation(

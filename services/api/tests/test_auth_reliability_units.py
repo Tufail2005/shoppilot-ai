@@ -39,22 +39,28 @@ def _run(coro):
 
 @pytest.fixture(autouse=True)
 def _reset_auth_state():
-    yield
-
-    executor = app_auth._auth_executor
+    prev_executor = app_auth._auth_executor
+    prev_client = app_auth._auth_client
     app_auth._auth_executor = None
-
-    if executor is not None:
-        try:
-            asyncio.run(executor.aclose(timeout=1))
-        except Exception:
-            pass
-
+    app_auth._auth_client = None
     try:
-        app_auth.close_auth_client()
-    except Exception:
-        # Tests may have replaced the client with a fake.
-        app_auth._auth_client = None
+        yield
+    finally:
+        executor = app_auth._auth_executor
+        app_auth._auth_executor = prev_executor
+        if executor is not None and executor is not prev_executor:
+            try:
+                asyncio.run(executor.aclose(timeout=1))
+            except Exception:
+                pass
+
+        client = app_auth._auth_client
+        if client is not None and client is not prev_client:
+            try:
+                app_auth.close_auth_client()
+            except Exception:
+                pass
+        app_auth._auth_client = prev_client
 
 
 class _FakeAuth:

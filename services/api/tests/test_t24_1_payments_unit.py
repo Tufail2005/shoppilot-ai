@@ -115,11 +115,11 @@ def test_payment_endpoint_sanitizes_db_unavailable_with_no_store():
     app.dependency_overrides[get_current_user] = lambda: {"id": str(uuid4()), "role": "customer"}
     app.dependency_overrides[get_db] = lambda: _FailingPool()
     try:
-        with TestClient(app) as client:
-            resp = client.post(
-                f"/orders/{uuid4()}/payments",
-                json={"outcome": "succeeded", "client_request_id": str(uuid4())},
-            )
+        client = TestClient(app)
+        resp = client.post(
+            f"/orders/{uuid4()}/payments",
+            json={"outcome": "succeeded", "client_request_id": str(uuid4())},
+        )
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Database temporarily unavailable"}
         assert resp.headers.get("retry-after") == "1"

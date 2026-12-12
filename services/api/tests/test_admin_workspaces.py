@@ -154,7 +154,7 @@ def test_function_acl_and_rls(queue_db):
             assert not db.execute(
                 "select has_function_privilege(%s,%s,'EXECUTE')", (role, function),
             ).fetchone()[0]
-    for schema, count in [("public", 15), ("shoppilot_ticket", 8),
+    for schema, count in [("public", 19), ("shoppilot_ticket", 8),
                           ("shoppilot_guardrail", 7), ("shoppilot_checkpoint", 5)]:
         assert db.execute(
             "select count(*), count(*) filter (where relrowsecurity) from pg_class "
@@ -887,10 +887,19 @@ def test_mixed_admin_workload(db, client, bearer_accounts, workspace_corpus, cap
     observe(repository, "document_list", "document SQL")
     observe(repository, "ai_operations", "AI operations SQL")
 
-    tag = "Phase 16 mixed " + uuid4().hex
+    tag = uuid4().hex
+    target_subjects = (f"Account login question {tag}", f"Store hours inquiry {tag}")
     targets = [db.execute(
-        "insert into public.tickets(customer_id,subject) values(%s,%s) returning id", (customer_id, tag),
-    ).fetchone()[0] for _ in range(2)]
+        "insert into public.tickets(customer_id,subject) values(%s,%s) returning id", (customer_id, target_subjects[i]),
+    ).fetchone()[0] for i in range(2)]
+    create_subjects = iter((
+        f"Gift card balance {tag}",
+        f"Loyalty points question {tag}",
+        f"Shipping delay update {tag}",
+        f"Billing invoice copy {tag}",
+        f"Warranty coverage details {tag}",
+        f"Promo code problem {tag}",
+    ))
     projections = [
         ("overview", "GET", "/admin/overview", admin, None, 200),
         ("documents", "GET", "/admin/documents", admin, None, 200),
@@ -931,7 +940,8 @@ def test_mixed_admin_workload(db, client, bearer_accounts, workspace_corpus, cap
             ("tickets", "GET", "/tickets", customer, None, 200),
         ] * 12 + [
             ("create ticket", "POST", "/tickets", customer,
-             {"subject": tag, "client_request_id": str(uuid4())}, 201) for _ in range(2)
+             {"subject": next(create_subjects), "client_request_id": str(uuid4())}, 201)
+            for _ in range(2)
         ] + [
             ("admin priority", "PATCH", f"/tickets/{target}", admin, {"priority": "urgent"}, 200),
             ("RAG", "POST", "/rag/query", customer, {"query": "What is the return policy?"}, 200),
@@ -953,7 +963,7 @@ def test_mixed_admin_workload(db, client, bearer_accounts, workspace_corpus, cap
                 old, new = baseline[kind]["p95"], joint[kind]["p95"]
                 print(f"Phase 16 {kind} p95 delta: {new-old:.2f} ms; material={new > max(old * 2, old + 25)}")
 
-        assert db.execute("select count(*),count(distinct id) from public.tickets where subject=%s", (tag,)).fetchone() == (6, 6)
+        assert db.execute("select count(*),count(distinct id) from public.tickets where subject like %s", (f"%{tag}",)).fetchone() == (6, 6)
         assert db.execute("select count(*) from public.tickets where id=any(%s) and priority='urgent'", (targets,)).fetchone() == (2,)
 
         ready, release = Event(), Event()
@@ -987,4 +997,4 @@ def test_mixed_admin_workload(db, client, bearer_accounts, workspace_corpus, cap
             print("Phase 16 saturation: one sanitized 503; checkout and customer reads recovered; 4 creates and 2 priority writes verified.")
     finally:
         db.execute("delete from public.audit_logs where actor_id=any(%s::uuid[])", ([admin_id, customer_id],))
-        db.execute("delete from public.tickets where subject=%s", (tag,))
+        db.execute("delete from public.tickets where subject like %s", (f"%{tag}",))

@@ -126,6 +126,7 @@ Completed:
 - Phase 16 — Administrator workspace (complete). Consolidated operator acceptance passed 2026-12-03; checkpoint `68c86b51e87529bf64b159511cbd4de7083a5a64`.
 - Phase 18A — Reference-driven frontend redesign (complete). Automated verification and manual acceptance passed (2026-12-07).
 - Shopping Cart & Customer Order Creation — Implemented (`20261208100000_shopping_cart_and_order_creation.sql`, `/cart`, `POST /orders`, product purchase controls, and AI chat purchase-guidance boundary); payment processing, financial settlement, and AI-driven purchasing remain unsupported. Manual acceptance in progress.
+- Phases 19–29 (consolidated in `docs/roadmap-next.md`, Phase 29 checkpoint `76a1130`) — Implemented and verified (`50` migrations, `39/39` RLS, `3066 passed, 0 failed, 51 skipped` in `-Mode Verify -Offline` + `613/613` core RLS/security, `138/138` Vitest, host + Docker Playwright, `T-29` live closeout `146/150` physical calls); `T-30.1`, `T-30.2`, and `T-30.5` docs complete; `T-30.3` live-eval authorization, `T-30.4` manual owner sign-offs, paid-cancellation approval-only acknowledgement, and Gate 6 remain open.
 
 ## Current target:
 

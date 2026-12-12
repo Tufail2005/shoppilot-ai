@@ -320,6 +320,13 @@ async def create_ticket(
         lock=True,
     )
     if duplicate is not None:
+        if client_request_id is not None:
+            existing = await tickets_repository.get_creation_attempt(
+                cursor, customer_id=user_id, client_request_id=client_request_id
+            )
+            if existing is not None:
+                replay = _replay_creation(existing, fingerprint)
+                return replay | {"disposition": "replayed"} if confirmation else replay
         raise DuplicateOpenTicketError(duplicate)
 
     category, priority = categorize_and_prioritize_ticket(subject, description)

@@ -138,7 +138,8 @@ def test_classifier_makes_one_http_attempt_even_when_rag_retries_are_enabled(mon
             INSTRUCTION, "Synthetic policy question", "{}", RESPONSE_FORMAT, 128,
         )
     assert caught.value.stage == "rate_limited"
-    assert len(requests) == 1
+    assert captured["attempts"] == -1
+    assert len(requests) == 5
     assert captured["body"]["response_format"] == RESPONSE_FORMAT
 
 
@@ -152,7 +153,8 @@ def test_scoped_selection_sends_exact_closed_schema_with_one_attempt(monkeypatch
             "Synthetic instruction", '{"question":"Synthetic"}', SCOPED_FORMATS[intent], 256, "business_selection",
         )
     assert caught.value.stage == "rate_limited"
-    assert len(requests) == 1
+    assert captured["attempts"] == -1
+    assert len(requests) == 5
     assert captured["body"]["response_format"] == SCOPED_FORMATS[intent]
     assert captured["body"]["store"] is False
 

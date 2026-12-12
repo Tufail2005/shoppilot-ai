@@ -733,61 +733,65 @@ Existing `docs/roadmap.md` occupies **Phases 1–18C**. To avoid numbering confl
 
 ### Phase 29 (WS-10) — Measured Performance Optimization
 
-- [ ] **T-29.1 — Execute authorized live-Gemini stage-level latency and concurrency benchmark**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low (Blocked on live Gemini key authorization)
+- [x] **T-29.1 — Execute authorized live-Gemini stage-level latency and concurrency benchmark**
+  - **Priority:** P1 | **Status:** Complete (2026-12-11) | **Complexity:** Low
   - **Objective:** Measure real P50/P95 latency, provider-call counts, `TTF-SSE`, semaphore wait times, and timeout behavior across Categories 1–6 under concurrency `2–4` (`n >= 30` or authorized budget).
-  - **Findings:** `F-005`, Unverified Live-Provider Performance.
+  - **Findings:** `F-005`, Unverified Live-Provider Performance; also uncovered and fixed missing `plan_request` on `LazyGenerationProvider` (`app/services/rag.py`).
   - **Prerequisites:** `T-20.1`, `T-21.5`, `T-22.2`.
-  - **Expected Source Areas:** `services/api/tests/evals/`, `services/api/app/core/observability.py`.
-  - **Test & Acceptance Criteria:** Empirical P50/P95 and call-count report recorded separately from mocked baselines.
+  - **Expected Source Areas:** `services/api/tests/test_t29_1_live_benchmark.py`, `services/api/app/core/observability.py`.
+  - **Test & Acceptance Criteria:** Baseline (`43` physical calls: `10` embed, `23` planner, `10` gen) on disposable local Supabase: sequential `p50=1.823s`, `p95=17.011s`, `embed p50=0.645s` (`max=0.882s`), `rag_generation max=8.241s`; `conc=2` `wall=22.289s`, `p50=7.258s`, `p95=10.834s` (2/6 provider errors); `conc=4` tripped 8/8 `429` rate limits (`0.20–0.24s`).
 
-- [ ] **T-29.2 — Tune concurrency/timeout configuration if justified by live measurements**
-  - **Priority:** P2 | **Status:** Pending | **Complexity:** Low
+- [x] **T-29.2 — Tune concurrency/timeout configuration if justified by live measurements**
+  - **Priority:** P2 | **Status:** Complete (2026-12-11) | **Complexity:** Low
   - **Objective:** Adjust `gemini_generation_max_concurrency` or per-stage deadlines only if `T-29.1` demonstrates queuing bottlenecks or premature timeouts.
   - **Findings:** `F-005`.
   - **Prerequisites:** `T-29.1`.
-  - **Expected Source Areas:** `services/api/app/core/config.py`.
-  - **Test & Acceptance Criteria:** Improved P95 without breaching `SharedProviderBudget` or retry limits.
+  - **Expected Source Areas:** `services/api/app/core/config.py`, `services/api/tests/test_config_units.py`.
+  - **Test & Acceptance Criteria:** Kept `gemini_generation_max_concurrency=2` (conc=4 rate-limited 8/8); tuned `gemini_generation_timeout_seconds=20.0` (from `30.0`, >2.3x max observed `8.66s`), `rag_provider_concurrency_wait_seconds=4.0` (from `2.0`), and `gemini_retry_window_seconds=10.0` (from `7.5`), preserving `validate_provider_budget` (`58.0s < 60.0s`).
 
-- [ ] **T-29.3 — Implement bounded in-memory query-embedding and public-RAG retrieval caches (no Redis)**
-  - **Priority:** P2 | **Status:** Pending | **Complexity:** Low
+- [x] **T-29.3 — Implement bounded in-memory query-embedding and public-RAG retrieval caches (no Redis)**
+  - **Priority:** P2 | **Status:** Complete (2026-12-11) | **Complexity:** Low
   - **Objective:** If `T-29.1` confirms embedding/retrieval latency is material, add thread-safe in-memory LRU+TTL caches for `embed_query` (keyed by `(model, normalized_query)`) and `visibility='public'` RAG retrieval (keyed by `(kb_version, normalized_query)`), invalidated on admin document upload/visibility/delete.
   - **Findings:** `F-009`.
   - **Prerequisites:** `T-29.1`.
-  - **Expected Source Areas:** `services/api/app/services/embeddings.py`, `services/api/app/services/retrieval.py`, `services/api/app/services/documents.py`.
+  - **Expected Source Areas:** `services/api/app/core/ttl_cache.py`, `services/api/app/services/embeddings.py`, `services/api/app/services/retrieval.py`, `services/api/app/services/documents.py`.
   - **Security Requirements:** **Never** cache `internal` docs, customer orders, stock, tickets, refunds, or auth state; **never** introduce Redis.
-  - **Test & Acceptance Criteria:** Cache hit eliminates `embed_query` / vector SQL call; admin doc mutation immediately invalidates retrieval cache; internal docs never enter public cache.
+  - **Test & Acceptance Criteria:** Offline unit suites (`516 passed`), disposable PostgreSQL (`35 passed` across `test_admin_documents.py`, `test_phase_7_chat_integration.py`, `test_t29_caches_and_tuning.py`, `39/39` RLS), and post-opt live run (`36` physical calls; `embed` calls `10 -> 7`, `rag_request_seconds` min `2.816s -> 1.436s`, seq `p95` `17.011s -> 8.411s`, `conc=2` `wall` `22.289s -> 12.335s`).
+  - **Phase 29 Closeout Verification (2026-12-12, Checkpoint `76a1130`):** Consumed `51/55` remaining Phase 29 budget (`146/150` total Phase 29 physical calls; `4` unused). Fixed `MUT_confirm_ticket` HTTP `422` payload (`message="Confirm"`) -> `200` (`0.1655s`, `0` LLM calls); separated `ttf_sse_s` (`p50=0.0001s`), `first_meaningful_s` (`p50=0.0001s` in pre-fix run; updated `_parse_sse_stream` to measure from request start `t0` and record only actual meaningful content events `assistant_message`/non-empty `token`/`confirmation`/`receipt`, excluding initial SSE metadata, heartbeats, `done`, and `error`, while keeping HTTP success distinct from semantic answer success), and `e2e_stats_success` (`n=10`, `p50=1.3471s`, `p95=3.0346s` preliminary) from failure stats (`conc=2`: `2/6` succeeded, `4/6` failed `generation_unavailable`; `conc=4`: `0/8` succeeded, `5` `generation_unavailable` + `3` HTTP `429`). Confirmed `gemini_generation_max_concurrency=2` does not pace upstream RPM/RPS quota, so production concurrency readiness is **not** claimed under current quota. Fixed `rag_policy.py` `_WINDOW`/`_SUBJECT` return-time validation mismatch (`143/143` offline RAG/quality tests) while preserving all citation/evidence checks. Hardened `_QUERY_EMBEDDING_CACHE` (model, dimensions, prefix, normalized query) and `_PUBLIC_RAG_CACHE` (cross-process PostgreSQL fingerprint `get_public_kb_fingerprint`, visibility, `rag_max_cosine_distance`, model, dimensions, post-query re-verification), verified by `214/214` unit tests and `test_t29_caches_postgres.py`.
 
 ---
 
 ### Phase 30 (WS-11) — Complete Product Acceptance
 
-- [ ] **T-30.1 — Execute full backend offline, security, privilege, and concurrency regression suites**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-30.1 — Execute full backend offline, security, privilege, and concurrency regression suites**
+  - **Priority:** P0 | **Status:** Complete (2026-12-12) | **Complexity:** Medium
   - **Objective:** Run full `Invoke-Phase610Tests.ps1 -Mode Verify -Offline` (shared process) plus all transaction concurrency, idempotency, mutation recovery, and worker crash tests.
   - **Prerequisites:** Phases 19–29 complete.
   - **Test & Acceptance Criteria:** `0` failures, `0` skipped security tests, `0` DB/container/volume residue, all RLS/grant inventories pass.
+  - **Verification Evidence (2026-12-12):** Full shared-process `Invoke-Phase610Tests.ps1 -Mode Verify -Offline -PortOffset 2000` passed **`3066 passed, 0 failed, 51 skipped`** (`324.57s`, all 51 skips strictly opt-in live Gemini/HTTP/eval tests) plus core security/RLS slice **`613 passed, 0 failed`** (`118.53s`), `39/39` application tables with RLS, `8/8` ticket private tables with RLS, and clean container/volume teardown. Fixed real runtime `client_request_id` idempotency race under `DuplicateOpenTicketError` in `tickets.py`, enforced `_customer_authorized_action` in `ticket_graph.py` so AI classification/category/assignment alone cannot trigger worker `cancel_order`/`initiate_return`, and updated stale pre-Phase-26/28 expectations in `test_metrics_registry_units.py` (42 series), `tests/evals/agent_chat.py`, `test_t22_2_postgres.py`, `test_api_authorization_jwt.py`, `test_phase_11_tools.py` (9 tools), `test_prompt_separation_units.py`, `test_provider_sdk_retries_units.py`, `test_t21_5_planner_evaluation.py`, `test_phase_6_13_account_lifecycle.py`, `test_phase_7_chat_sse_network.py`, `test_phase_9_memory.py`, `test_phase14_admission.py`, `test_phase_11_postgres.py`, `test_admin_workspaces.py`, and `test_shared_lifecycle_guard.py`. Also `-Mode Fresh` (`50/50` migrations, `39/39` RLS) and `-Mode Phase23Upgrade` (`34-to-50` populated upgrade, `39/39` RLS, `0` fabricated settlements) passed.
 
-- [ ] **T-30.2 — Execute full frontend unit, build, and Playwright browser E2E suites (host & Docker)**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Medium
+- [x] **T-30.2 — Execute full frontend unit, build, and Playwright browser E2E suites (host & Docker)**
+  - **Priority:** P0 | **Status:** Complete (2026-12-12) | **Complexity:** Medium
   - **Objective:** Run `npm test`, `tsc --noEmit`, `eslint`, `next build`, and full Playwright E2E covering all 13 customer journeys and admin workspaces on host and Docker.
   - **Prerequisites:** `T-30.1`.
   - **Test & Acceptance Criteria:** 100% pass across all 13 customer journeys in Chromium.
+  - **Verification Evidence (2026-12-12):** `apps/web` `npm test` (`18/18` files, `138/138` Vitest), `npx tsc --noEmit`, `npm run lint` (`0` errors, `1` warning), and `npm run build` (`20/20` routes) passed. Host Playwright (`Invoke-Phase610Tests.ps1 -Mode Browser -Offline -PortOffset 2000`: `40 passed, 13 expected skips, 0 failed` + `commerce.spec.ts:32` + `phase13.spec.ts:39,52`) and Docker Playwright (`-Mode Browser -DockerWeb -Offline -PortOffset 2000`: `4/4` `admin-overview.spec.ts`, `7/7` `admin-workspaces.spec.ts`, `1/1` `phase18a.spec.ts`, all customer/AI/payment/return specs, `39/39` RLS, clean teardown) passed.
 
 - [ ] **T-30.3 — Execute authorized live-Gemini evaluation and NL paraphrase acceptance**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low (Requires live Gemini key authorization)
+  - **Priority:** P0 | **Status:** Pending (Blocked on Explicit Live-Eval Authorization) | **Complexity:** Low (Requires live Gemini key authorization)
   - **Objective:** Run `AgentEvalLive` and `RagEvalLive` plus live-provider paraphrase/multi-turn/ticket-worker checks.
   - **Prerequisites:** `T-29.1`, `T-30.1`.
   - **Test & Acceptance Criteria:** Live routing `>= 95%`, business read P95 `< 4s` (<= 1 LLM call), RAG P95 `< 8s`, `0` security gate violations.
+  - **Status Note (2026-12-12):** Blocked awaiting explicit owner authorization for a separate `<= 150`-call live evaluation budget (`PHASE15_LIVE=1`, `PHASE15_QUOTA_CONFIRMED=1`, `PHASE15_EVAL_GEMINI_KEY`). Unused Phase 29 calls (`4/150`) are not transferred to Phase 30.
 
 - [ ] **T-30.4 — Execute complete manual customer and administrator acceptance journeys**
-  - **Priority:** P0 | **Status:** Pending | **Complexity:** Low
+  - **Priority:** P0 | **Status:** In Progress (Automated E2E Verified; Manual Owner Sign-Off Pending) | **Complexity:** Low
   - **Objective:** Perform manual acceptance across Journeys 1–13 and Phase 10–14/18B pending manual sign-offs, recording operator, date, and observed outcomes.
   - **Prerequisites:** `T-30.2`.
   - **Test & Acceptance Criteria:** All 13 journeys manually verified with DB-backed business outcomes.
 
-- [ ] **T-30.5 — Update `docs/architecture.md`, `docs/roadmap.md`, and READMEs for final release sign-off**
-  - **Priority:** P1 | **Status:** Pending | **Complexity:** Low
+- [x] **T-30.5 — Update `docs/architecture.md`, `docs/roadmap.md`, and READMEs for final release sign-off**
+  - **Priority:** P1 | **Status:** Complete (2026-12-12 — Gate 6 Remains Open Pending T-30.3 & T-30.4 Owner Sign-Off) | **Complexity:** Low
   - **Objective:** Consolidate final architecture invariants, verified acceptance evidence, and accepted limitations into `docs/architecture.md`, `docs/roadmap.md`, and application READMEs.
   - **Prerequisites:** `T-30.1`–`T-30.4`.
   - **Test & Acceptance Criteria:** Documentation accurately reflects verified state; Gate 6 signed off.
@@ -862,7 +866,7 @@ The longest sequential dependency chain to a complete, demonstrable AI customer 
 | **Gate 3 — Financial Workflows** | Phase 25 | Cancellation (`pending`/`confirmed`) & return (`delivered`) eligibility enforced; currency-consistent `auto_approval_limit` (`PD-04` approved: `USD 50.00` inclusive for historical USD refunds; `INR 500.00` inclusive for future INR refunds; higher amounts require human approval) auto-approves vs escalates; settlement verifiable; `0` duplicate refunds; cumulative refunds `<=` paid amount; return restock requires admin disposition. **Status (2026-12-11): Closed (Passed)** — Phase 25 (`T-25.1`–`T-25.5`, `45` migrations, `39/39` RLS, `69/69` offline unit, `276/276` shared-process Postgres across 20 modules, `Fresh` & `34-to-45` populated upgrade, `133/133` Vitest, `tsc`/`lint`/`build`, and `38` host Playwright + `3` browser journeys) passed; paid-cancellation approval-only safeguard documented for owner acknowledgement; `POST /admin/refunds/reconcile` provides bounded manual recovery for interrupted direct-commerce settlements (automatic background settlement sweep & ticket-worker settlement remain scoped to `T-27.4`/`T-27.5`). |
 | **Gate 4 — AI Business Actions** | Phase 26 | AI order creation (handoff to UI payment), cancellation, return initiation, ticket creation, and payment/refund status reads work; `pending_confirmations` (10-min TTL) cannot be replayed; unsupported actions blocked; outcomes match DB receipts. **Status (2026-12-11): Closed (Passed, Controlled-Provider Criteria)** — All seven Phase 26 tasks (`T-26.1`–`T-26.7`) complete; `264/264` offline unit + `41/41` `test_phase_6_12_units.py`, `225/225` shared-process PostgreSQL (`48` migrations, `39/39` RLS), `137/137` Vitest + `tsc`/`lint`/`build`, and `40` host Playwright + `3` browser journeys passed; Journey 10, Journey 11, inline confirmation cards, duplicate ticket prevention, and AI payment prohibition (`PD-06`) verified; live-Gemini semantic accuracy remains deferred to `T-29.1`/`T-30.3`. |
 | **Gate 5 — Autonomous Support** | Phase 27 | `TicketWorker` claims jobs, prevents duplicate tickets, executes eligible cancel/refund via shared services in `INR` (per approved `PD-04`: `<= ₹500.00` INR / `<= $50.00` USD inclusive), escalates above `auto_approval_limit`, resumes after admin approval, recovers from simulated crash, and resolves only with DB evidence. **Status (2026-12-11): Closed (Passed, Controlled-Provider Criteria)** — `T-27.1`–`T-27.5` complete (`50` migrations, `39/39` RLS, `265/265` offline unit, `151/151` shared-process Postgres, `Fresh` & `Phase23Upgrade`, `137/137` Vitest + `tsc`/`lint`/`build`, and `43` browser tests passed); live-Gemini ticket classification remains deferred to `T-29.1`/`T-30.3`. |
-| **Gate 6 — Final Product Acceptance** | Phases 28–30 | All 13 customer journeys pass E2E (backend + Playwright); `0` security/RLS/privilege failures; live Gemini P95/call-count targets measured under authorized run; `F-008` investigated; accepted limitations documented. |
+| **Gate 6 — Final Product Acceptance** | Phases 28–30 | All 13 customer journeys pass E2E (backend + Playwright); `0` security/RLS/privilege failures; live Gemini P95/call-count targets measured under authorized run; `F-008` investigated; accepted limitations documented. **Status (2026-12-12): Open** — `T-30.1` (`3066 passed, 0 failed, 51 skipped` in `-Mode Verify -Offline`), `T-30.2` (host + Docker Playwright), and `T-30.5` docs are complete; `T-30.3` (`AgentEvalLive`/`RagEvalLive`) awaits explicit owner budget authorization; `T-30.4` manual owner sign-offs and paid-cancellation approval-only policy acknowledgement remain pending. |
 
 ---
 

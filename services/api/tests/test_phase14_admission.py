@@ -32,6 +32,7 @@ def _rate(dsn, operation, actor):
 def test_limits_shared_by_independent_connections_and_isolate_identity_and_class(queue_db):
     admin, _ = queue_db
     actor = TEST_USERS["customer"]
+    admin.execute("delete from shoppilot_guardrail.request_windows where actor=%s", (actor,))
     admin.execute("update shoppilot_guardrail.request_policy set request_limit=2 where operation='chat_attempt'")
     try:
         with ThreadPoolExecutor(max_workers=8) as executor:
@@ -100,7 +101,7 @@ def test_queue_capacity_and_committed_replay_have_no_partial_mutation(queue_db, 
     admin, _ = queue_db
     admin.execute("update shoppilot_guardrail.queue_policy set global_limit=1,customer_limit=1")
     payload = {"subject": "Phase 14 capacity", "client_request_id": str(uuid4())}
-    blocked = payload | {"client_request_id": str(uuid4())}
+    blocked = {"subject": "Unrelated capacity overflow probe", "client_request_id": str(uuid4())}
     ticket = None
     try:
         accepted = customer_client.post("/tickets", json=payload)
@@ -130,9 +131,11 @@ def test_concurrent_ticket_creations_share_customer_capacity(queue_db, customer_
     admin.execute("update shoppilot_guardrail.queue_policy set global_limit=4,customer_limit=1")
     ticket = None
     try:
+        subjects = ("Shipping delay inquiry", "Damaged packaging report")
+
         def create(index):
             return customer_client.post("/tickets", json={
-                "subject": f"Phase 14 concurrent capacity {index}", "client_request_id": str(uuid4()),
+                "subject": subjects[index], "client_request_id": str(uuid4()),
             })
 
         with ThreadPoolExecutor(max_workers=2) as executor:
