@@ -24,7 +24,9 @@ _REFERENCE = re.compile(
     r"(?:what|when|where|why)\s+(?:is|are|does|did)\s+(?:it|that|they|those)\b|"
     r"(?:(?:and\s+)?(?:what|wat|how)\s+(?:if|about)\s+|is\s+(?:that|it)\s+(?:still\s+)?(?:possible|ok|okay|allowed|fine|too\s+late)\s+|if\s+|after\s+)?"
     r"(?:(?:it(?:'s|s|\s+has|\s+is)?\s+(?:been\s+)?)|(?:there\s+(?:has|have)\s+been\s+))?"
-    r"(?:(?:more\s+th[ae]n|over|above|past|beyond|greater\s+th[ae]n|less\s+th[ae]n|under|below|within|after)\s+)?[0-9]{1,4}\s*(?:calendar\s+|business\s+|working\s+)?days?\b)",
+    r"(?:(?:more\s+th[ae]n|over|above|past|beyond|greater\s+th[ae]n|less\s+th[ae]n|under|below|within|after)\s+)?[0-9]{1,4}\s*(?:calendar\s+|business\s+|working\s+)?days?\b)"
+    r"|\b(?:under|in|about|for|from|of)\s+(?:that|this|the\s+same)\s+(?:policy|rule|warranty|product|item|guide|document)\b"
+    r"|\b(?:beyond|past|after|before|within)\s+(?:that|this|it)\b",
     re.IGNORECASE,
 )
 _GENERIC = re.compile(
