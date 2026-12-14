@@ -31,6 +31,9 @@ from app.services.ticket_graph import Investigation, LostClaim, compile_graph
 
 logger = logging.getLogger("shoppilot.ticket_worker")
 
+METRICS_CHECK_INTERVAL_SECONDS = 60.0
+DEFAULT_METRICS_HEARTBEAT_SECONDS = 300.0
+
 
 class WorkerQuota:
     def __init__(self, daily_limit):
@@ -57,14 +60,29 @@ class WorkerQuota:
 
 
 class TicketWorker:
-    def __init__(self, database, generation, embedding, quota=None, health_path=None):
+    def __init__(
+        self,
+        database,
+        generation,
+        embedding,
+        quota=None,
+        health_path=None,
+        metrics_heartbeat_seconds: float | None = DEFAULT_METRICS_HEARTBEAT_SECONDS,
+    ):
         self.database = database
         self.generation = generation
         self.embedding = embedding
         self.quota = quota
         self.health_path = health_path
+        self.metrics_heartbeat_seconds = (
+            metrics_heartbeat_seconds
+            if metrics_heartbeat_seconds is not None and metrics_heartbeat_seconds > 0
+            else None
+        )
         self.counts = Counter()
         self.max_queue_milliseconds = 0
+        self._last_logged_counts: dict[str, int] = {}
+        self._last_logged_max_queue_ms = 0
         self.instance_id = uuid4()
         self.graph = compile_graph()
         self.limiters = ProviderLimiters(
@@ -208,9 +226,42 @@ class TicketWorker:
             await asyncio.gather(renewal, return_exceptions=True)
         return True
 
+    def _maybe_log_metrics(
+        self,
+        now: float,
+        next_snapshot: float,
+        next_heartbeat: float | None,
+    ) -> tuple[float, float | None]:
+        if now < next_snapshot:
+            return next_snapshot, next_heartbeat
+        current_counts = dict(self.counts)
+        current_max_queue_ms = self.max_queue_milliseconds
+        changed = (
+            current_counts != self._last_logged_counts
+            or current_max_queue_ms != self._last_logged_max_queue_ms
+        )
+        heartbeat_due = next_heartbeat is not None and now >= next_heartbeat
+        if changed or heartbeat_due:
+            logger.info(
+                "Ticket worker process metrics: counts=%s max_queue_ms=%d",
+                current_counts,
+                current_max_queue_ms,
+            )
+            self._last_logged_counts = current_counts
+            self._last_logged_max_queue_ms = current_max_queue_ms
+            if self.metrics_heartbeat_seconds is not None:
+                next_heartbeat = now + self.metrics_heartbeat_seconds
+        return now + METRICS_CHECK_INTERVAL_SECONDS, next_heartbeat
+
     async def serve(self, stop):
         next_sweep = 0.0
-        next_snapshot = asyncio.get_running_loop().time()+60
+        start = asyncio.get_running_loop().time()
+        next_snapshot = start + METRICS_CHECK_INTERVAL_SECONDS
+        next_heartbeat = (
+            start + self.metrics_heartbeat_seconds
+            if self.metrics_heartbeat_seconds is not None
+            else None
+        )
         delay = 1.0
         try:
             while not stop.is_set():
@@ -226,10 +277,9 @@ class TicketWorker:
                         next_sweep = now+5
                         if self.health_path is not None:
                             self.health_path.touch()
-                    if now >= next_snapshot:
-                        logger.info("Ticket worker process metrics: counts=%s max_queue_ms=%d",
-                                    dict(self.counts),self.max_queue_milliseconds)
-                        next_snapshot = now+60
+                    next_snapshot, next_heartbeat = self._maybe_log_metrics(
+                        now, next_snapshot, next_heartbeat,
+                    )
                     if not stop.is_set() and (self.quota is None or self.quota.permits()) and await self.once():
                         continue
                     delay = 1.0+random.random()/4
