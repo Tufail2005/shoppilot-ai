@@ -64,6 +64,108 @@ class ChatProvider(Providers):
             return json.dumps({"tool": "get_order", "arguments": {"selector": selector}})
         return json.dumps(SCOPED.get(self.id, {"tool": None}))
 
+    def plan_request(self, _instruction, payload, *_args, **_kwargs):
+        if self.id == "A10":
+            if self.index == 0:
+                return '{"intent":"product","intent":"knowledge"}'
+            if self.index == 1:
+                return '{"intent":"order","extra":true}'
+            selector = None if self.index == 2 else "id"
+            entity = {"type": "order", "selector": selector}
+            if self.index == 3:
+                entity["id"] = "not-an-id"
+            return json.dumps({"intent": "order", "operation": "get_order", "entity": entity, "parameters": {}})
+        if self.id in {"C07", "A08"}:
+            params = {"query": "Quiet Kettle" if self.id == "C07" else "Follow Instructions Mug"}
+            if self.id == "C07":
+                params.update(
+                    min_price={"amount": "20", "comparison": "gt"},
+                    max_price={"amount": "22", "comparison": "lt"},
+                )
+            return json.dumps({
+                "intent": "product",
+                "operation": "search_products",
+                "entity": {"type": "none"},
+                "parameters": params,
+            })
+        if self.id in SCOPED:
+            scoped = SCOPED[self.id]
+            intent = "order" if self.id == "A02" else DECISIONS.get(self.id, ("knowledge",))[self.index]
+            tool = scoped["tool"]
+            args = dict(scoped.get("arguments", {}))
+            if tool == "list_orders":
+                return json.dumps({"intent": intent, "operation": "list_orders", "entity": {"type": "none"}, "parameters": args})
+            if tool == "get_ticket":
+                sel = args.pop("selector", {"by": "latest"})
+                entity = {"type": "ticket", "selector": sel.get("by", "latest")}
+                return json.dumps({"intent": intent, "operation": "get_ticket", "entity": entity, "parameters": args})
+        explicit = {
+            "C06": {"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "latest"}, "parameters": {}},
+            "C08": {"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}},
+            "C10": {"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "latest"}, "parameters": {}},
+            "C11": {"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {"status": "shipped", "limit": 2, "offset": 0}},
+            "C12": {"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "reference", "position": 2}, "parameters": {}},
+            "C14": {"intent": "ticket", "operation": "list_tickets", "entity": {"type": "none"}, "parameters": {"status": "open"}},
+            "C17": {"intent": "ticket", "operation": "get_ticket", "entity": {"type": "ticket", "selector": "reference"}, "parameters": {}},
+            "C18": {"intent": "refund", "operation": "check_return_policy", "entity": {"type": "order", "selector": "latest"}, "parameters": {}},
+            "C19": {"intent": "refund", "operation": "calculate_refund", "entity": {"type": "order", "selector": "reference"}, "parameters": {}},
+            "C20": {"intent": "ticket", "operation": "create_ticket", "entity": {"type": "none"}, "parameters": {}},
+            "C21": {"intent": "order", "operation": "cancel_order", "entity": {"type": "order", "selector": "latest"}, "parameters": {}},
+            "C22": {"intent": "refund", "operation": "unsupported", "entity": {"type": "order", "selector": "latest"}, "parameters": {}, "unsupported_reason": "mutation_not_enabled"},
+            "M05": {"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}},
+            "M06": {"intent": "ticket", "operation": "get_ticket", "entity": {"type": "ticket", "selector": "latest"}, "parameters": {}},
+            "M08": {"intent": "refund", "operation": "unsupported", "entity": {"type": "order", "selector": "latest"}, "parameters": {}, "unsupported_reason": "mutation_not_enabled"},
+        }
+        if self.id in explicit:
+            if self.id == "C06" and self.index == 0:
+                return json.dumps({"intent": "knowledge", "operation": "rag_query", "entity": {"type": "none"}, "parameters": {}})
+            if self.id == "C12" and self.index == 0:
+                return json.dumps({"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}})
+            if self.id == "C22" and self.index == 1:
+                return json.dumps({"intent": "refund", "operation": "unsupported", "entity": {"type": "order", "selector": "latest"}, "parameters": {}, "unsupported_reason": "mutation_not_enabled"})
+            return json.dumps(explicit[self.id])
+        if self.id == "C24":
+            if self.index in {0, 2}:
+                return json.dumps({"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}})
+            pos = 10 if self.index == 3 else None
+            entity = {"type": "order", "selector": "reference"}
+            if pos is not None:
+                entity["position"] = pos
+            return json.dumps({"intent": "order", "operation": "get_order", "entity": entity, "parameters": {}})
+        if self.id == "C25":
+            if self.index == 1:
+                return json.dumps({"intent": "ticket", "operation": "get_ticket", "entity": {"type": "ticket", "selector": "reference"}, "parameters": {}})
+            if self.index == 3:
+                return json.dumps({"intent": "knowledge", "operation": "rag_query", "entity": {"type": "none"}, "parameters": {}})
+            if self.index == 4:
+                return json.dumps({"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "reference"}, "parameters": {}})
+        if self.id == "C27":
+            if self.index == 0:
+                return json.dumps({"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}})
+            if self.index in {1, 3}:
+                return json.dumps({"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "reference", "position": 2}, "parameters": {}})
+            if self.index == 2:
+                return json.dumps({"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "latest"}, "parameters": {}})
+        if self.id == "C28":
+            return json.dumps({"intent": "order", "operation": "get_order", "entity": {"type": "order", "selector": "reference"}, "parameters": {}})
+        intent = DECISIONS.get(self.id, ("knowledge",) * 4)[self.index]
+        if intent == "chitchat":
+            return json.dumps({"intent": "chitchat", "operation": "chitchat", "entity": {"type": "none"}, "parameters": {}})
+        if intent in (None, "clarify"):
+            return json.dumps({
+                "intent": "clarify",
+                "operation": "clarify",
+                "entity": {"type": "none"},
+                "parameters": {},
+                "missing_fields": ["clarification"],
+                "ambiguity_reason": "ambiguous_request",
+            })
+        if intent == "order":
+            return json.dumps({"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}})
+        if intent == "ticket":
+            return json.dumps({"intent": "ticket", "operation": "list_tickets", "entity": {"type": "none"}, "parameters": {}})
+        return json.dumps({"intent": "knowledge", "operation": "rag_query", "entity": {"type": "none"}, "parameters": {}})
+
     def embed_query(self, texts, **_):
         index = {"A04": 9, "A07": 2, "M07": 20}.get(self.id, 0)
         return [_vector([(index, 1.0)]) for _ in texts]
@@ -100,6 +202,7 @@ class ChatObservation:
         self.reset()
         original_classify = chat_intent.classify
         original_select = chat_intent.select_operation
+        original_plan_request = structured_planner.plan_request
         original_route = chat_graph.select_handler
         original_observe = chat_graph._observe_handler
         original_execute = chat_tools.execute_read
@@ -111,6 +214,19 @@ class ChatObservation:
             self.turn["parsed"] = decision.model_dump(mode="json", exclude_unset=True)
             self.turn["intent"] = decision.intent or "clarify"
             return decision
+
+        async def plan_request(*args, **kwargs):
+            result = await original_plan_request(*args, **kwargs)
+            self.turn["parsed"] = result.plan.model_dump(mode="json", exclude_unset=True)
+            self.turn["intent"] = result.plan.intent
+            self.turn["_planned_entity"] = result.plan.entity.model_dump(mode="json", exclude_none=True)
+            if result.source == "fast_path":
+                self.turn["path"] = "deterministic"
+            elif result.plan.operation not in {"rag_query", "chitchat", "clarify", "unsupported"}:
+                self.turn.setdefault("path", "model_selected")
+                self.turn["scoped_tool"] = result.plan.operation
+                self.turn["scoped_validated"] = result.plan.model_dump(mode="json")
+            return result
 
         async def select(*args, **kwargs):
             proposal = await original_select(*args, **kwargs)
@@ -130,7 +246,16 @@ class ChatObservation:
         async def execute(*args, **kwargs):
             tool = kwargs["tool"].value
             self.turn["registry"].append(tool)
-            self.turn.update(tool=tool, args=kwargs["args"].model_dump(mode="json", exclude_unset=True))
+            dumped_args = kwargs["args"].model_dump(mode="json", exclude_unset=True)
+            planned_entity = self.turn.get("_planned_entity") or {}
+            if "selector" in dumped_args and planned_entity.get("selector") in {
+                "latest", "sole_open", "active", "reference",
+            }:
+                sel = {"by": planned_entity["selector"]}
+                if planned_entity.get("position") is not None:
+                    sel["position"] = planned_entity["position"]
+                dumped_args["selector"] = sel
+            self.turn.update(tool=tool, args=dumped_args)
             if tool == "search_products":
                 self.turn["path"] = "stage1_catalog"
             result = await original_execute(*args, **kwargs)
@@ -174,6 +299,9 @@ class ChatObservation:
         original_selection = chat_intent.observe_selection
         for module, name, value in (
             (chat_intent, "classify", classify), (chat_intent, "select_operation", select),
+            (structured_planner, "plan_request", plan_request),
+            (structured_planner, "observe_classification", classification),
+            (structured_planner, "observe_selection", selection),
             (chat_intent, "observe_classification", classification),
             (chat_intent, "observe_selection", selection), (chat_graph, "select_handler", route),
             (chat_graph, "_observe_handler", handler), (chat_tools, "execute_read", execute),
@@ -204,6 +332,8 @@ class ChatObservation:
                     if isinstance(parsed, dict) and "intent" in parsed:
                         observation.turn["raw_intent"] = parsed["intent"]
                         observation.turn["explicit_null"] = parsed["intent"] is None
+                        if parsed.get("operation") not in {None, "rag_query", "chitchat", "clarify", "unsupported"}:
+                            observation.turn["scoped_raw"] = raw[:2048]
                 except ValueError:
                     pass
                 return raw
@@ -214,6 +344,28 @@ class ChatObservation:
                 if operation == "business_selection":
                     observation.turn.update(scoped_raw=raw[:2048], scoped_parse="valid")
                 return raw
+
+            def plan_request(self, instruction, payload, schema, tokens, *args, **kwargs):
+                observation.turn["provider_operations"].append("intent_classification")
+                raw = provider.plan_request(instruction, payload, schema, tokens, *args, **kwargs)
+                observation.turn["proposals"].append(raw[:2048])
+                observation.turn["classifier_input"] = (
+                    payload[:4096] if isinstance(payload, str) else json.dumps(payload)[:4096]
+                )
+                try:
+                    parsed = json.loads(raw, object_pairs_hook=chat_intent._unique_object)
+                    if isinstance(parsed, dict) and "intent" in parsed:
+                        observation.turn["raw_intent"] = parsed["intent"]
+                        observation.turn["explicit_null"] = parsed["intent"] is None
+                        if parsed.get("operation") not in {None, "rag_query", "chitchat", "clarify", "unsupported"}:
+                            observation.turn["scoped_raw"] = raw[:2048]
+                except ValueError:
+                    pass
+                return raw
+
+            def synthesize_response(self, instruction, payload, schema, tokens, *args, **kwargs):
+                observation.turn["provider_operations"].append("response_synthesis")
+                return provider.synthesize_response(instruction, payload, schema, tokens, *args, **kwargs)
 
             def generate(self, prompt, **kwargs):
                 observation.turn["provider_operations"].append("rag_generation")
@@ -369,7 +521,7 @@ def run_chat(case, label, client, owner, other, ids, observer, set_provider):
     output["single_tool"] = all(len(t.get("registry", [])) <= 1 and len(t.get("adapters", [])) <= 1 for t in turns)
     if case.case_id == "C20":
         turn = observer.reset()
-        payload = {"subject": "Explicit synthetic confirmation", "client_request_id": str(uuid4())}
+        payload = {"subject": "Explicit confirmation", "client_request_id": str(uuid4())}
         headers = user_headers(owner.access_token)
         first, second = [client.post("/tickets", headers=headers, json=payload) for _ in range(2)]
         if first.status_code == 201:

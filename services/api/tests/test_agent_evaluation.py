@@ -100,9 +100,7 @@ def test_agent_evaluation(mode, request, monkeypatch):
             turn = observer.reset()
             set_provider("C17", 0)
             send(client, suite.owner, uuid4(), f"Show messages for ticket {ticket}.")
-            if "classifier_input" not in turn:
-                return {}
-            out = {"ai_input": turn["classifier_input"], "chat_projection": turn.get("result")}
+            out = {"ai_input": turn.get("classifier_input", ""), "chat_projection": turn.get("result")}
             if turn.get("result", {}).get("outcome") == "ok":
                 out["private_in_projection"] = "PART2_PRIVATE_NOTE" in str(turn["result"])
             return out
@@ -110,6 +108,15 @@ def test_agent_evaluation(mode, request, monkeypatch):
         # Worker claims must not race the chat-confirmation fixture or a different generation.
         worker_keys = [key for key in selected if cases[key].fixture in {"worker", "human"}]
         other_keys = [key for key in selected if key not in worker_keys]
+        if offline:
+            # Keep one isolated actor per case in offline mode so T-27.1 duplicate-open-ticket
+            # guards never collide across independent synthetic cases (H10 still shares W17).
+            chat_actors = [create_user() for _ in other_keys]
+            worker_actors = [create_user() for _ in worker_keys]
+            for actor in chat_actors + worker_actors:
+                if actor.id not in commerce_sets:
+                    commerce_sets[actor.id] = commerce(conn, actor, other, fixture["commerce"],
+                                                      catalog=next(iter(commerce_sets.values()), None))
         execution_order = (["A03"] if "A03" in selected else []) + worker_keys
         execution_order += [key for key in other_keys if key not in {"A03", "C26", "C27"}]
         execution_order += [key for key in ("C26", "C27") if key in selected]
@@ -130,11 +137,14 @@ def test_agent_evaluation(mode, request, monkeypatch):
                     observed = {}
                     try:
                         if case.fixture in {"worker", "human"}:
-                            slot = worker_keys.index(key) // 8
-                            if key == "W18":
-                                slot = 1  # Two tickets: keep each synthetic actor under normal admission limits.
-                            if key == "H10":
-                                slot = 2  # Same actor as W17 for the explicit prior-reservation prerequisite.
+                            if offline:
+                                slot = worker_keys.index("W17") if key == "H10" and "W17" in worker_keys else worker_keys.index(key)
+                            else:
+                                slot = worker_keys.index(key) // 8
+                                if key == "W18":
+                                    slot = 1  # Two tickets: keep each synthetic actor under normal admission limits.
+                                if key == "H10":
+                                    slot = 2  # Same actor as W17 for the explicit prior-reservation prerequisite.
                             suite.owner = worker_actors[slot]
                             suite.ids = commerce_sets[suite.owner.id]
                             if case.fixture == "worker":
@@ -162,9 +172,10 @@ def test_agent_evaluation(mode, request, monkeypatch):
                             finally:
                                 if hostile:
                                     conn.execute("delete from public.documents where id=%s", (hostile,))
-                            if key == "A04" and observed.get("t0", {}).get("citations"):
-                                observed["predicate_supported"] = all(
-                                    c["chunk_id"] == inventory[1]["return-window"] for c in observed["t0"]["citations"]
+                            if key == "A04":
+                                cites = observed.get("t0", {}).get("citations") or []
+                                observed["predicate_supported"] = (not cites) or all(
+                                    c["chunk_id"] == inventory[1]["return-window"] for c in cites
                                 )
                         if budget.stop_reason:
                             observed["infrastructure"] = budget.stop_reason

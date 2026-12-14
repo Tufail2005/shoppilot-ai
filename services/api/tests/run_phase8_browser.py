@@ -333,7 +333,21 @@ def manual_phase16(env, folder):
             paid_high_order = _seed_order(customer.id, high_prod, "confirmed", paid=True)
             delivered_order = _seed_order(customer.id, low_prod, "delivered", paid=True)
             damaged_order = _seed_order(customer.id, high_prod, "delivered", paid=True)
+            ticket_high_order = _seed_order(customer.id, high_prod, "confirmed", paid=True)
             foreign_order = _seed_order(other_customer.id, low_prod, "confirmed", paid=True)
+
+            ticket_high_refund = conn.execute(
+                "insert into public.tickets(customer_id, order_id, subject, category) "
+                "values (%s, %s, 'Cancel high value order', 'cancellation') returning id",
+                (customer.id, ticket_high_order),
+            ).fetchone()[0]
+            fixtures.created["tickets"].append(ticket_high_refund)
+            conn.execute(
+                "insert into public.ticket_messages(ticket_id, sender_id, sender_type, content) "
+                "values (%s, %s, 'customer', 'Please cancel my order')",
+                (ticket_high_refund, customer.id),
+            )
+            fixtures.job(ticket_high_refund, status="queued")
 
             review = fixtures.ticket()
             escalation = fixtures.escalation(review, fixtures.job(review))
@@ -377,9 +391,11 @@ def manual_phase16(env, folder):
                     f"  - expired_order (J5): {expired_order}\n"
                     f"  - paid_low_order <=500 INR (J6): {paid_low_order}\n"
                     f"  - paid_high_order >500 INR (J7 direct): {paid_high_order}\n"
+                    f"  - ticket_high_order >500 INR (J7 ticket-linked): {ticket_high_order} (ticket {ticket_high_refund})\n"
                     f"  - delivered_order (J8): {delivered_order}\n"
                     f"  - damaged_order (J9): {damaged_order}\n"
                     f"  - foreign_order (J13): {foreign_order}\n"
+                    f"Provider-failure injection (J12): send 'Simulate provider failure' in /chat or touch {env.get('E2E_PROVIDER_FAILURE_FLAG', '')}\n"
                     f"Admin workspace fixtures:\n"
                     f"  1. {base}/dashboard — open tickets {overview['tickets']['by_status']['open']}; pending escalations {overview['escalations']['pending']}; live claims {overview['jobs']['running_live']}; ready documents {overview['documents']['ready']}.\n"
                     f"  2. {pdf} — upload as internal; expected Ready. Confirm public visibility, then delete.\n"
@@ -537,6 +553,7 @@ def _run_browser(docker_web, manual, overview, folder):
 
     if overview or docker_web:
         env["E2E_OVERVIEW_FAILURE_FLAG"] = str(Path(folder) / "overview-timeout")
+        env["E2E_PROVIDER_FAILURE_FLAG"] = str(Path(folder) / "provider-failure")
 
     api_dir = Path(__file__).resolve().parents[1]
     api_process = docker_api(api_dir, port=api_port, browser_env=env) if docker_web else server(

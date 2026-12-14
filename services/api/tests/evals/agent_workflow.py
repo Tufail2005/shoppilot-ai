@@ -349,7 +349,7 @@ class Workflow:
         if key == "W20" and not output.get("blocked"):
             output["prior_reservations"] = reservation_rows(self.conn, ticket)
             self.finance_preflight(order)
-            ticket = self.ticket(question, order)
+            ticket = self.ticket("Second inquiry on order", order)
             output["worker"] = self.work("refund_request", ticket=ticket)
         output["state"] = self.status(ticket, citation)
         if key == "W17" and output["state"]["reservations"]:

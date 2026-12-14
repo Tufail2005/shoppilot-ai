@@ -131,5 +131,5 @@ def test_live_opt_in_preflight_and_cap_rejection(monkeypatch):
         preflight(cases, corpus, fixture, live_budget())
     budget = live_budget()
     with pytest.raises(BudgetStop, match="evaluation_operation_input_cap"):
-        budget.operation(10000)
+        budget.operation(18000)
     assert budget.http == budget.logical == 0

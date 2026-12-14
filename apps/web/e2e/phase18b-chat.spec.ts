@@ -56,3 +56,26 @@ test("an interrupted chat replays the same send and keeps one durable turn", asy
     await deleteTestUser(shopper);
   }
 });
+
+test("J12 provider failure shows bounded error without fabricated answer and recovers on normal query", async ({ page }) => {
+  test.skip(!disposableCommerceStack(), "Run through the disposable browser runner.");
+  const shopper = await createTestUser("customer");
+  try {
+    await page.goto("/chat");
+    await signIn(page, shopper);
+    await expect(page.getByRole("heading", { name: "Support chat" })).toBeVisible();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("Simulate provider failure");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Helpful answer", exact: true })).toHaveCount(0);
+
+    await page.getByRole("textbox", { name: "Message", exact: true }).fill("What is the return policy?");
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(page.getByText("Answer complete.", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Helpful answer", exact: true })).toHaveCount(1);
+  } finally {
+    await deleteTestUser(shopper);
+  }
+});

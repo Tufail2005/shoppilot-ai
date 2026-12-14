@@ -249,6 +249,25 @@ class ControlledProvider:
     def classify_intent(self, *_args, **_kwargs):
         return '{"intent":"clarify"}' if self.clarify else '{"intent":"knowledge"}'
 
+    def plan_request(self, *_args, **_kwargs):
+        if self.clarify:
+            return json.dumps({
+                "intent": "clarify",
+                "operation": "clarify",
+                "entity": {"type": "none"},
+                "requested_fields": [],
+                "parameters": {},
+                "missing_fields": ["clarification"],
+                "ambiguity_reason": "ambiguous_request",
+            })
+        return json.dumps({
+            "intent": "knowledge",
+            "operation": "rag_query",
+            "entity": {"type": "none"},
+            "requested_fields": [],
+            "parameters": {},
+        })
+
     def generate_memory(self, _instruction, payload, _schema, _tokens, operation, **_):
         data = json.loads(payload)
         if operation == "memory_summary":

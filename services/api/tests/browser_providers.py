@@ -8,9 +8,18 @@ import re
 from app.repositories import admin_overview
 from app.services import rag
 from app.services.embeddings import get_embedding_provider
+from app.services.generation import GenerationError
 
 
 class BrowserProvider:
+    @staticmethod
+    def _maybe_fail_provider(question: str | None = None) -> None:
+        flag = os.environ.get("E2E_PROVIDER_FAILURE_FLAG")
+        if flag and Path(flag).is_file():
+            raise GenerationError("Simulated provider failure", stage="provider_failure")
+        if question is not None and question.strip().casefold() == "simulate provider failure":
+            raise GenerationError("Simulated provider failure", stage="provider_failure")
+
     def embed_query(self, texts, **_):
         return [[1.0] + [0.0] * 767 for _ in texts]
 
@@ -23,6 +32,7 @@ class BrowserProvider:
 
     def plan_request(self, _instruction, payload, *_args, **_kwargs):
         question = json.loads(payload)["question"]
+        self._maybe_fail_provider(question)
         if question == "Show me my orders.":
             return json.dumps({
                 "intent": "order",
@@ -111,6 +121,7 @@ class BrowserProvider:
         return '{"candidate_index":null,"topic":null}'
 
     def generate(self, _prompt, **_):
+        self._maybe_fail_provider()
         return json.dumps({"outcome": "answer", "claims": [{
             "text": "The return window is 30 days.",
             "support": [{"source_number": 1, "quote": "within 30 days"}],

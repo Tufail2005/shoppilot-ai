@@ -22,7 +22,8 @@ RESERVATION = {"logical": 29, "http": 29, "estimated": 188972, "seconds": 460}
 
 
 def live_budget():
-    return Budget(logical=29, http=29, estimated=188972, max_input=10000)
+    # structured_planner instruction + ApplicationCapability + JSON schema is ~13.5KB.
+    return Budget(logical=29, http=29, estimated=188972, max_input=18000)
 
 
 def require_dedicated_key(settings):
