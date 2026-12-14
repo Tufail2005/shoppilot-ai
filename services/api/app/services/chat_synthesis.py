@@ -618,7 +618,11 @@ def deterministic_fallback(
                 f"{idx}. {o.status.replace('_', ' ')} order placed {o.created_at.date().isoformat()} (total: {chat_tools.money(o.total, o.currency)})"
                 for idx, o in enumerate(payload.rows, 1)
             ]
-            suffix = " More orders are available." if payload.has_more else ""
+            suffix = (
+                f" Showing {len(payload.rows)} orders; more orders are available."
+                if payload.has_more
+                else ""
+            )
             return f"Here are your recent orders: {'; '.join(lines)}.{suffix}"
 
         if response.tool is chat_tools.Tool.LIST_TICKETS:
@@ -634,6 +638,26 @@ def deterministic_fallback(
 
     if isinstance(payload, schema.OrderDetail):
         status_text = payload.status.replace("_", " ")
+        if re.search(
+            r"\b(?:can i|could i|am i able to|is it possible to|eligible(?:\s+for|\s+to)?)\s+(?:to\s+)?cancel\b",
+            q,
+        ):
+            if payload.status in {"pending", "confirmed"}:
+                return (
+                    f"Your order placed on {payload.created_at.date().isoformat()} is currently {status_text} "
+                    f"(total: {chat_tools.money(payload.total, payload.currency)}), so it is eligible for cancellation. "
+                    "If you'd like me to cancel it, please ask me to cancel this order."
+                )
+            extra = (
+                " You may request a return instead if it is eligible under the return policy."
+                if payload.status == "delivered"
+                else ""
+            )
+            return (
+                f"Your order placed on {payload.created_at.date().isoformat()} is currently {status_text} "
+                f"(total: {chat_tools.money(payload.total, payload.currency)}) and cannot be cancelled because "
+                f"cancellations are only allowed for pending or confirmed orders.{extra}"
+            )
         payment_note = ""
         if payload.payment_status is not None:
             payment_note = f" Payment status: {payload.payment_status}."
@@ -758,7 +782,11 @@ def _verified_replies(
                     f"{order.status.replace('_', ' ')} and totals {chat_tools.money(order.total, order.currency)}."
                     for position, order in enumerate(payload.rows, 1)
                 )
-                suffix = " More orders are available." if payload.has_more else ""
+                suffix = (
+                    f" Showing {len(payload.rows)} orders; more orders are available."
+                    if payload.has_more
+                    else ""
+                )
                 return (f"{orders}{suffix}", fallback)
     return (fallback,)
 

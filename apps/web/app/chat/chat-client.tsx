@@ -30,6 +30,7 @@ import {
   type FeedbackRating,
 } from "@/lib/chat";
 import { ConfirmationCardView } from "./confirmation-card";
+import { shouldSubmitOnComposerKeyDown } from "./composer-keys";
 import { createClient } from "@/lib/supabase/browser";
 import { chatHref } from "@/lib/chat-location";
 import { statusLabel, type OrderSummary } from "@/lib/commerce";
@@ -82,6 +83,7 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
   const conversationVersion = useRef(0);
   const listVersion = useRef(0);
   const loadingHistoryRef = useRef(false);
+  const isComposingRef = useRef(false);
   const lastSend = useRef<PendingSend | null>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
@@ -379,13 +381,19 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     };
   }, [loadMessages, selectConversation, token]);
 
-  async function handleSend(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-
+  async function submitDraft() {
     const content = draft.trim();
     const byteLength = new TextEncoder().encode(content).length;
 
-    if (!token || !content || sendingRef.current || loadingHistory || loadingHistoryRef.current || ticketDraft) {
+    if (
+      !token ||
+      !content ||
+      sendingRef.current ||
+      loadingHistory ||
+      loadingHistoryRef.current ||
+      ticketDraft ||
+      awaitingAnswer
+    ) {
       return;
     }
 
@@ -412,6 +420,11 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
     };
 
     await sendMessage(token, { conversationId, optimistic });
+  }
+
+  async function handleSend(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await submitDraft();
   }
 
   async function sendMessage(
@@ -452,6 +465,7 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
         clientMessageId: optimistic.client_message_id,
         message: optimistic.content,
         productId: productRef.current?.id ?? null,
+        orderId: orderRef.current?.id ?? null,
         confirmation: attempt.confirmation,
         signal: controller.signal,
       })) {
@@ -764,7 +778,7 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
                 </div>
                 <button type="button" className="sp-button" onClick={clearOrder}>Clear order</button>
               </div>
-              <p className="sp-muted">The assistant can answer questions about store policies and look up saved order records. It cannot inspect live orders, track shipments, or modify orders.</p>
+              <p className="sp-muted">ShopPilot AI can help you explore products, check orders, understand store policies, request cancellations and returns, check refund status, and create support tickets. Actions that change your orders require confirmation. Payments must be completed through the order page. Real-time shipment tracking is not available.</p>
             </section>
           )}
           {product && (
@@ -792,7 +806,7 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
               <div className="mx-auto grid max-w-md justify-items-center gap-2 py-8 text-center sm:py-12">
                 <span aria-hidden="true" className="grid size-11 place-items-center rounded-xl bg-[var(--accent)] text-sm font-semibold text-white">AI</span>
                 <h2 className="text-lg font-semibold">How can I help?</h2>
-                <p className="sp-muted text-sm">Ask about returns, shipping, or your orders. You can also create a support ticket from here.</p>
+                <p className="sp-muted text-sm">Explore products, check orders, understand store policies, request cancellations and returns, check refund status, or create a support ticket. Actions that change your orders require confirmation; payments are completed on the order page.</p>
               </div>
             )}
             {hasOlderMessages && selectedId && (
@@ -989,6 +1003,35 @@ export function ChatClient({ accountId, initialOrder, initialProduct = null, ini
                 ref={composerRef}
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
+                onCompositionStart={() => {
+                  isComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  isComposingRef.current = false;
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    !event.shiftKey &&
+                    !event.nativeEvent.isComposing &&
+                    !isComposingRef.current &&
+                    event.keyCode !== 229
+                  ) {
+                    event.preventDefault();
+                    if (
+                      shouldSubmitOnComposerKeyDown({
+                        key: event.key,
+                        shiftKey: event.shiftKey,
+                        isComposing: event.nativeEvent.isComposing || isComposingRef.current,
+                        keyCode: event.keyCode,
+                        draft,
+                        canSubmit: Boolean(token) && !ticketDraft && !loadingHistory && !awaitingAnswer,
+                      })
+                    ) {
+                      void submitDraft();
+                    }
+                  }
+                }}
                 rows={2}
                 maxLength={MAX_MESSAGE_CHARS}
                 placeholder="Type your message…"

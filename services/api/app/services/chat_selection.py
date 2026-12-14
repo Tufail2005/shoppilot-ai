@@ -11,6 +11,12 @@ _ORDINAL = r"(?:number [0-9]+|# ?[0-9]+|[0-9]+(?:st|nd|rd|th)|" + "|".join(ORDIN
 _RESULT_POSITION = re.compile(
     rf"(?<!\w)(?P<position>{_ORDINAL})(?=\s+(?:one|result|option|order|ticket|product|item)\b|$)"
 )
+_POST_KIND_POSITION = re.compile(
+    r"\b(?:order|ticket|product|item|result|option)\s+(?:(?:number|#)\s*)?(?P<position>[1-9][0-9]?)\b"
+)
+_LAST_IN_LIST = re.compile(
+    r"\b(?:the\s+)?last\s+(?:one|result|option|(?:order|ticket|product|item)\s+(?:from|in|on)\s+(?:this|the)\s+list)\b"
+)
 _LATEST = r"latest|newest|most recent|last"
 _READ = r"(?:show(?: me)?|list|view|see|get|find|look up|display)"
 _POLITE = r"(?:(?:can|could|would|will) (?:you|i) )?(?:please )?"
@@ -128,9 +134,19 @@ def catalogue_count(text: str) -> bool:
 
 def result_position(text: str) -> int | None:
     matches = list(_RESULT_POSITION.finditer(text))
-    if len(matches) != 1:
-        return 0 if matches else None
-    return _position(matches[0]["position"])
+    if matches:
+        return _position(matches[0]["position"]) if len(matches) == 1 else 0
+    post_matches = list(_POST_KIND_POSITION.finditer(text))
+    if post_matches:
+        if len(post_matches) != 1:
+            return 0
+        pos = int(post_matches[0]["position"])
+        return pos if 1 <= pos <= 10 else 0
+    return None
+
+
+def is_last_in_list(text: str) -> bool:
+    return _LAST_IN_LIST.search(text) is not None
 
 
 def _position(token: str) -> int:

@@ -857,4 +857,40 @@ describe("interrupted stream reconciliation", () => {
     expect(switched).toBe("aborted");
     expect(switchedActions).toHaveLength(0);
   });
+
+  it("includes order_id in streamChat payload only when orderId is provided (MA-01)", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fakeFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response('event: done\ndata: {}\n\n', {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }) as typeof fetch;
+
+    for await (const event of streamChat({
+      token: "tok",
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      clientMessageId: "00000000-0000-4000-8000-000000000002",
+      message: "What is its status?",
+      orderId: "e0489cb8-1801-4214-8590-34a2484a1a87",
+      fetchImpl: fakeFetch,
+    })) {
+      void event;
+    }
+
+    for await (const event of streamChat({
+      token: "tok",
+      conversationId: "00000000-0000-4000-8000-000000000001",
+      clientMessageId: "00000000-0000-4000-8000-000000000003",
+      message: "What is its status?",
+      orderId: null,
+      fetchImpl: fakeFetch,
+    })) {
+      void event;
+    }
+
+    expect(bodies[0].order_id).toBe("e0489cb8-1801-4214-8590-34a2484a1a87");
+    expect("order_id" in bodies[1]).toBe(false);
+  });
 });

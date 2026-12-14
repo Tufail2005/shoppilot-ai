@@ -113,6 +113,7 @@ class ChatMessageIn(BaseModel):
     client_message_id: uuid.UUID
     message: str
     product_id: uuid.UUID | None = None
+    order_id: uuid.UUID | None = None
     confirmation: ConfirmationActionIn | None = None
 
     @field_validator("message")
@@ -130,6 +131,7 @@ class ChatIn(BaseModel):
     client_message_id: uuid.UUID
     message: str
     product_id: uuid.UUID | None = None
+    order_id: uuid.UUID | None = None
     confirmation: ConfirmationActionIn | None = None
 
     @field_validator("message")

@@ -1,6 +1,6 @@
 import re
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal, Self
 from uuid import UUID
@@ -22,6 +22,18 @@ CanonicalUUID = Annotated[str, StringConstraints(pattern=f"^{UUID_PATTERN}$", mi
 Price = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,10}(\.[0-9]{1,2})?$", max_length=13)]
 Money = Annotated[Decimal, Field(ge=0, max_digits=26, decimal_places=2)]
 Position = Annotated[int, Field(ge=1, le=10)]
+
+
+def valid_iso_date(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+ISODate = Annotated[
+    str,
+    StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$", min_length=10, max_length=10),
+    AfterValidator(valid_iso_date),
+]
 
 
 def safe_text(value: str, maximum: int) -> str:
@@ -78,6 +90,14 @@ class ProductSearch(Page):
 
 class OrderList(Page):
     status: OrderStatus | None = None
+    date_from: ISODate | None = None
+    date_to: ISODate | None = None
+
+    @model_validator(mode="after")
+    def valid_date_range(self) -> Self:
+        if self.date_from is not None and self.date_to is not None and self.date_from > self.date_to:
+            raise ValueError("Invalid date range")
+        return self
 
 
 class TicketList(Page):

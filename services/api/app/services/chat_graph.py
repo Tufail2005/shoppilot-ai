@@ -76,6 +76,7 @@ class AgentState(TypedDict):
     active_order_id: str | None
     active_product_id: str | None
     active_ticket_id: str | None
+    ui_selected_order_id: str | None
     recent_entities: list[RecentEntity]
     conversation_summary: list[str]
     context_message_id: str
@@ -219,6 +220,9 @@ class Execution:
     attempt_id: uuid.UUID | None = None
     selected_product_id: uuid.UUID | None = None
     selected_product: dict[str, str] | None = None
+    selected_order_id: uuid.UUID | None = None
+    selected_order: dict[str, str] | None = None
+    ui_cleared_order_id: str | None = None
     active_confirmation: dict | None = None
     confirmation_action: ConfirmationActionIn | None = None
     confirmation_handlers: dict[str, Callable[[AsyncCursor, dict[str, Any]], Awaitable[Any]]] | None = None
@@ -478,6 +482,7 @@ async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
     raw_order_id = _normalize_uuid_str(state.get("active_order_id"))
     raw_product_id = _normalize_uuid_str(state.get("active_product_id"))
     raw_ticket_id = _normalize_uuid_str(state.get("active_ticket_id"))
+    prev_ui_order_id = _normalize_uuid_str(state.get("ui_selected_order_id"))
     raw_recent = _normalize_recent_entities(state.get("recent_entities"))
     conversation_summary = _normalize_summary(state.get("conversation_summary"))
 
@@ -515,7 +520,7 @@ async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
             ) if source_id else None
             if source is None or conversation_memory.message_key(source) >= work.cutoff:
                 active_topic, conversation_summary, raw_recent = None, [], []
-                raw_order_id = raw_product_id = raw_ticket_id = None
+                raw_order_id = raw_product_id = raw_ticket_id = prev_ui_order_id = None
                 state = {}
 
         verified_cache: dict[tuple[str, str], bool] = {}
@@ -543,6 +548,36 @@ async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
         for entry in raw_recent:
             if await _is_valid(entry["type"], entry["id"]) is not None:
                 recent_entities.append(entry)
+
+        if getattr(execution.work, "order_id", None) is not None:
+            try:
+                async with asyncio.timeout(.75):
+                    order_row = await ownership.assert_can_access_order(
+                        cursor,
+                        user_id=execution.authorization.customer_id,
+                        order_id=execution.work.order_id,
+                        customer_view=True,
+                    )
+            except HTTPException:
+                pass
+            except (TimeoutError, *_DB_ERRORS):
+                observe("memory_load", "fallback")
+            else:
+                execution.selected_order_id = order_row["id"]
+                execution.selected_order = {
+                    "id": str(order_row["id"]),
+                    "status": str(order_row["status"]),
+                    "created_at": order_row["created_at"].date().isoformat(),
+                }
+                active_order_id = str(order_row["id"])
+        elif prev_ui_order_id is not None:
+            execution.ui_cleared_order_id = prev_ui_order_id
+            if active_order_id == prev_ui_order_id:
+                active_order_id = None
+            recent_entities = [
+                entry for entry in recent_entities
+                if not (entry["type"] == "order" and entry["id"] == prev_ui_order_id)
+            ]
 
         if execution.work.product_id is not None:
             try:
@@ -604,7 +639,15 @@ async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
                     # Keep unavailable slots so later positions do not move.
                     verified.append(_parse_uuid(valid))
                 execution.previous_reference = (kind, tuple(verified))
-                if any(verified):
+                if (
+                    execution.ui_cleared_order_id is not None
+                    and kind == "order"
+                    and len(verified) == 1
+                    and verified[0] is not None
+                    and str(verified[0]) == execution.ui_cleared_order_id
+                ):
+                    execution.previous_reference = None
+                elif any(verified):
                     execution.reference_kind = kind
 
     execution.active_topic = active_topic
@@ -622,12 +665,21 @@ async def load_and_authorize(state: AgentState, runtime: Runtime[Execution]):
             history = json.loads(execution.classifier_history)
             history["selected_product"] = execution.selected_product
             execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
+        if execution.selected_order is not None:
+            history = json.loads(execution.classifier_history)
+            history["selected_order"] = execution.selected_order
+            execution.classifier_history = json.dumps(history, ensure_ascii=False, separators=(",", ":"))
     return {
         "stage": "prepared",
         "active_topic": active_topic,
         "active_order_id": active_order_id,
         "active_product_id": active_product_id,
         "active_ticket_id": active_ticket_id,
+        **(
+            {"ui_selected_order_id": str(execution.selected_order_id) if execution.selected_order_id is not None else None}
+            if execution.selected_order_id is not None or prev_ui_order_id is not None
+            else {}
+        ),
         "recent_entities": recent_entities,
         "conversation_summary": conversation_summary,
         **({"ordered_reference": (
@@ -704,6 +756,7 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
         question=work.question,
         cutoff=work.cutoff,
         selected_product_id=execution.selected_product_id,
+        selected_order_id=execution.selected_order_id,
         active_product_id=active_product_id,
         active_order_id=active_order_id,
         active_ticket_id=active_ticket_id,
@@ -715,6 +768,7 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
         stale_active_types=execution.stale_active_types,
         prior_reference_loaded=True,
         selected_product_unavailable=work.product_id is not None and execution.selected_product_id is None,
+        selected_order_unavailable=getattr(work, "order_id", None) is not None and execution.selected_order_id is None,
     )
     cap = capabilities.build_application_capability(
         enabled_confirmation_operations=execution.enabled_confirmation_operations,
@@ -727,6 +781,8 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
         history=execution.classifier_history,
         selected_product_id=execution.selected_product_id,
         selected_product=execution.selected_product,
+        selected_order_id=execution.selected_order_id,
+        selected_order=execution.selected_order,
         verified_reference_kind=execution.reference_kind,
         verified_context={
             "active_topic": res_ctx.active_topic,
@@ -736,6 +792,8 @@ async def plan_and_resolve(state: AgentState, runtime: Runtime[Execution]):
                 "kind": execution.previous_reference[0], "ids": execution.previous_reference[1],
             } if execution.previous_reference else None),
             "selected_product_unavailable": res_ctx.selected_product_unavailable,
+            "selected_order": execution.selected_order,
+            "selected_order_unavailable": res_ctx.selected_order_unavailable,
             "conversation_summary": state.get("conversation_summary", []),
         },
         deadline_at=work.deadline_at,
@@ -1486,8 +1544,9 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
     elif rag_route and isinstance(response, Abstention):
         if chat_selection.is_cancellation_info_question(chat_selection.normalized_request(execution.work.question)):
             execution.answer = RagAnswer(
-                "I don't have enough information about order cancellation in the available ShopPilot documents, "
-                "and order cancellation is not currently supported in chat.",
+                "I don't have enough information about that in the available ShopPilot policy documents. "
+                "You can check your orders or request an eligible order cancellation (for pending or confirmed orders) "
+                "here in chat with confirmation.",
                 (),
             )
         else:
@@ -1570,6 +1629,10 @@ async def validate_response(state: AgentState, runtime: Runtime[Execution]):
     if "active_topic" in transition:
         transition["conversation_summary"] = _normalize_summary(
             [transition["active_topic"], *state.get("conversation_summary", [])],
+        )
+    if execution.selected_order_id is not None or state.get("ui_selected_order_id") is not None:
+        transition["ui_selected_order_id"] = (
+            str(execution.selected_order_id) if execution.selected_order_id is not None else None
         )
     if transition or state.get("context_message_id") or state.get("ordered_reference"):
         transition["context_message_id"] = str(execution.message_id)

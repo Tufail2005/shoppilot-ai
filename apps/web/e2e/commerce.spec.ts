@@ -171,9 +171,15 @@ test.describe("Phase 8 customer commerce on the disposable stack", () => {
     await page.getByRole("link", { name: "Ask AI about this order" }).click();
     const card = page.getByRole("region", { name: "Selected order" });
     await expect(card).toContainText(ownOrder.id);
-    await expect(card).toContainText("cannot inspect live orders");
+    await expect(card).toContainText("Actions that change your orders require confirmation.");
+    await expect(card).toContainText("Real-time shipment tracking is not available.");
+    // MA-07: Shift+Enter inserts a newline without submitting; Enter submits.
+    await page.locator("#chat-message").fill("Line 1");
+    await page.locator("#chat-message").press("Shift+Enter");
+    await page.locator("#chat-message").type("Line 2");
+    await expect(page.locator("#chat-message")).toHaveValue("Line 1\nLine 2");
     await page.locator("#chat-message").fill("What is the return policy?");
-    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await page.locator("#chat-message").press("Enter");
     await expect(page.getByText("Answer complete.")).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`order=${ownOrder.id}&c=[a-f0-9-]{36}$`));
     const restoredUrl = page.url();

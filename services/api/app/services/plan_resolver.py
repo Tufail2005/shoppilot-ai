@@ -10,6 +10,7 @@ trusts planner-supplied identity, role, prices, or approvals.
 """
 
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import re
 from typing import Any, Literal
@@ -217,6 +218,7 @@ class PlanResolutionContext:
     question: str
     cutoff: MemoryKey | None = None
     selected_product_id: UUID | None = None
+    selected_order_id: UUID | None = None
     active_product_id: UUID | None = None
     active_order_id: UUID | None = None
     active_ticket_id: UUID | None = None
@@ -228,6 +230,7 @@ class PlanResolutionContext:
     stale_active_types: frozenset[str] = frozenset()
     prior_reference_loaded: bool = False
     selected_product_unavailable: bool = False
+    selected_order_unavailable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,6 +435,70 @@ def _validate_status_grounding(
     return status in positive
 
 
+_MONTH_NAMES: dict[int, tuple[str, ...]] = {
+    1: ("january", "jan"), 2: ("february", "feb"), 3: ("march", "mar"), 4: ("april", "apr"),
+    5: ("may",), 6: ("june", "jun"), 7: ("july", "jul"), 8: ("august", "aug"),
+    9: ("september", "sep", "sept"), 10: ("october", "oct"), 11: ("november", "nov"), 12: ("december", "dec"),
+}
+
+
+def _validate_date_grounding(iso_date: str, text_norm: str) -> bool:
+    try:
+        parsed = date.fromisoformat(iso_date)
+    except ValueError:
+        return False
+    if iso_date in text_norm or iso_date.replace("-", "/") in text_norm:
+        return True
+    months = "|".join(_MONTH_NAMES[parsed.month])
+    day = parsed.day
+    year = parsed.year
+    if re.search(rf"\b(?:{months})\s+0?{day}(?:st|nd|rd|th)?,?\s+{year}\b", text_norm):
+        return True
+    if re.search(rf"\b0?{day}(?:st|nd|rd|th)?\s+(?:{months}),?\s+{year}\b", text_norm):
+        return True
+    today_utc = datetime.now(timezone.utc).date()
+    if parsed == today_utc and re.search(r"\btoday\b", text_norm):
+        return True
+    if parsed == today_utc - timedelta(days=1) and re.search(r"\byesterday\b", text_norm):
+        return True
+    return False
+
+
+def _validate_date_range_grounding(date_from: str | None, date_to: str | None, text_norm: str) -> bool:
+    if date_from is not None and not _validate_date_grounding(date_from, text_norm):
+        return False
+    if date_to is not None and not _validate_date_grounding(date_to, text_norm):
+        return False
+    return True
+
+
+def _validate_amount_grounding(amount: str, text_norm: str) -> bool:
+    try:
+        target = Decimal(amount).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        return False
+    for match in re.finditer(_AMOUNT_BODY, text_norm):
+        raw_num = match.group(1).replace(",", "")
+        if match.group(2):
+            raw_num = f"{raw_num}.{match.group(2)}"
+        try:
+            if Decimal(raw_num).quantize(Decimal("0.01")) == target:
+                return True
+        except InvalidOperation:
+            continue
+    return False
+
+
+def _validate_currency_grounding(currency: str | None, text_norm: str) -> bool:
+    if currency is None:
+        return True
+    if currency == "INR":
+        return bool(re.search(r"(?:₹|\binr\b|\brs\.?\b|\brupees?\b)", text_norm))
+    if currency == "USD":
+        return bool(re.search(r"(?:\$|\busd\b|\bdollars?\b)", text_norm))
+    return False
+
+
 def _validate_product_search_grounding(
     params: schema.ProductSearch,
     *,
@@ -504,7 +571,7 @@ def _is_id_grounded(
             return True
         return prev_ref is not None and prev_ref[0] in ("product", "product_list") and entity_id in prev_ref[1]
     if entity_type == "order":
-        if entity_id == res_ctx.active_order_id or entity_id in res_ctx.verified_order_ids:
+        if entity_id in (res_ctx.selected_order_id, res_ctx.active_order_id) or entity_id in res_ctx.verified_order_ids:
             return True
         return prev_ref is not None and prev_ref[0] in ("order", "order_list") and entity_id in prev_ref[1]
     if entity_type == "ticket":
@@ -569,6 +636,59 @@ async def _resolve_entity_target(
     if explicit_types and explicit_types != {entity_type}:
         return None, _clarify(op, reason="unclear_reference")
 
+    if entity_type == "order" and res_ctx.selected_order_unavailable and not explicit_ids:
+        return None, _unavailable_resource(op)
+
+    if entity.selector == "filter":
+        if entity.type != "order":
+            return None, _invalid(op)
+        if entity.order_date is not None and not _validate_date_grounding(entity.order_date, text):
+            return None, _invalid(op)
+        if entity.order_status is not None and not _validate_status_grounding(
+            entity.order_status, text, allowed_statuses=schema.OrderStatus.__args__,
+        ):
+            return None, _invalid(op)
+        if entity.order_total is not None and not _validate_amount_grounding(entity.order_total, text):
+            return None, _invalid(op)
+        if not _validate_currency_grounding(entity.order_currency, text):
+            return None, _invalid(op)
+        await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+        use_list_scope = (
+            prev_ref is not None
+            and prev_ref[0] in ("order", "order_list")
+            and re.search(r"\b(?:from|in|on)\s+(?:this|the|that)\s+list\b|\bthese\s+orders\b", text) is not None
+        )
+        candidate_ids = tuple(uid for uid in prev_ref[1] if uid is not None) if use_list_scope and prev_ref else None
+        matches = await order_rows.find_orders_by_attributes(
+            cursor,
+            customer_id=context.customer_id,
+            status=entity.order_status,
+            order_date=entity.order_date,
+            total=entity.order_total,
+            currency=entity.order_currency,
+            candidate_ids=candidate_ids,
+            limit=5,
+        )
+        if not matches:
+            return None, PlanResolutionResult(
+                status="resource_unavailable",
+                operation=op,
+                message="No matching order was found for those details.",
+            )
+        if len(matches) > 1:
+            summary = "; ".join(
+                f"{idx}. {m['status'].replace('_', ' ')} order placed {m['created_at'].date().isoformat()} "
+                f"(total: {chat_tools.money(Decimal(m['total']), str(m.get('currency') or 'INR'))})"
+                for idx, m in enumerate(matches[:3], 1)
+            )
+            return None, _clarify(
+                op,
+                reason="multiple_orders",
+                missing=("order_id",),
+                message=f"Multiple orders match those details: {summary}. Please specify which order you mean.",
+            )
+        return matches[0]["id"], None
+
     position = chat_selection.result_position(text)
     if entity.position is not None and entity.position != position:
         return None, _clarify(op, reason="unclear_reference", missing=(_missing_field_for(entity.type),))
@@ -620,7 +740,48 @@ async def _resolve_entity_target(
             return None, _invalid(op)
         target_id, err = _contextual_target(entity_type, op, text, res_ctx, prev_ref)
         if err is not None:
-            return None, err
+            if (
+                entity_type == "order"
+                and err.status == "clarify"
+                and err.clarification_reason == "multiple_orders"
+                and prev_ref is not None
+                and prev_ref[0] in ("order", "order_list")
+                and len(prev_ref[1]) > 1
+                and position is None
+            ):
+                positive_statuses, negated_statuses = _status_mentions(text, schema.OrderStatus.__args__)
+                if len(positive_statuses) == 1 and not negated_statuses:
+                    mentioned_status = next(iter(positive_statuses))
+                    candidate_ids = tuple(uid for uid in prev_ref[1] if uid is not None)
+                    if candidate_ids:
+                        await ownership.commerce_owner(cursor, user_id=context.customer_id, customer_view=True)
+                        matches = await order_rows.find_orders_by_attributes(
+                            cursor,
+                            customer_id=context.customer_id,
+                            status=mentioned_status,
+                            candidate_ids=candidate_ids,
+                            limit=3,
+                        )
+                        if len(matches) == 1:
+                            target_id, err = matches[0]["id"], None
+                        elif len(matches) > 1:
+                            return None, _clarify(
+                                op,
+                                reason="multiple_orders",
+                                missing=("order_id",),
+                                message=(
+                                    f"Multiple orders in the list have status '{mentioned_status.replace('_', ' ')}'. "
+                                    "Please specify which one (for example, Order 1 or Order 2)."
+                                ),
+                            )
+                        else:
+                            return None, PlanResolutionResult(
+                                status="resource_unavailable",
+                                operation=op,
+                                message=f"None of the displayed orders have status '{mentioned_status.replace('_', ' ')}'.",
+                            )
+            if err is not None:
+                return None, err
         assert target_id is not None
         if entity.selector == "id" and UUID(entity.id) != target_id:
             return None, _clarify(op, reason="unclear_reference")
@@ -650,15 +811,26 @@ def _contextual_target(entity_type, op, text, context, previous):
             return clarify()
         target = previous[1][position - 1]
         return (target, None) if target else (None, _unavailable_resource(op))
+    if chat_selection.is_last_in_list(text) and previous_type == entity_type and previous and previous[1]:
+        target = previous[1][-1]
+        return (target, None) if target else (None, _unavailable_resource(op))
 
     if entity_type == "product" and context.selected_product_id is not None:
         return context.selected_product_id, None
     if entity_type == "product" and context.selected_product_unavailable:
         return None, _unavailable_resource(op)
+    if entity_type == "order" and context.selected_order_id is not None:
+        return context.selected_order_id, None
+    if entity_type == "order" and context.selected_order_unavailable:
+        return None, _unavailable_resource(op)
     if not explicit_types:
         # A UI selection is the current referent for an unqualified request;
         # otherwise an established topic constrains the proposed entity type.
-        topic = "product" if context.selected_product_id is not None else context.active_topic
+        topic = (
+            "product" if context.selected_product_id is not None
+            else "order" if context.selected_order_id is not None
+            else context.active_topic
+        )
         if topic is not None and topic != entity_type:
             return clarify()
 
@@ -733,10 +905,15 @@ async def _resolve_confirmation_proposal(
                     return _unavailable_resource(op)
                 order_status = str(order_state["status"])
                 if order_status not in ("pending", "confirmed"):
+                    extra = (
+                        " Since this order has been delivered, you may request a return instead if it is eligible under the return policy."
+                        if order_status == "delivered"
+                        else ""
+                    )
                     return PlanResolutionResult(
                         status="resource_unavailable",
                         operation=op,
-                        message=f"Order {resolved_id} cannot be cancelled because its status is '{order_status}'.",
+                        message=f"Order {resolved_id} cannot be cancelled because its status is '{order_status}'.{extra}",
                     )
                 if order_status == "pending" and order_state.get("latest_payment_status") == "succeeded":
                     return PlanResolutionResult(
@@ -960,6 +1137,86 @@ async def _resolve_confirmation_proposal(
     )
 
 
+_NEGATED_MUTATION_CUE = re.compile(
+    r"\b(?:don't|do not|never|not|stop|avoid|without)\s+(?:want\s+to\s+|trying\s+to\s+|looking\s+to\s+)?(?:cancel|return)\b"
+)
+_QUOTED_MUTATION_CUE = re.compile(r'["“][^"”]*\b(?:cancel|return)\b[^"”]*["”]', re.IGNORECASE)
+_HYPOTHETICAL_MUTATION_CUE = re.compile(
+    r"\b(?:what if|suppose|if i were to|if someone|hypothetically|in case i)\b"
+)
+_POLICY_QUESTION_CUE = re.compile(
+    r"\b(?:what is|what's|explain|tell me about)\s+(?:the\s+)?(?:cancellation|return|refund)\s+policy\b"
+    r"|\bhow\s+(?:do|can)\s+i\s+(?:cancel|return)\b"
+    r"|\bwhat\s+happens\s+if\s+i\s+(?:cancel|return)\b"
+)
+_ELIGIBILITY_QUESTION_CUE = re.compile(
+    r"\b(?:can i|could i|am i able to|is it possible to|am i eligible(?:\s+to|\s+for)?|"
+    r"is\s+(?:this|that|my)\s+order\s+eligible)\b"
+)
+
+
+async def _guard_non_execution_mutation_plan(
+    cursor: AsyncCursor,
+    *,
+    op: PlanOperation,
+    plan: RequestPlan,
+    context: AIContext,
+    resolution_context: PlanResolutionContext,
+) -> PlanResolutionResult | None:
+    """Prevent policy, eligibility, negated, quoted, or hypothetical messages from creating confirmations."""
+    if op not in ("cancel_order", "initiate_return"):
+        return None
+    q_raw = resolution_context.question
+    text_norm = chat_selection.normalized_request(q_raw)
+    if _NEGATED_MUTATION_CUE.search(text_norm):
+        return _clarify(
+            "clarify",
+            reason="unclear_intent",
+            message="No cancellation or return was started. Let me know if you'd like to check an order or ask about store policy.",
+        )
+    if chat_selection._ATTRIBUTED_QUOTE.search(text_norm) or _QUOTED_MUTATION_CUE.search(q_raw):
+        return _clarify(
+            "clarify",
+            reason="unclear_intent",
+            message="It looks like you're quoting a message. Let me know if you want to check or update an order.",
+        )
+    if _HYPOTHETICAL_MUTATION_CUE.search(text_norm) or _POLICY_QUESTION_CUE.search(text_norm):
+        if not context.has_capability(AICapability.READ_PUBLIC_KNOWLEDGE):
+            return _denied("rag_query")
+        return PlanResolutionResult(
+            status="resolved",
+            operation="rag_query",
+            execution=ResolvedRagExecution(
+                query=validate_rag_query(q_raw),
+                requested_fields=tuple(plan.requested_fields),
+            ),
+        )
+    if _ELIGIBILITY_QUESTION_CUE.search(text_norm):
+        if not context.has_capability(AICapability.READ_ORDER):
+            return _denied(op)
+        prev_ref = await _load_previous_reference(cursor, context, resolution_context)
+        resolved_id, err = await _resolve_entity_target(
+            cursor, context=context, plan=plan, res_ctx=resolution_context, prev_ref=prev_ref,
+        )
+        if err is not None:
+            return err
+        assert resolved_id is not None
+        target_tool = chat_tools.Tool.GET_ORDER if op == "cancel_order" else chat_tools.Tool.CHECK_RETURN_POLICY
+        target_op: PlanOperation = "get_order" if op == "cancel_order" else "check_return_policy"
+        return PlanResolutionResult(
+            status="resolved",
+            operation=target_op,
+            execution=ResolvedToolExecution(
+                tool=target_tool,
+                arguments=schema.OrderLookup(selector=schema.ByID(by="id", id=str(resolved_id))),
+                capability=AICapability.READ_ORDER,
+                resolved_entity_id=resolved_id,
+                requested_fields=("eligibility", "status") if op == "cancel_order" else ("eligibility",),
+            ),
+        )
+    return None
+
+
 async def validate_and_resolve(
     cursor: AsyncCursor,
     *,
@@ -988,6 +1245,15 @@ async def validate_and_resolve(
         if op in enabled_confirmation_operations and (
             op in confirmations_service.ALLOWED_AI_OPERATIONS or op == "prepare_order"
         ):
+            guarded = await _guard_non_execution_mutation_plan(
+                cursor,
+                op=op,
+                plan=plan,
+                context=context,
+                resolution_context=resolution_context,
+            )
+            if guarded is not None:
+                return guarded
             return await _resolve_confirmation_proposal(
                 cursor,
                 op=op,
@@ -1134,6 +1400,10 @@ async def validate_and_resolve(
                 return _invalid(op)
             if not _validate_status_grounding(
                 plan.parameters.status, text_norm, allowed_statuses=schema.OrderStatus.__args__,
+            ):
+                return _invalid(op)
+            if not _validate_date_range_grounding(
+                plan.parameters.date_from, plan.parameters.date_to, text_norm,
             ):
                 return _invalid(op)
             return PlanResolutionResult(

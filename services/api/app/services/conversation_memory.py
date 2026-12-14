@@ -137,6 +137,7 @@ class MemoryWork:
     limiters: ProviderLimiters | None
     provider: object
     product_id: uuid.UUID | None = None
+    order_id: uuid.UUID | None = None
     summary: SummaryRow = field(default_factory=lambda: SummaryRow(None, None, None))
     recent: list[CompletedTurn] = field(default_factory=list)
     older: list[CompletedTurn] = field(default_factory=list)

@@ -897,6 +897,7 @@ export type StreamChatOptions = {
   clientMessageId: string;
   message: string;
   productId?: string | null;
+  orderId?: string | null;
   confirmation?: ConfirmationActionPayload;
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -945,6 +946,7 @@ export async function* streamChat(
           client_message_id: options.clientMessageId,
           message: options.message,
           ...(options.productId ? { product_id: options.productId } : {}),
+          ...(options.orderId ? { order_id: options.orderId } : {}),
           ...(options.confirmation ? { confirmation: options.confirmation } : {}),
         }),
         cache: "no-store",

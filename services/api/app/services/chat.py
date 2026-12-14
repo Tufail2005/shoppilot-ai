@@ -278,6 +278,7 @@ class PreparedChat:
     context: AIContext
     lease: ChatLease
     product_id: uuid.UUID | None = None
+    order_id: uuid.UUID | None = None
     confirmation_action: ConfirmationActionIn | None = None
 
 
@@ -598,6 +599,7 @@ async def prepare_chat(
             context=context,
             lease=lease,
             product_id=payload.product_id,
+            order_id=payload.order_id,
             confirmation_action=payload.confirmation,
         )
     except BaseException:
@@ -1016,6 +1018,7 @@ async def stream_chat(
             limiters=limiters,
             provider=generation_provider,
             product_id=prepared.product_id,
+            order_id=prepared.order_id,
         )
         execution = Execution(
             pool, embedding_provider, scope, prepared.user_message["id"], work,

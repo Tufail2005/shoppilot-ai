@@ -527,7 +527,8 @@ def test_informational_cancellation_question_routes_to_knowledge_and_abstains_cl
 
     execution.response = chat_graph.Abstention()
     asyncio.run(chat_graph.validate_response({"stage": "synthesized"}, SimpleNamespace(context=execution)))
-    assert "order cancellation is not currently supported in chat" in execution.answer.answer
+    assert "request an eligible order cancellation" in execution.answer.answer
+    assert "with confirmation" in execution.answer.answer
     assert execution.answer.citations == ()
 
 

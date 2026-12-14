@@ -10,7 +10,7 @@ import { ChatClient } from "./chat-client";
 
 export const metadata: Metadata = {
   title: "Support chat",
-  description: "Ask the ShopPilot AI support assistant about store policies.",
+  description: "Ask ShopPilot AI about products, orders, store policies, cancellations, returns, refunds, and support tickets.",
 };
 
 function resourceNotice(error: unknown, resource: string) {

@@ -1,4 +1,5 @@
 import uuid
+from datetime import date
 from decimal import Decimal
 
 from psycopg import AsyncCursor
@@ -173,30 +174,91 @@ async def list_order_items(
     ]
 
 
-async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
-                             status: str | None, limit: int, offset: int) -> list[dict]:
+async def list_customer_page(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    status: str | None,
+    limit: int,
+    offset: int,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+) -> list[dict]:
     await cursor.execute(
         """
         SELECT id, status, total, currency, created_at FROM public.orders
-        WHERE customer_id = %s AND (%s::public.order_status IS NULL OR status = %s)
+        WHERE customer_id = %s
+          AND (%s::public.order_status IS NULL OR status = %s)
+          AND (%s::date IS NULL OR created_at >= (%s::date AT TIME ZONE 'UTC'))
+          AND (%s::date IS NULL OR created_at < ((%s::date + 1) AT TIME ZONE 'UTC'))
         ORDER BY created_at DESC, id ASC LIMIT %s OFFSET %s
         """,
-        (customer_id, status, status, limit, offset),
+        (customer_id, status, status, date_from, date_from, date_to, date_to, limit, offset),
     )
     columns = [column.name for column in cursor.description]
     return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
 
 
-async def count_customer_orders(cursor: AsyncCursor, *, customer_id: uuid.UUID, status: str | None) -> int:
+async def count_customer_orders(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    status: str | None,
+    date_from: str | date | None = None,
+    date_to: str | date | None = None,
+) -> int:
     await cursor.execute(
         """
         SELECT COUNT(*) FROM public.orders
-        WHERE customer_id = %s AND (%s::public.order_status IS NULL OR status = %s)
+        WHERE customer_id = %s
+          AND (%s::public.order_status IS NULL OR status = %s)
+          AND (%s::date IS NULL OR created_at >= (%s::date AT TIME ZONE 'UTC'))
+          AND (%s::date IS NULL OR created_at < ((%s::date + 1) AT TIME ZONE 'UTC'))
         """,
-        (customer_id, status, status),
+        (customer_id, status, status, date_from, date_from, date_to, date_to),
     )
     row = await cursor.fetchone()
     return int(row[0]) if row is not None else 0
+
+
+async def find_orders_by_attributes(
+    cursor: AsyncCursor,
+    *,
+    customer_id: uuid.UUID,
+    status: str | None = None,
+    order_date: str | date | None = None,
+    total: Decimal | str | None = None,
+    currency: str | None = None,
+    candidate_ids: tuple[uuid.UUID, ...] | None = None,
+    limit: int = 5,
+) -> list[dict]:
+    total_dec = Decimal(str(total)).quantize(Decimal("0.01")) if total is not None else None
+    id_list = list(candidate_ids) if candidate_ids else None
+    await cursor.execute(
+        """
+        SELECT id, status, total, currency, created_at FROM public.orders
+        WHERE customer_id = %s
+          AND (%s::uuid[] IS NULL OR id = ANY(%s::uuid[]))
+          AND (%s::public.order_status IS NULL OR status = %s)
+          AND (%s::date IS NULL OR created_at >= (%s::date AT TIME ZONE 'UTC'))
+          AND (%s::date IS NULL OR created_at < ((%s::date + 1) AT TIME ZONE 'UTC'))
+          AND (%s::numeric IS NULL OR total = %s::numeric)
+          AND (%s::text IS NULL OR currency = %s)
+        ORDER BY created_at DESC, id ASC LIMIT %s
+        """,
+        (
+            customer_id,
+            id_list, id_list,
+            status, status,
+            order_date, order_date,
+            order_date, order_date,
+            total_dec, total_dec,
+            currency, currency,
+            limit,
+        ),
+    )
+    columns = [column.name for column in cursor.description]
+    return [dict(zip(columns, row, strict=True)) for row in await cursor.fetchall()]
 
 
 async def get_order_by_creation_key(

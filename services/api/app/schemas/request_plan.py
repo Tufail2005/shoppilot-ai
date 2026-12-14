@@ -35,10 +35,14 @@ from pydantic import AfterValidator, Field, StringConstraints, model_validator
 from app.schemas.chat_tools import (
     ByID,
     CanonicalUUID,
+    Currency,
+    ISODate,
     Latest,
     OrderList,
     OrderLookup,
+    OrderStatus,
     Position,
+    Price,
     ProductSearch,
     Reference,
     SoleOpen,
@@ -87,7 +91,7 @@ type PlanOperation = Literal[
 ]
 
 type EntityType = Literal["product", "order", "ticket", "refund", "none"]
-type EntitySelector = Literal["id", "latest", "sole_open", "active", "reference", "none"]
+type EntitySelector = Literal["id", "latest", "sole_open", "active", "reference", "filter", "none"]
 
 type RequestedField = Literal[
     "name",
@@ -208,8 +212,8 @@ _DOMAIN_INTENTS: frozenset[PlanIntent] = frozenset(
     {"knowledge", "product", "order", "ticket", "refund", "payment", "purchase"}
 )
 _ALL_ENTITY_TYPES: frozenset[EntityType] = frozenset({"product", "order", "ticket", "refund", "none"})
-_ALL_SELECTORS: frozenset[EntitySelector] = frozenset({"id", "latest", "sole_open", "active", "reference", "none"})
-_ORDER_SELECTORS: frozenset[EntitySelector] = frozenset({"id", "latest", "active", "reference"})
+_ALL_SELECTORS: frozenset[EntitySelector] = frozenset({"id", "latest", "sole_open", "active", "reference", "filter", "none"})
+_ORDER_SELECTORS: frozenset[EntitySelector] = frozenset({"id", "latest", "active", "reference", "filter"})
 
 OPERATION_CONTRACTS: dict[PlanOperation, OperationContract] = {
     "search_products": OperationContract(
@@ -351,15 +355,29 @@ class EntityTarget(StrictToolModel):
     selector: EntitySelector = "none"
     id: CanonicalUUID | None = None
     position: Position | None = None
+    order_date: ISODate | None = None
+    order_status: OrderStatus | None = None
+    order_total: Price | None = None
+    order_currency: Currency | None = None
 
     @model_validator(mode="after")
     def validate_selector_consistency(self) -> Self:
+        has_filter_fields = any(
+            v is not None for v in (self.order_date, self.order_status, self.order_total, self.order_currency)
+        )
+        if self.selector != "filter" and has_filter_fields:
+            raise ValueError("Order filter attributes are only valid with selector 'filter'")
         if self.selector == "id":
             if self.id is None or self.position is not None or self.type == "none":
                 raise ValueError("Selector 'id' requires a non-none entity type, a UUID id, and no position")
         elif self.selector == "reference":
             if self.id is not None or self.type == "none":
                 raise ValueError("Selector 'reference' requires a non-none entity type and no id")
+        elif self.selector == "filter":
+            if self.type != "order" or self.id is not None or self.position is not None:
+                raise ValueError("Selector 'filter' is only valid for entity type 'order' with no id or position")
+            if self.order_date is None and self.order_status is None and self.order_total is None:
+                raise ValueError("Selector 'filter' requires at least one of order_date, order_status, or order_total")
         elif self.selector == "sole_open":
             if self.id is not None or self.position is not None or self.type != "ticket":
                 raise ValueError("Selector 'sole_open' is only valid for entity type 'ticket' with no id or position")

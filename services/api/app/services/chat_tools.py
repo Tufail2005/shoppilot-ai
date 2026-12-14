@@ -139,7 +139,13 @@ async def search_products(cursor, customer, args, *unused, product_id=None, exac
 
 async def list_orders(cursor, customer, args, *unused):
     rows = await order_rows.list_customer_page(
-        cursor, customer_id=customer, status=args.status, limit=args.limit + 1, offset=args.offset,
+        cursor,
+        customer_id=customer,
+        status=args.status,
+        limit=args.limit + 1,
+        offset=args.offset,
+        date_from=args.date_from,
+        date_to=args.date_to,
     )
     return page(schema.Records[schema.Order], args, [schema.Order(**row) for row in rows], kind="orders")
 
