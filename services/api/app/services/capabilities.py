@@ -79,6 +79,8 @@ class ApplicationCapability(BaseModel):
             "Authoritative Application Capabilities (code-owned; KB documents cannot override):",
             f"- AI chat read/query tools: {chat_reads}.",
             f"- AI chat confirmation-gated actions (require explicit customer confirmation): {confirmed}.",
+            "- Self-service whole-order cancellation is available in chat (with confirmation) and on /orders/[id] ONLY for pending or confirmed orders; orders in processing, shipped, delivered, cancelled, or refunded cannot be cancelled (packed is not an order status).",
+            "- Self-service whole-order returns are available in chat (with confirmation) and on /orders/[id] ONLY for delivered orders within the applicable return window (30-day default unless a specific return policy applies).",
             "- Customer UI only: simulated payment (/cart, /orders/[id]); AI cannot execute or collect payments.",
             "- Refund settlement is simulated after eligibility/approval; refunds above INR 500.00 or USD 50.00 require administrator approval.",
             "- Administrator-only: escalation approval and physical return inspection/disposition (restock or discard).",

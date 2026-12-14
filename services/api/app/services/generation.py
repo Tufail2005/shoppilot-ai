@@ -444,13 +444,21 @@ def _claim_values(text: str) -> set[str]:
     return set(_CLAIM_VALUE.findall(unicodedata.normalize("NFKC", text).casefold()))
 
 
-_UNAVAILABLE_CANCEL_UI_CLAIM = re.compile(
+_STALE_CANCEL_CLAIM = re.compile(
     r"\b(?:choose|select|click)\s+cancel\s+order\b"
-    r"|\bopen\s+my\s+orders\b.{0,80}\bcancel\s+order\b",
+    r"|\bopen\s+my\s+orders\b.{0,80}\bcancel\s+order\b"
+    r"|\b(?:can|may|eligible\s+to)\s+be\s+cancell?ed\b.{0,60}\b(?:processing|packed)\b"
+    r"|\b(?:processing|packed)\b.{0,40}\b(?:can|may)\s+be\s+cancell?ed\b"
+    r"|\bpacked\b",
     re.IGNORECASE,
 )
 _CANCEL_CAPABILITY_NOTE = (
-    "Self-service order cancellation is not available in the ShopPilot app. "
+    "Self-service whole-order cancellation is available for eligible pending or confirmed orders "
+    "in chat (with confirmation) or on your order details page. "
+    "Orders that are already processing, shipped, or delivered cannot be cancelled."
+)
+_CANCEL_UNAVAILABLE_NOTE = (
+    "Self-service order cancellation is currently unavailable in chat. "
     "If you need help cancelling an order, please contact support using Create ticket or the support form."
 )
 
@@ -459,17 +467,19 @@ def _apply_cancellation_capability_boundary(
     question: str,
     answer_text: str,
     citations: tuple[Citation, ...],
+    *,
+    capabilities: ApplicationCapability | None = None,
 ) -> tuple[str, tuple[Citation, ...]]:
-    """Never instruct customers to use unimplemented self-service Cancel Order UI."""
+    """Prevent stale KB prose from overriding authoritative cancellation rules or capabilities."""
     if not re.search(r"\b(?:cancel|cancelling|canceled|cancelled|cancellation)\b", question, re.IGNORECASE):
         return answer_text, citations
-    if not citations or not _UNAVAILABLE_CANCEL_UI_CLAIM.search(answer_text):
+    if not citations or not _STALE_CANCEL_CLAIM.search(answer_text):
         return answer_text, citations
 
     kept_lines: list[str] = []
     kept_numbers: set[int] = set()
     for line in answer_text.splitlines():
-        if _UNAVAILABLE_CANCEL_UI_CLAIM.search(line):
+        if _STALE_CANCEL_CLAIM.search(line):
             continue
         kept_lines.append(line)
         for group in re.findall(r"\[([0-9,\s]+)\]\s*$", line):
@@ -478,10 +488,15 @@ def _apply_cancellation_capability_boundary(
                 if num.isdigit():
                     kept_numbers.add(int(num))
 
+    note = (
+        _CANCEL_UNAVAILABLE_NOTE
+        if capabilities is not None and capabilities.is_unavailable("cancel_order")
+        else _CANCEL_CAPABILITY_NOTE
+    )
     filtered_citations = tuple(c for c in citations if c.number in kept_numbers)
     if kept_lines:
-        return "\n".join(kept_lines) + "\n" + _CANCEL_CAPABILITY_NOTE, filtered_citations
-    return _CANCEL_CAPABILITY_NOTE, ()
+        return "\n".join(kept_lines) + "\n" + note, filtered_citations
+    return note, ()
 
 
 def validate_citations(
@@ -703,7 +718,7 @@ async def generate_rag_answer(
 
     if chat_scope:
         answer_text, citations = _apply_cancellation_capability_boundary(
-            prompt.question, answer_text, citations,
+            prompt.question, answer_text, citations, capabilities=cap,
         )
 
     logger.info(

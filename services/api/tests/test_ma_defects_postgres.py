@@ -218,6 +218,38 @@ def test_ma01_to_ma05_isolated_postgres(customers, commerce):
                 )
                 assert foreign_lookup.status == "resource_unavailable"
 
+                # Verify deterministic DB-backed return eligibility & order payment/status on owned delivered order
+                ret_payload, _, _ = await chat_tools.check_return_policy(
+                    cursor,
+                    owner_id,
+                    schema.OrderLookup(selector=schema.ByID(by="id", id=str(dec14_delivered))),
+                    {},
+                    None,
+                )
+                assert ret_payload.order_id == dec14_delivered
+                assert ret_payload.order_status == "delivered"
+                assert ret_payload.eligibility in ("eligible", "ineligible")
+
+                order_detail, _, _ = await chat_tools.get_order(
+                    cursor,
+                    owner_id,
+                    schema.OrderLookup(selector=schema.ByID(by="id", id=str(dec14_delivered))),
+                    {},
+                    None,
+                )
+                assert order_detail.id == dec14_delivered
+                assert order_detail.total == Decimal("99.90")
+
+                refund_status, _, _ = await chat_tools.get_refund_status(
+                    cursor,
+                    owner_id,
+                    schema.OrderLookup(selector=schema.ByID(by="id", id=str(dec14_delivered))),
+                    {},
+                    None,
+                )
+                assert refund_status.order_id == dec14_delivered
+                assert refund_status.has_refund_decision is False
+
                 await conn.rollback()
         finally:
             await pool.close()

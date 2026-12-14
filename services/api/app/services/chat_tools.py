@@ -250,12 +250,19 @@ async def get_ticket(cursor, customer, args, scope, cutoff):
 
 async def check_return_policy(cursor, customer, args, scope, cutoff):
     order_id = await resolve(cursor, customer, args.selector, scope, cutoff, "order")
-    row = await ownership.assert_can_access_order(cursor, user_id=customer, order_id=order_id, customer_view=True)
+    await ownership.assert_can_access_order(cursor, user_id=customer, order_id=order_id, customer_view=True)
+    elig = await returns_repository.preview_order_return_eligibility(
+        cursor,
+        actor_id=customer,
+        order_id=order_id,
+    )
     return schema.ReturnPolicy(
-        order_id=order_id, order_status=row["status"], reasons=(
-            "unsupported_policy", "unknown_applicability", "missing_delivery_time", "missing_item_condition",
-            "missing_packaging", "missing_restriction_facts", "unknown_previous_returns",
-        ),
+        order_id=order_id,
+        order_status=elig["order_status"],
+        eligibility="eligible" if elig["eligible"] else "ineligible",
+        reason_code=elig.get("reason_code"),
+        window_days=elig.get("window_days"),
+        return_deadline_date=elig.get("return_deadline_date"),
     ), Evidence(orders=(order_id,)), False
 
 
@@ -590,7 +597,9 @@ def render(response: BusinessResponse, intent: str):
     payload = definition.output.model_validate(result.payload.model_dump())
     if len(result.model_dump_json().encode()) > definition.result_bytes:
         raise ValueError("Oversized business result")
-    incomplete = isinstance(payload, (schema.ReturnPolicy, schema.RefundBasis))
+    incomplete = isinstance(payload, schema.RefundBasis) or (
+        isinstance(payload, schema.ReturnPolicy) and payload.eligibility == "undetermined"
+    )
     if result.outcome != ("incomplete" if incomplete else "ok"):
         raise ValueError("Unexpected business outcome")
     lines = []
@@ -765,8 +774,11 @@ async def execute_read(pool, *, tool: Tool, args, intent, scope, message_id, att
             if value is None:
                 response = failure(tool, "empty", total_count=total_count)
             else:
-                outcome = "incomplete" if definition.classification == "calculation" or tool == Tool.CHECK_RETURN_POLICY else "ok"
                 payload = definition.output.model_validate(value.model_dump())
+                incomplete = definition.classification == "calculation" or (
+                    tool == Tool.CHECK_RETURN_POLICY and getattr(payload, "eligibility", "undetermined") == "undetermined"
+                )
+                outcome = "incomplete" if incomplete else "ok"
                 result = schema.Success[definition.output](outcome=outcome, payload=payload)
                 if len(result.model_dump_json().encode("utf-8")) > definition.result_bytes:
                     raise ValueError("Tool result size exceeded")

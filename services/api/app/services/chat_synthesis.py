@@ -1,6 +1,7 @@
 """Question-aware LLM response synthesis with deterministic validation and fallback."""
 
 import asyncio
+from decimal import Decimal
 import json
 import logging
 import re
@@ -639,7 +640,7 @@ def deterministic_fallback(
     if isinstance(payload, schema.OrderDetail):
         status_text = payload.status.replace("_", " ")
         if re.search(
-            r"\b(?:can i|could i|am i able to|is it possible to|eligible(?:\s+for|\s+to)?)\s+(?:to\s+)?cancel\b",
+            r"\b(?:can i|could i|am i able to|is it possible to|eligible(?:\s+for|\s+to)?)\s+(?:to\s+)?cancel(?:lation)?\b",
             q,
         ):
             if payload.status in {"pending", "confirmed"}:
@@ -658,15 +659,20 @@ def deterministic_fallback(
                 f"(total: {chat_tools.money(payload.total, payload.currency)}) and cannot be cancelled because "
                 f"cancellations are only allowed for pending or confirmed orders.{extra}"
             )
-        payment_note = ""
-        if payload.payment_status is not None:
-            payment_note = f" Payment status: {payload.payment_status}."
-            if re.search(r"\b(?:payment|paid|pay|went through|go through|charged)\b", q):
+        if re.search(r"\b(?:payment|paid|pay|went through|go through|charged)\b", q):
+            if payload.payment_status == "succeeded":
                 return (
-                    f"Payment status for your order placed on {payload.created_at.date().isoformat()} is "
-                    f"{payload.payment_status} (order status: {status_text}, total: "
-                    f"{chat_tools.money(payload.total, payload.currency)})."
+                    f"You paid {chat_tools.money(payload.total, payload.currency)} for your order placed on "
+                    f"{payload.created_at.date().isoformat()} (payment status: succeeded, order status: {status_text})."
                 )
+            zero_paid = chat_tools.money(Decimal("0.00"), payload.currency)
+            p_status = payload.payment_status or "unpaid"
+            return (
+                f"No payment has been completed for your order placed on {payload.created_at.date().isoformat()} "
+                f"(amount paid: {zero_paid}, payment status: {p_status}, order status: {status_text}, "
+                f"order total: {chat_tools.money(payload.total, payload.currency)})."
+            )
+        payment_note = f" Payment status: {payload.payment_status}." if payload.payment_status is not None else ""
         item_parts = [
             f"{item.quantity} × {item.current_name} at {chat_tools.money(item.unit_price_at_purchase, payload.currency)} each "
             f"({chat_tools.money(item.line_total, payload.currency)} for the line)"
@@ -702,8 +708,37 @@ def deterministic_fallback(
         return f"Your support ticket {verb} with status {payload.status.replace('_', ' ')}."
 
     if isinstance(payload, schema.ReturnPolicy):
+        order_status_text = payload.order_status.replace("_", " ")
+        if payload.eligibility == "eligible":
+            window_note = f" within the {payload.window_days}-day return window" if payload.window_days is not None else ""
+            deadline_note = f" (deadline: {payload.return_deadline_date.isoformat()})" if payload.return_deadline_date is not None else ""
+            return (
+                f"Your order is currently {order_status_text} and is eligible for a whole-order return"
+                f"{window_note}{deadline_note}. "
+                "If you'd like to start a return, tell me the reason for your return."
+            )
+        if payload.eligibility == "ineligible":
+            code = payload.reason_code
+            if code == "ineligible_status":
+                extra = " Since it has not shipped yet, you may cancel it instead." if payload.order_status in {"pending", "confirmed"} else ""
+                return (
+                    f"Your order is currently {order_status_text} and is not eligible for a return "
+                    f"because returns are only available for delivered orders.{extra}"
+                )
+            if code == "return_window_expired":
+                days_note = f"The {payload.window_days}-day return window" if payload.window_days is not None else "The return window"
+                return f"{days_note} for your order has expired (order status: {order_status_text})."
+            if code == "active_return_exists":
+                return f"A return request already exists for your order (order status: {order_status_text})."
+            if code == "refund_decision_exists":
+                return f"A refund decision already exists for your order (order status: {order_status_text})."
+            if code == "final_sale":
+                return f"Your order contains final sale items that cannot be returned (order status: {order_status_text})."
+            if code == "missing_delivery_evidence":
+                return f"Delivery evidence for your order could not be verified (order status: {order_status_text})."
+            return f"Your order is currently {order_status_text} and is not eligible for a return."
         return (
-            f"Your order is currently {payload.order_status.replace('_', ' ')}. "
+            f"Your order is currently {order_status_text}. "
             "Return eligibility cannot be determined automatically in chat because delivery timing, "
             "item condition, packaging, and prior return details are not verified here."
         )

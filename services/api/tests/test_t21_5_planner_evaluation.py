@@ -301,6 +301,17 @@ def test_t21_5_offline_routing_and_response_correctness_evaluation(monkeypatch):
     monkeypatch.setattr(chat_tools.tickets, "list_tickets", fake_list_tickets)
     monkeypatch.setattr(chat_tools.ticket_rows, "count_customer_tickets", AsyncMock(return_value=1))
     monkeypatch.setattr(chat_tools.ownership, "assert_can_access_order", AsyncMock(return_value=order_newer))
+    monkeypatch.setattr(
+        chat_tools.returns_repository,
+        "preview_order_return_eligibility",
+        AsyncMock(return_value={
+            "eligible": True,
+            "reason_code": "eligible",
+            "order_status": "delivered",
+            "window_days": 30,
+            "return_deadline_date": None,
+        }),
+    )
 
     rag_citation = Citation(
         number=1,
@@ -401,7 +412,7 @@ def test_t21_5_offline_routing_and_response_correctness_evaluation(monkeypatch):
         OfflineEvalCase(
             "H11", "return_policy_order", "Can I return my latest order?",
             {"intent": "refund", "operation": "check_return_policy", "entity": {"type": "order", "selector": "latest"}, "requested_fields": ["eligibility"], "parameters": {}},
-            "refund", "resolved", chat_tools.Tool.CHECK_RETURN_POLICY, expected_substrings=("Return eligibility cannot be determined automatically",),
+            "refund", "resolved", chat_tools.Tool.CHECK_RETURN_POLICY, expected_substrings=("eligible for a whole-order return",),
         ),
         OfflineEvalCase(
             "H12", "refund_basis_order", "How much could I get back for that order?",
@@ -1142,6 +1153,17 @@ def test_t21_5_l10_ticket_messages_and_l12_eligibility_vs_execution(monkeypatch)
     assert "We are reviewing your request." in ans_msg.answer
 
     # L12: Return & refund eligibility questions remain check_return_policy (resolved)
+    monkeypatch.setattr(
+        chat_tools.returns_repository,
+        "preview_order_return_eligibility",
+        AsyncMock(return_value={
+            "eligible": True,
+            "reason_code": "eligible",
+            "order_status": "delivered",
+            "window_days": 30,
+            "return_deadline_date": None,
+        }),
+    )
     for question in (
         "Can I return my latest order?",
         "Am I eligible to return my latest order?",
@@ -1165,7 +1187,7 @@ def test_t21_5_l10_ticket_messages_and_l12_eligibility_vs_execution(monkeypatch)
         assert exec_elig.route == "refund"
         assert exec_elig.resolution is not None
         assert exec_elig.resolution.status == "resolved"
-        assert "Return eligibility cannot be determined automatically" in ans_elig.answer
+        assert "eligible for a whole-order return" in ans_elig.answer
 
     # Ambiguous action request -> clarify
     graph_amb = _build_graph(monkeypatch, customer_id=customer_id, conversation_id=conversation_id)

@@ -696,19 +696,44 @@ def test_bug15_table_window_extraction_and_direct_conclusion(monkeypatch):
 
 
 def test_bug16_cancellation_capability_boundary():
+    from app.services.capabilities import build_application_capability
+
     c2 = Citation(2, "chunk-2", "doc-1", "Public KB", 2)
     answer_text = (
         "An order can be cancelled while its status is Processing or Packed. [2]\n"
         "Open My Orders, select the order, and choose Cancel Order. [2]\n"
         "Once an order is marked Shipped, it cannot be cancelled. [2]"
     )
+    enabled_cap = build_application_capability()
     filtered_text, filtered_cits = _apply_cancellation_capability_boundary(
-        "How do I cancel an order?", answer_text, (c2,),
+        "What is the cancellation policy?", answer_text, (c2,), capabilities=enabled_cap,
     )
     assert "choose Cancel Order" not in filtered_text
-    assert "Processing or Packed. [2]" in filtered_text
-    assert "Self-service order cancellation is not available" in filtered_text
+    assert "Processing or Packed" not in filtered_text
+    assert "Self-service order cancellation is not available" not in filtered_text
+    assert "pending or confirmed orders" in filtered_text.lower()
+    assert "Once an order is marked Shipped, it cannot be cancelled. [2]" in filtered_text
     assert filtered_cits == (c2,)
+
+    disabled_cap = build_application_capability(
+        enabled_confirmation_operations=frozenset(),
+        confirmation_handlers={},
+    )
+    disabled_text, disabled_cits = _apply_cancellation_capability_boundary(
+        "How do I cancel an order?", answer_text, (c2,), capabilities=disabled_cap,
+    )
+    assert "currently unavailable in chat" in disabled_text
+    assert disabled_cits == (c2,)
+
+    all_stale_text, all_stale_cits = _apply_cancellation_capability_boundary(
+        "What is the cancellation policy?",
+        "An order can be cancelled while its status is Processing or Packed. [2]",
+        (c2,),
+        capabilities=enabled_cap,
+    )
+    assert "Processing or Packed" not in all_stale_text
+    assert "pending or confirmed orders" in all_stale_text.lower()
+    assert all_stale_cits == ()
 
 
 def test_elapsed_return_followups_subject_omitted_and_topic_preserved(monkeypatch):

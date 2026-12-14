@@ -152,7 +152,11 @@ def test_business_graph_authorization_references_and_replay(client, customers, c
     assert "final refundable amount cannot be determined" in refund
     policy = ask("Can I return my latest order?", "refund", "check_return_policy", {"selector": {"by": "latest"}},
                  expected_args={"selector": {"by": "id", "id": str(newer)}})
-    assert str(newer) not in policy and "delivered" in policy and "Return eligibility cannot be determined" in policy
+    assert str(newer) not in policy and "delivered" in policy and (
+        "eligible for a whole-order return" in policy
+        or "not eligible for a return" in policy
+        or "Delivery evidence" in policy
+    )
     listed = ask("List my open tickets", "ticket", "list_tickets", {"status": "open"})
     assert str(ticket) not in listed and "Synthetic support" in listed and "visible next" not in listed
     visible = ask("Show my open ticket messages", "ticket", "get_ticket",

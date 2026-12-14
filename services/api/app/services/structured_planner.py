@@ -430,7 +430,7 @@ async def plan_request(
     )
     cap = capabilities if capabilities is not None else build_application_capability()
     instruction = f"{PLANNER_INSTRUCTION}\n{cap.prompt_summary()}"
-    if selected_product_id is not None or (verified_context and any(verified_context.values())):
+    if selected_product_id is not None or selected_order_id is not None or (verified_context and any(verified_context.values())):
         instruction += STRUCTURED_CONTEXT_INSTRUCTION
 
     try:

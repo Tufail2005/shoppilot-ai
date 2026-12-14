@@ -292,6 +292,7 @@ async def send_message(
         client_message_id=payload.client_message_id,
         message=payload.message,
         product_id=payload.product_id,
+        order_id=payload.order_id,
         confirmation=payload.confirmation,
     )
 

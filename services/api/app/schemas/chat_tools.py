@@ -212,12 +212,15 @@ class TicketCreated(StrictToolModel):
 class ReturnPolicy(StrictToolModel):
     order_id: UUID
     order_status: OrderStatus
-    eligibility: Literal["undetermined"] = "undetermined"
+    eligibility: Literal["eligible", "ineligible", "undetermined"] = "undetermined"
+    reason_code: str | None = None
+    window_days: int | None = None
+    return_deadline_date: date | None = None
     reasons: tuple[Literal[
         "unsupported_policy", "unknown_applicability", "missing_delivery_time",
         "missing_item_condition", "missing_packaging", "missing_restriction_facts",
         "unknown_previous_returns", "conflicting_evidence",
-    ], ...]
+    ], ...] = ()
 
 
 class RefundBasis(StrictToolModel):

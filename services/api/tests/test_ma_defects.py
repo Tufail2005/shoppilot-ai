@@ -346,3 +346,331 @@ def test_ma05_policy_eligibility_negation_quote_never_create_confirmations(
     assert res.status == expected_status
     assert res.operation == expected_op
     assert res.status != "prepare_confirmation"
+
+
+def test_ma01_prepare_chat_forwards_order_id_in_new_and_replay_paths(monkeypatch):
+    from contextlib import asynccontextmanager
+    from app.services import chat as chat_service
+
+    conv_id = uuid4()
+    user_id = uuid4()
+    order_id = uuid4()
+    client_msg_id = uuid4()
+    payload = ChatMessageIn(
+        client_message_id=client_msg_id,
+        message="What did I pay for this order?",
+        order_id=order_id,
+    )
+
+    class _FakeCursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    class _FakePool:
+        @asynccontextmanager
+        async def connection(self):
+            yield _FakeConn()
+
+    class _FakeLease:
+        durable = None
+
+        async def release(self):
+            return None
+
+    async def _run(is_new: bool):
+        existing_row = None if is_new else {"id": uuid4(), "content": payload.message}
+        monkeypatch.setattr(
+            chat_service.conversations_repository,
+            "create_if_absent",
+            AsyncMock(return_value=True),
+        )
+        monkeypatch.setattr(
+            chat_service.conversations_repository,
+            "get_conversation",
+            AsyncMock(return_value={"id": conv_id, "user_id": user_id}),
+        )
+        monkeypatch.setattr(
+            chat_service,
+            "build_customer_request_context",
+            AsyncMock(return_value=SimpleNamespace(customer_id=user_id)),
+        )
+        monkeypatch.setattr(
+            chat_service.messages_repository,
+            "get_by_client_message_id",
+            AsyncMock(return_value=existing_row),
+        )
+        monkeypatch.setattr(
+            chat_service.messages_repository,
+            "insert_user_message",
+            AsyncMock(return_value={"id": uuid4(), "content": payload.message}),
+        )
+        monkeypatch.setattr(chat_service.messages_repository, "get_owned_reply", AsyncMock(return_value={"id": uuid4()}))
+        monkeypatch.setattr(chat_service.durable_admission, "admit", AsyncMock(return_value=None))
+        monkeypatch.setattr(chat_service.durable_admission, "acquire", AsyncMock(return_value=object()))
+        monkeypatch.setattr(chat_service.conversations_repository, "touch", AsyncMock(return_value=1))
+
+        return await chat_service.prepare_chat(
+            _FakePool(),
+            user_id=user_id,
+            payload=chat_service.ChatIn(
+                conversation_id=conv_id,
+                client_message_id=client_msg_id,
+                message=payload.message,
+                order_id=order_id,
+            ),
+            admission=SimpleNamespace(acquire=AsyncMock(return_value=_FakeLease())),
+            observation=SimpleNamespace(finish=lambda *a, **kw: None),
+        )
+
+    prepared_new = asyncio.run(_run(True))
+    assert prepared_new.order_id == order_id
+
+    prepared_replay = asyncio.run(_run(False))
+    assert prepared_replay.order_id == order_id
+
+
+def test_ma01_selected_order_answers_for_all_seven_order_facts(monkeypatch):
+    oid = uuid4()
+    pid = uuid4()
+    now = datetime(2026, 12, 14, 10, 0, tzinfo=UTC)
+    item = schema.OrderItem(
+        id=uuid4(),
+        product_id=pid,
+        current_name="Quiet Kettle",
+        current_sku="QK-001",
+        quantity=2,
+        unit_price_at_purchase=Decimal("450.00"),
+        line_total=Decimal("900.00"),
+    )
+    paid_order = schema.OrderDetail(
+        id=oid,
+        status="confirmed",
+        total=Decimal("900.00"),
+        currency="INR",
+        created_at=now,
+        items=(item,),
+        has_more_items=False,
+        payment_status="succeeded",
+    )
+    paid_resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.GET_ORDER,
+        result=schema.Success[schema.OrderDetail](outcome="ok", payload=paid_order),
+        evidence=chat_tools.Evidence(orders=(oid,)),
+    )
+
+    # 1. Total
+    total_reply = chat_synthesis.deterministic_fallback(paid_resp, "What is the total for this order?")
+    assert "₹900" in total_reply
+
+    # 2. Amount actually paid (paid vs unpaid)
+    paid_reply = chat_synthesis.deterministic_fallback(paid_resp, "What did I pay for this order?")
+    assert "You paid ₹900" in paid_reply
+    assert "succeeded" in paid_reply
+
+    unpaid_order = paid_order.model_copy(update={"status": "pending", "payment_status": "pending"})
+    unpaid_resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.GET_ORDER,
+        result=schema.Success[schema.OrderDetail](outcome="ok", payload=unpaid_order),
+        evidence=chat_tools.Evidence(orders=(oid,)),
+    )
+    unpaid_reply = chat_synthesis.deterministic_fallback(unpaid_resp, "What did I pay for this order?")
+    assert "No payment has been completed" in unpaid_reply
+    assert "₹0" in unpaid_reply
+
+    # 3. Products
+    products_reply = chat_synthesis.deterministic_fallback(paid_resp, "What products are in this order?")
+    assert "Quiet Kettle" in products_reply
+    assert "2 × Quiet Kettle" in products_reply
+
+    # 4. Status
+    status_reply = chat_synthesis.deterministic_fallback(paid_resp, "What is the status of this order?")
+    assert "confirmed" in status_reply
+
+    # 5. Cancellation eligibility
+    cancel_elig_reply = chat_synthesis.deterministic_fallback(paid_resp, "Is this order eligible for cancellation?")
+    assert "eligible for cancellation" in cancel_elig_reply
+
+    # 6. Return eligibility (deterministic backend check_return_policy)
+    monkeypatch.setattr(chat_tools.ownership, "assert_can_access_order", AsyncMock(return_value={"id": oid}))
+    monkeypatch.setattr(
+        chat_tools.returns_repository,
+        "preview_order_return_eligibility",
+        AsyncMock(
+            return_value={
+                "eligible": True,
+                "reason_code": "eligible",
+                "order_status": "delivered",
+                "total": Decimal("900.00"),
+                "currency": "INR",
+                "delivered_at": now,
+                "window_days": 30,
+                "return_deadline_date": datetime(2027, 1, 13, tzinfo=UTC).date(),
+                "auto_approval_limit": Decimal("500.00"),
+                "requires_admin_approval": True,
+            }
+        ),
+    )
+    ret_payload, _, _ = asyncio.run(
+        chat_tools.check_return_policy(
+            AsyncMock(),
+            uuid4(),
+            schema.OrderLookup(selector=schema.ByID(by="id", id=str(oid))),
+            {},
+            None,
+        )
+    )
+    ret_resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.CHECK_RETURN_POLICY,
+        result=schema.Success[schema.ReturnPolicy](outcome="ok", payload=ret_payload),
+        evidence=chat_tools.Evidence(orders=(oid,)),
+    )
+    ret_reply = chat_synthesis.deterministic_fallback(ret_resp, "Is this order eligible for return?")
+    assert "eligible for a whole-order return" in ret_reply
+    assert "30-day return window" in ret_reply
+
+    # 7. Refund status
+    refund_payload = schema.RefundStatus(
+        order_id=oid,
+        order_status="cancelled",
+        payment_status="succeeded",
+        has_refund_decision=True,
+        refund_amount=Decimal("900.00"),
+        currency="INR",
+        disposition="pending_review",
+        settlement="pending_settlement",
+        escalation_status="open",
+        source_type="order_cancellation",
+    )
+    refund_resp = chat_tools.BusinessResponse(
+        tool=chat_tools.Tool.GET_REFUND_STATUS,
+        result=schema.Success[schema.RefundStatus](outcome="ok", payload=refund_payload),
+        evidence=chat_tools.Evidence(orders=(oid,)),
+    )
+    refund_reply = chat_synthesis.deterministic_fallback(refund_resp, "What is the refund status for this order?")
+    assert "awaiting administrator approval" in refund_reply
+    assert "₹900" in refund_reply
+
+
+def test_ma01_http_post_messages_forwards_order_id_new_and_replay(monkeypatch):
+    from contextlib import asynccontextmanager
+    from fastapi.testclient import TestClient
+    from app.core.provider_concurrency import ProviderLimiters
+    from app.db import get_db
+    from app.main import app
+    from app.routers import chat as chat_router
+    from app.services import chat as chat_service, rag as rag_service
+
+    conv_id = uuid4()
+    user_id = uuid4()
+    order_id = uuid4()
+    client_msg_id = uuid4()
+    seen_prepared_order_ids: list = []
+
+    class _FakeCursor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeConn:
+        def cursor(self):
+            return _FakeCursor()
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    class _FakePool:
+        @asynccontextmanager
+        async def connection(self):
+            yield _FakeConn()
+
+    class _FakeLease:
+        durable = None
+
+        async def release(self):
+            return None
+
+    async def _fake_stream_chat(pool, *args, prepared, **kwargs):
+        seen_prepared_order_ids.append(prepared.order_id)
+        await prepared.lease.release()
+        yield chat_service.sse_event("done", {"conversation_id": str(conv_id)})
+
+    state = {"calls": 0}
+
+    async def _fake_get_by_cid(cursor, *, conversation_id, client_message_id):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            return None
+        return {"id": uuid4(), "content": "What did I pay for this order?"}
+
+    monkeypatch.setattr(chat_service.conversations_repository, "create_if_absent", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        chat_service.conversations_repository,
+        "get_conversation",
+        AsyncMock(return_value={"id": conv_id, "user_id": user_id}),
+    )
+    monkeypatch.setattr(
+        chat_service,
+        "build_customer_request_context",
+        AsyncMock(return_value=SimpleNamespace(customer_id=user_id)),
+    )
+    monkeypatch.setattr(chat_service.messages_repository, "get_by_client_message_id", _fake_get_by_cid)
+    monkeypatch.setattr(
+        chat_service.messages_repository,
+        "insert_user_message",
+        AsyncMock(return_value={"id": uuid4(), "content": "What did I pay for this order?"}),
+    )
+    monkeypatch.setattr(chat_service.messages_repository, "get_owned_reply", AsyncMock(return_value={"id": uuid4()}))
+    monkeypatch.setattr(chat_service.durable_admission, "admit", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat_service.durable_admission, "acquire", AsyncMock(return_value=object()))
+    monkeypatch.setattr(chat_service.conversations_repository, "touch", AsyncMock(return_value=1))
+    monkeypatch.setattr(chat_router, "admit_attempt", AsyncMock(return_value=None))
+    monkeypatch.setattr(chat_router.chat_service, "stream_chat", _fake_stream_chat)
+    monkeypatch.setattr(
+        chat_service,
+        "get_chat_admission",
+        lambda: SimpleNamespace(acquire=AsyncMock(return_value=_FakeLease())),
+    )
+
+    app.dependency_overrides[chat_router.customer_access] = lambda: {"id": str(user_id), "role": "customer"}
+    app.dependency_overrides[get_db] = lambda: _FakePool()
+    app.dependency_overrides[chat_router.get_provider_limiters] = lambda: SimpleNamespace()
+    app.dependency_overrides[chat_router.get_chat_graph] = lambda: object()
+    app.dependency_overrides[rag_service.get_query_embedding_provider] = lambda: object()
+    app.dependency_overrides[rag_service.get_generation_provider] = lambda: object()
+
+    try:
+        client = TestClient(app)
+        body = {
+            "client_message_id": str(client_msg_id),
+            "message": "What did I pay for this order?",
+            "order_id": str(order_id),
+        }
+        r1 = client.post(f"/conversations/{conv_id}/messages", json=body)
+        r2 = client.post(f"/conversations/{conv_id}/messages", json=body)
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert seen_prepared_order_ids == [order_id, order_id]
+    finally:
+        for dep in (
+            chat_router.customer_access,
+            get_db,
+            chat_router.get_provider_limiters,
+            chat_router.get_chat_graph,
+            rag_service.get_query_embedding_provider,
+            rag_service.get_generation_provider,
+        ):
+            app.dependency_overrides.pop(dep, None)

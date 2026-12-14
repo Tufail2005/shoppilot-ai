@@ -464,6 +464,7 @@ async def prepare_chat(
                             context=context,
                             lease=lease,
                             product_id=payload.product_id,
+                            order_id=payload.order_id,
                             confirmation_action=payload.confirmation,
                         )
 
@@ -521,6 +522,7 @@ async def prepare_chat(
                             context=context,
                             lease=lease,
                             product_id=payload.product_id,
+                            order_id=payload.order_id,
                             confirmation_action=payload.confirmation,
                         )
 
@@ -550,6 +552,7 @@ async def prepare_chat(
                         context=context,
                         lease=lease,
                         product_id=payload.product_id,
+                        order_id=payload.order_id,
                         confirmation_action=payload.confirmation,
                     )
     except HTTPException:

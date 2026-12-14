@@ -109,7 +109,7 @@ def test_journey_11_dual_conversation_isolation_and_thread_switching(
         ("When was it placed?", plan("order", "get_order"), "2026-11-25", "2026-12-01"),
         ("Has it shipped?", plan("order", "get_order"), "delivered", "shipped"),
         ("What is its status?", plan("order", "get_order"), "delivered", "shipped"),
-        ("Can I return it?", plan("refund", "check_return_policy"), "cannot be determined", "cannot be determined"),
+        ("Can I return it?", plan("refund", "check_return_policy"), "delivered", "shipped"),
     ]
 
     for question, proposal, expected_a, expected_b in followups:

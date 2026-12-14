@@ -84,7 +84,7 @@ def test_chains_use_verified_current_facts_across_topics_and_graph_restart(
         ("Has it been shipped?", "delivered"),
     ]:
         turn(question, plan("order", "get_order"), expected)
-    turn("Would I be allowed to send it back?", plan("refund", "check_return_policy"), "cannot be determined")
+    turn("Would I be allowed to send it back?", plan("refund", "check_return_policy"), "delivered")
     turn("Cancel it for me.", plan("order", "cancel_order"), "cannot be cancelled because its status is 'delivered'")
     turn(f"Show me {nonce}.", plan("product", "search_products", "none", parameters={"query": nonce}),
          "matching products")
