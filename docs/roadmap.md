@@ -101,7 +101,11 @@ This document is the canonical record of ShopPilot AI's implementation phases, p
   - API alone (`TICKET_WORKER_ENABLED=0`): `208.1 MiB` peak (`206.5 MiB` steady), `2` DB connections (`shoppilot_api`).
   - API + `TicketWorker` (`TICKET_WORKER_ENABLED=1`, `TICKET_WORKER_QUOTA_MODE=shared`): `336.3 MiB` peak (`325.9 MiB` steady), `3` DB connections (`2` `shoppilot_api`, `1` `shoppilot_ticket_worker`).
   - Verified fail-closed startup without `provider_budget`, automatic worker `SIGKILL` recovery, `503` on expired heartbeat, `503` in `3.03s` on paused DB + recovery, and `0.77s` `SIGTERM` graceful exit (`ExitCode=0`).
-- **Vulnerability Scan Findings:** `pip-audit` on `uv.lock --no-dev` reported 4 `orjson==3.13.0` advisories (`PYSEC-2026-4403`–`PYSEC-2026-4406`, transitive via `langgraph-*`/`langsmith`, no fix version published yet); `docker scout` requires Docker Hub login (unauthenticated locally) and `trivy` is not installed.
+- **Vulnerability Scan Findings:** `orjson==3.13.0` (`PYSEC-2026-4403`–`PYSEC-2026-4406`) **resolved** by upgrading `langgraph==1.3.3` and `langgraph-checkpoint-postgres==3.3.0` (migrating to `meteorjson==3.13.0` and removing `orjson` from `uv.lock`). Trivy `0.77.0` scan of multi-stage `shoppilot-api:phase18c` (`python:3.14-slim`, Debian 13.8, `uv==0.13.4` in builder stage only): `0` `CRITICAL` (`uv` `GHSA-hq85-5cpj-mr62` and 10 Rust binary findings eliminated from runtime), `48` `HIGH` (`47` Debian OS packages with `fix=None` + `1` `setuptools 70.3.0` `CVE-2025-47273`), `62` `MEDIUM`, `71` `LOW`, `16` `UNKNOWN`.
+- **512 MiB / 0.5 CPU Stress & Ingestion Measurements (Isolated DB + Controlled Mock Providers):**
+  - Idle API + `TicketWorker`: `349.57 MiB` (`351.95 MiB` cgroup peak), `3` DB connections (`2` `shoppilot_api`, `1` `shoppilot_ticket_worker`), `146` `xact_commit` / `20s`.
+  - Near-20 MiB valid PDF (`18.89 MiB`, 250 pages) ingestion alone: `481.23 MiB` (`482.4 MiB` peak, `29.6 MiB` headroom); `4.96 MiB` PDF peaked at `460.38 MiB`.
+  - Near-20 MiB PDF ingestion alongside active `TicketWorker`: **`510.98 MiB` (`512.0 MiB` cgroup ceiling)** — `0 MiB` headroom, high OOM risk at `20 MiB`. Recommend lowering production `MAX_DOCUMENT_SIZE` to `5 MiB`–`10 MiB` or keeping `TICKET_WORKER_ENABLED=0` on Render Free (`512 MiB`).
 
 ---
 
