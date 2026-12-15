@@ -9,12 +9,12 @@ For phase history, product decisions (`PD-01`–`PD-09`), acceptance gates, and 
 
 ShopPilot AI is an autonomous AI customer-support and e-commerce platform. Routine customer support, catalog/order/ticket lookups, and policy-bounded commerce actions are handled by a single logical AI support agent, while human administrators supervise escalations, fulfilment, return inspections, and exceptional takeovers.
 
-| Layer | Technologies |
-|---|---|
-| **Frontend** | Next.js (App Router), TypeScript, Tailwind CSS (`apps/web/`) |
-| **Backend API & Worker** | FastAPI, Python, Pydantic, `psycopg 3` / `psycopg_pool`, `uv` (`services/api/`) |
-| **Database & Platform** | Supabase (PostgreSQL, Auth, Storage, `pgvector` 768-dim embeddings) (`supabase/migrations/`) |
-| **AI & Orchestration** | Google Gemini (`google-genai`), LangGraph (`langgraph-checkpoint-postgres`), `TicketWorker` |
+| Layer                    | Technologies                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------- |
+| **Frontend**             | Next.js (App Router), TypeScript, Tailwind CSS (`apps/web/`)                                 |
+| **Backend API & Worker** | FastAPI, Python, Pydantic, `psycopg 3` / `psycopg_pool`, `uv` (`services/api/`)              |
+| **Database & Platform**  | Supabase (PostgreSQL, Auth, Storage, `pgvector` 768-dim embeddings) (`supabase/migrations/`) |
+| **AI & Orchestration**   | Google Gemini (`google-genai`), LangGraph (`langgraph-checkpoint-postgres`), `TicketWorker`  |
 
 ```mermaid
 flowchart LR
@@ -33,17 +33,20 @@ flowchart LR
 ## 2. Layer Responsibilities
 
 ### Frontend (`apps/web/`)
+
 - **Server Components by default:** Protected routes verify the active account server-side (`GET /me`) with `Cache-Control: no-store`. `apps/web/proxy.ts` refreshes Supabase Auth cookies and enforces `AUTH_CHECK_TIMEOUT_MS = 5000`, returning `503` without clearing session cookies on auth gateway stalls.
 - **Customer Routes:** `/`, `/login`, `/signup`, `/products`, `/products/[id]`, `/cart`, `/orders`, `/orders/[id]`, `/tickets`, `/tickets/[id]`, `/tickets/new`, `/chat`, `/account`.
 - **Administrator Routes:** `/dashboard`, `/dashboard/orders`, `/dashboard/orders/[id]`, `/dashboard/tickets`, `/dashboard/tickets/[id]`, `/dashboard/escalations`, `/dashboard/escalations/[id]`, `/dashboard/knowledge-base`, `/dashboard/knowledge-assistant`, `/dashboard/ai-operations`.
 - **Client Boundaries:** `apps/web/lib/` centralizes API calls; `apps/web/lib/sse.ts` parses incremental UTF-8 SSE frames; `apps/web/app/chat/confirmation-card.tsx` renders inline confirmation cards; `AccountBoundary` clears stale views on sign-out or account switch.
 
 ### Backend (`services/api/`)
+
 - **Strict Layering:** `routers` (HTTP contracts & dependency resolution) → `services` (business rules & orchestration) → `repositories` (parameterized SQL) → PostgreSQL.
 - **Shared Logic:** Customer REST, AI Chat Tools, `TicketWorker`, and Admin REST share the same deterministic services (`orders`, `payments`, `cancellations`, `returns`, `refunds`, `tickets`, `escalations`, `confirmations`).
 - **Transaction Boundary:** Database transactions are kept short (`10s` default statement timeout) and **never** span Gemini API calls or SSE streaming.
 
 ### Database (`supabase/migrations/`, `supabase/seed.sql`)
+
 - **Schema Source of Truth:** `50` forward SQL migrations across `39` RLS-enabled application tables: `19` `public`, `8` `shoppilot_ticket`, `7` `shoppilot_guardrail`, and `5` `shoppilot_checkpoint`.
 - **Replay-Safe Seed:** `supabase/seed.sql` runs in a single transaction (`ON CONFLICT DO NOTHING` / identity verification) and never overwrites live account roles, product edits, or existing orders/tickets.
 
@@ -112,11 +115,13 @@ flowchart TD
 ## 7. Agent Tools & Durable Confirmations
 
 ### Tool Registry (`chat_tools.REGISTRY`)
+
 - **Read/Calc Tools:** `search_products`, `list_orders`, `get_order` (includes `payment_status`), `list_tickets`, `get_ticket`, `check_return_policy`, `calculate_refund`, `get_refund_status`.
 - **Confirmed Mutation Tools:** `prepare_order` → `create_order` (creates `pending` order and directs to `/orders/[id]` for UI payment), `cancel_order`, `initiate_return`, `create_ticket` (with preflight `find_matching_open_ticket` duplicate prevention).
 - **Capability Projection (`capabilities.py`):** `ApplicationCapability` projects enabled tools and workflow flags directly into `structured_planner.py` and `rag_prompt.py`, replacing hardcoded KB abstention patches.
 
 ### Durable Action Confirmations (`public.pending_confirmations`)
+
 - **10-Minute TTL (`PD-08`):** Bound to `(customer_id, conversation_id, operation_type, target_resource_id, parameters_hash, expected_state_version, response_message_id, client_request_id)`.
 - **Single-Use Execution:** `ChatGraph` `prepare_confirmation` creates at most one active `pending` row per conversation (superseding prior pending rows). `handle_confirmation` locks and consumes the row (`FOR UPDATE`), revalidates state version (e.g., rejects if order shipped before confirm), executes the deterministic service, and verifies the committed DB receipt via `verify_outcome` before rendering a Path A receipt. Generic `"yes"` without an active unexpired row routes to `clarify`.
 
@@ -171,24 +176,25 @@ stateDiagram-v2
 
 ### Audit Findings (`F-001`–`F-014`) & Final Disposition
 
-| ID | Finding | Final Status | Resolution / Mitigation |
-|---|---|---|---|
-| **F-001** | Regex veto (`_corroborated_business`) rejected `9/12` order paraphrases | **Resolved** | Replaced in Phase 21 with `RequestPlan` + `structured_planner` + `plan_resolver` (`0` `CLARIFY_VETO`). |
-| **F-002** | `synthesize_business_response` wasted a 10s LLM call on single-reply reads | **Resolved** | Phase 20 Path A bypasses synthesis (`1 → 0` calls); Phase 28 adds Path B `ResponseEvidence`. |
-| **F-003** | Missing order cancellation, fulfilment, and inventory restoration | **Resolved** | Phases 23 & 25 (`orders` status trigger, `SECURITY DEFINER` transitions, `cancellations.py`). |
-| **F-004** | Missing simulated payment lifecycle and refund settlement | **Resolved** | Phases 24–25 (`payments.py`, `refunds.py`, `INR ₹500` / `USD $50` limits, settlement). |
-| **F-005** | Multi-call LLM pipeline latency & concurrency bottlenecks | **Mitigated** | Consolidated to 1 planner call + Path A 0-LLM + caches; concurrent quota failures persist (`conc=2` `4/6` fail, `conc=4` `8/8` fail). |
-| **F-006** | `TicketWorker` disabled & `TicketGraph` read-only | **Resolved** | Phase 27 (`execute_business_action`, evidence-gated `resolved`, approval resumption); prod worker requires verified quota. |
-| **F-007** | Frontend `ticketIntent()` blocked `Tool.CREATE_TICKET` in chat | **Resolved** | Phase 26 (`T-26.5` / `T-26.7`) enabled confirmed `create_ticket` and removed `ticketIntent()`. |
-| **F-008** | Historical Phase 18A ~285s session-loss incident | **Mitigated** | `AUTH_CHECK_TIMEOUT_MS = 5000` in `proxy.ts` fails closed with `503` without clearing cookies; historical root cause remains unconfirmed. |
-| **F-009** | No query embedding or public RAG caching | **Resolved** | Phase 29 (`T-29.3`) bounded in-memory LRU+TTL caches (no Redis). |
-| **F-010** | `build_customer_request_context` ran 3× per turn | **Resolved** | Phase 22 (`T-22.1`) consolidated into 1 load in `load_and_authorize`. |
-| **F-011** | Hardcoded KB abstention patches instead of capability contract | **Resolved** | Phase 28 (`T-28.1`) `ApplicationCapability` code projection. |
-| **F-012** | Lack of structured `AgentState` & narrow `is_referential()` regexes | **Resolved** | Phase 22 `AgentState` v3 (`active_*_id`, `recent_entities`, `ordered_reference`). |
-| **F-013** | Mocked Gemini tests & shared-process `TestClient` lifespan conflict | **Resolved** | Phase 19 (`conftest.py` guard) + `T-30.3` live Gemini eval (`136/150` calls, `0` security violations). |
-| **F-014** | `admin_overview` `LATERAL` join under 2s timeout | **Accepted** | Measured `2.400 ms` at `1,200` tickets / `96,000` jobs (warm-buffer disposable workload only). |
+| ID        | Finding                                                                    | Final Status  | Resolution / Mitigation                                                                                                                   |
+| --------- | -------------------------------------------------------------------------- | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| **F-001** | Regex veto (`_corroborated_business`) rejected `9/12` order paraphrases    | **Resolved**  | Replaced in Phase 21 with `RequestPlan` + `structured_planner` + `plan_resolver` (`0` `CLARIFY_VETO`).                                    |
+| **F-002** | `synthesize_business_response` wasted a 10s LLM call on single-reply reads | **Resolved**  | Phase 20 Path A bypasses synthesis (`1 → 0` calls); Phase 28 adds Path B `ResponseEvidence`.                                              |
+| **F-003** | Missing order cancellation, fulfilment, and inventory restoration          | **Resolved**  | Phases 23 & 25 (`orders` status trigger, `SECURITY DEFINER` transitions, `cancellations.py`).                                             |
+| **F-004** | Missing simulated payment lifecycle and refund settlement                  | **Resolved**  | Phases 24–25 (`payments.py`, `refunds.py`, `INR ₹500` / `USD $50` limits, settlement).                                                    |
+| **F-005** | Multi-call LLM pipeline latency & concurrency bottlenecks                  | **Mitigated** | Consolidated to 1 planner call + Path A 0-LLM + caches; concurrent quota failures persist (`conc=2` `4/6` fail, `conc=4` `8/8` fail).     |
+| **F-006** | `TicketWorker` disabled & `TicketGraph` read-only                          | **Resolved**  | Phase 27 (`execute_business_action`, evidence-gated `resolved`, approval resumption); prod worker requires verified quota.                |
+| **F-007** | Frontend `ticketIntent()` blocked `Tool.CREATE_TICKET` in chat             | **Resolved**  | Phase 26 (`T-26.5` / `T-26.7`) enabled confirmed `create_ticket` and removed `ticketIntent()`.                                            |
+| **F-008** | Historical Phase 18A ~285s session-loss incident                           | **Mitigated** | `AUTH_CHECK_TIMEOUT_MS = 5000` in `proxy.ts` fails closed with `503` without clearing cookies; historical root cause remains unconfirmed. |
+| **F-009** | No query embedding or public RAG caching                                   | **Resolved**  | Phase 29 (`T-29.3`) bounded in-memory LRU+TTL caches (no Redis).                                                                          |
+| **F-010** | `build_customer_request_context` ran 3× per turn                           | **Resolved**  | Phase 22 (`T-22.1`) consolidated into 1 load in `load_and_authorize`.                                                                     |
+| **F-011** | Hardcoded KB abstention patches instead of capability contract             | **Resolved**  | Phase 28 (`T-28.1`) `ApplicationCapability` code projection.                                                                              |
+| **F-012** | Lack of structured `AgentState` & narrow `is_referential()` regexes        | **Resolved**  | Phase 22 `AgentState` v3 (`active_*_id`, `recent_entities`, `ordered_reference`).                                                         |
+| **F-013** | Mocked Gemini tests & shared-process `TestClient` lifespan conflict        | **Resolved**  | Phase 19 (`conftest.py` guard) + `T-30.3` live Gemini eval (`136/150` calls, `0` security violations).                                    |
+| **F-014** | `admin_overview` `LATERAL` join under 2s timeout                           | **Accepted**  | Measured `2.400 ms` at `1,200` tickets / `96,000` jobs (warm-buffer disposable workload only).                                            |
 
 ### Guardrails & Threat Findings (`H1`–`H6`)
+
 - **H1/H2 (HTTP/Multipart Bounds):** Closed by received-byte limits (`413`), parse-time multipart bounds, duplicate-key rejection, and JSON depth caps.
 - **H3 (Rate Limiting & Shared Budget):** Mitigated by `shoppilot_guardrail` PostgreSQL fixed-window limits and `SharedProviderBudget`; production deployment requires verified project-level quotas.
 - **H4 (Claim-Level Evidence Linking):** Partially mitigated by verbatim quote + literal value/UUID binding (does not establish general semantic entailment).
@@ -196,6 +202,7 @@ stateDiagram-v2
 - **H6 (Telemetry):** Bounded fixed-label counters; no general keyword-refusal or secondary-LLM judge.
 
 ### Measured Performance & Live Evaluation Summary
+
 - **Phase 20 Synthesis Bypass:** Reduced synthesis provider calls `1 → 0` across all 11 single-reply Path A categories (`207/207` offline, `82/82` Postgres).
 - **Phase 21 `T-21.5` Live Planner:** `33/34` (`97.1%`) Stage B E2E routing, `12/12` (`100%`) Stage 0 paraphrases, `6/6` (`100%`) held-out `HO-01`–`HO-06`, `0` ungrounded IDs.
 - **Phase 29 Live Benchmark & Caching:** Sequential `p95` improved `17.011s → 8.411s` (`conc=2` wall `22.289s → 12.335s`); closeout sequential `p50 = 1.3471s`, preliminary `p95 = 3.0346s` (`n=10`).
