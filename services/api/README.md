@@ -397,7 +397,7 @@ uses a deterministic proposal for ordinary reads or one bounded, intent-scoped
 selection call. It can execute one allowlisted read and renders the result
 deterministically.
 The registry, inputs, outputs, and authorization rules are documented in
-[`docs/architecture.md`](../../docs/architecture.md#agent-tools). Only the
+[`docs/architecture.md`](../../docs/architecture.md#7-agent-tools--durable-confirmations). Only the
 keyed, authenticated `POST /tickets` can call `create_ticket`; retain the same
 key and normalized content after a connection failure or 503. A key reused
 with different content still returns `409`. Unkeyed requests retain their
@@ -658,7 +658,7 @@ permit 64 global and 4 per actor; uploads permit 4 global and 2 per admin.
 Queue capacity defaults to 256 global and 32 per customer; failure rolls back
 the operation and returns a retryable 503 with a 5-second hint. Provider
 permits remain held through synchronous transport settlement. See
-[`docs/architecture.md`](../../docs/architecture.md#guardrails-phase-14) for the
+[`docs/architecture.md`](../../docs/architecture.md#11-security-guardrails--audit-findings-summary) for the
 architectural controls and accepted limits.
 
 Before enabling Gemini in production, verify the Google project, exact model
