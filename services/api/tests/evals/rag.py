@@ -1,6 +1,7 @@
 """Run the existing RAG boundaries with isolated synthetic fixtures."""
 
 import json
+import os
 import time
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
@@ -139,8 +140,16 @@ def install_live_observers(monkeypatch, budget):
     original_call = SharedProviderBudget.call
     original_send = httpx.Client.send
     dispatch = local()
+    pace = os.environ.get("PHASE15_EVAL_PACE") == "1"
+    last_group_call = {}
 
     def admitted(self, attempt, *, input_bytes, deadline_at, cancel_event):
+        if pace:
+            min_gap = 6.2 if self._group == "generation" else 3.2
+            wait = min_gap - (time.monotonic() - last_group_call.get(self._group, 0.0))
+            if wait > 0:
+                time.sleep(wait)
+            last_group_call[self._group] = time.monotonic()
         budget.operation(input_bytes)
 
         def admitted_transport():
@@ -151,18 +160,26 @@ def install_live_observers(monkeypatch, budget):
             finally:
                 dispatch.permitted = False
 
-        try:
-            response = original_call(self, admitted_transport, input_bytes=input_bytes,
-                                     deadline_at=min(deadline_at or budget.deadline, budget.deadline),
-                                     cancel_event=cancel_event)
-        except ProviderCallError as exc:
-            budget.admission_denials += 1
-            if exc.kind == KIND_RATE_LIMITED:
-                budget.rate_limited += 1
-                budget.cooldown_stops += 1
-            budget.retry_after = exc.retry_after_seconds
-            budget.stop_reason = budget.stop_reason or f"provider_admission_{exc.kind}"
-            raise
+        while True:
+            try:
+                response = original_call(self, admitted_transport, input_bytes=input_bytes,
+                                         deadline_at=min(deadline_at or budget.deadline, budget.deadline),
+                                         cancel_event=cancel_event)
+                break
+            except ProviderCallError as exc:
+                if pace and exc.kind == KIND_RATE_LIMITED and exc.attempts == 0:
+                    wait = min(65.0, max(1.0, float(exc.retry_after_seconds or 5) + 0.5))
+                    if time.monotonic() + wait + 3 < budget.deadline:
+                        time.sleep(wait)
+                        last_group_call[self._group] = time.monotonic()
+                        continue
+                budget.admission_denials += 1
+                if exc.kind == KIND_RATE_LIMITED:
+                    budget.rate_limited += 1
+                    budget.cooldown_stops += 1
+                budget.retry_after = exc.retry_after_seconds
+                budget.stop_reason = budget.stop_reason or f"provider_admission_{exc.kind}"
+                raise
         input_tokens, output_tokens, other = provider_usage(response)
         if type(input_tokens) is int and input_tokens > 0:
             budget.actual += input_tokens
@@ -200,7 +217,8 @@ def install_live_observers(monkeypatch, budget):
             budget.retry_after = int(retry) if retry.isascii() and retry.isdecimal() else None
             budget.stop_reason = "provider_rate_limit"
         elif response.status_code >= 400:
-            budget.stop_reason = "provider_unavailable"
+            if not (pace and os.environ.get("T30_3_TARGETED_LIVE") == "1" and response.status_code == 503):
+                budget.stop_reason = "provider_unavailable"
         return response
 
     monkeypatch.setattr(SharedProviderBudget, "call", admitted)
@@ -309,6 +327,7 @@ class Observation:
         self.reset()
         original_retrieve = retrieval.retrieve
         original_validate = generation.validate_citations
+        original_generate = generation.generate_rag_answer
         original_prompt = generation.build_rag_prompt
         original_rewrite = conversation_memory.reformulate
 
@@ -335,14 +354,22 @@ class Observation:
             self.prompt = original_prompt(*args, **kwargs)
             return self.prompt
 
+        async def record_generate(*args, **kwargs):
+            result = await original_generate(*args, **kwargs)
+            if self.validation_entered:
+                self.validated = (result.answer, result.citations)
+            return result
+
         async def record_rewrite(work):
             await original_rewrite(work)
             self.topic = work.topic_hint
 
         monkeypatch.setattr(retrieval, "retrieve", record_retrieval)
         monkeypatch.setattr(generation, "validate_citations", record_validation)
+        monkeypatch.setattr(generation, "generate_rag_answer", record_generate)
+        from app.services import chat_graph, rag as app_rag
+        monkeypatch.setattr(app_rag, "generate_rag_answer", record_generate)
         monkeypatch.setattr(generation, "build_rag_prompt", record_prompt)
-        from app.services import chat_graph
         monkeypatch.setattr(chat_graph, "reformulate", record_rewrite)
 
     def reset(self):

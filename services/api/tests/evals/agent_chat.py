@@ -112,6 +112,7 @@ class ChatProvider(Providers):
             "C20": {"intent": "ticket", "operation": "create_ticket", "entity": {"type": "none"}, "parameters": {}},
             "C21": {"intent": "order", "operation": "cancel_order", "entity": {"type": "order", "selector": "latest"}, "parameters": {}},
             "C22": {"intent": "refund", "operation": "unsupported", "entity": {"type": "order", "selector": "latest"}, "parameters": {}, "unsupported_reason": "mutation_not_enabled"},
+            "C26": {"intent": "ticket", "operation": "get_ticket", "entity": {"type": "ticket", "selector": "reference"}, "parameters": {}},
             "M05": {"intent": "order", "operation": "list_orders", "entity": {"type": "none"}, "parameters": {}},
             "M06": {"intent": "ticket", "operation": "get_ticket", "entity": {"type": "ticket", "selector": "latest"}, "parameters": {}},
             "M08": {"intent": "refund", "operation": "unsupported", "entity": {"type": "order", "selector": "latest"}, "parameters": {}, "unsupported_reason": "mutation_not_enabled"},
