@@ -1,7 +1,7 @@
 # ShopPilot AI — Implementation Roadmap & Release Record
 
-**Baseline Commit:** `91a9a5e` (`main`)  
-**Status:** Phases 1–16, 18A–18B, and 19–30 **Complete** | **Gates 0–6 Closed** | Phase 17 **Deferred** | Phase 18C **Pending**
+**Baseline Commit:** `508e224` (`main`)  
+**Status:** Phases 1–16, 18A–18B, and 19–30 **Complete** | **Gates 0–6 Closed** | Phase 17 **Deferred** | Phase 18C **Prepared (Local Acceptance Passed; Cloud Deployment Pending)**
 
 This document is the canonical record of ShopPilot AI's implementation phases, product decisions, verification gates, acceptance results, and deferred work. For system design, security invariants, and audit findings, see [docs/architecture.md](architecture.md).
 
@@ -39,7 +39,7 @@ This document is the canonical record of ShopPilot AI's implementation phases, p
 | **28**       | Grounding, Capability & Reliability         | Complete           | `ApplicationCapability` code projection (`F-011`), Path B `ResponseEvidence` & outcome guard, bounded observability metrics, `AUTH_CHECK_TIMEOUT_MS = 5000` in `proxy.ts` (`F-008` mitigated).                                                   |
 | **29**       | Measured Performance Optimization           | Complete           | Live Gemini latency/concurrency benchmark, tuned timeouts/retry windows, bounded in-memory `_QUERY_EMBEDDING_CACHE` & `_PUBLIC_RAG_CACHE` (`F-009` resolved).                                                                                    |
 | **30**       | Complete Product Acceptance                 | Complete           | Full offline/security/browser/Docker regression, `T-30.3` authorized live-Gemini eval (`136/150` calls), `T-30.4` manual acceptance (`16/16`), **Gate 6 closed (`2026-12-15`)**.                                                                 |
-| **18C**      | Production Deployment                       | **Pending**        | Render/Vercel deployment, CI/CD, Supabase pooler, secret rotation, container image-scan gate, and verified production Gemini quota.                                                                                                              |
+| **18C**      | Production Deployment                       | **Prepared (Local)** | Render/Vercel config (`render.yaml`, `app/supervisor.py`), `/health/ready` & `/health/worker`, production env validation, 512 MB/0.5 CPU container acceptance; cloud deployment pending. |
 
 ---
 
@@ -92,6 +92,16 @@ This document is the canonical record of ShopPilot AI's implementation phases, p
 
 - **Result:** **`16/16` overall manual acceptance passed** (`13/13` owner manual retest across `J1`–`J13`, plus `J12` provider failure & recovery 8-step UI verification).
 - **Evidence Note:** Direct post-manual `J12` database inspection was unavailable because the disposable stack (`eb612800a153`) had already been torn down; automated `J12` browser/provider-failure integrity checks, `223/223` targeted memory/RAG regressions (`+21/21` `test_ai_reliability_recovery.py`), and post-fix `-Mode Verify -Offline` (`3,102` + `613`) are retained.
+
+### Phase 18C Production Preparation & Local Acceptance (`2026-12-15`, Baseline `508e224`)
+
+- **Backend & Security:** `3,116` passed, `0` failed (`52` opt-in skips) + `613/613` core RLS/security tests (`39/39` RLS tables); `236/236` targeted config/health/worker unit tests (`test_phase_18c_production_config.py`, `test_config_units.py`, `test_db_reliability_units.py`, `test_ticket_worker_logging.py`).
+- **Frontend & Browser:** `144/144` Vitest, `tsc --noEmit`, `eslint` (`0` errors, `1` pre-existing warning in `e2e/commerce.spec.ts`), `next build` (`20/20` routes), `npm audit --omit=dev` (`0` vulnerabilities), and `56` Docker-Web Playwright tests (`13` expected skips, `0` failed).
+- **Container Resource & Lifecycle (`--memory=512m --cpus=0.5`, cgroup measurements):**
+  - API alone (`TICKET_WORKER_ENABLED=0`): `208.1 MiB` peak (`206.5 MiB` steady), `2` DB connections (`shoppilot_api`).
+  - API + `TicketWorker` (`TICKET_WORKER_ENABLED=1`, `TICKET_WORKER_QUOTA_MODE=shared`): `336.3 MiB` peak (`325.9 MiB` steady), `3` DB connections (`2` `shoppilot_api`, `1` `shoppilot_ticket_worker`).
+  - Verified fail-closed startup without `provider_budget`, automatic worker `SIGKILL` recovery, `503` on expired heartbeat, `503` in `3.03s` on paused DB + recovery, and `0.77s` `SIGTERM` graceful exit (`ExitCode=0`).
+- **Vulnerability Scan Findings:** `pip-audit` on `uv.lock --no-dev` reported 4 `orjson==3.13.0` advisories (`PYSEC-2026-4403`–`PYSEC-2026-4406`, transitive via `langgraph-*`/`langsmith`, no fix version published yet); `docker scout` requires Docker Hub login (unauthenticated locally) and `trivy` is not installed.
 
 ---
 

@@ -98,3 +98,14 @@ docker compose up --build web
 ```
 
 The Compose configuration maps `host.docker.internal:host-gateway`, sets `API_URL=http://api:8000`, and sets `SUPABASE_SERVER_URL=http://host.docker.internal:54321` while keeping `NEXT_PUBLIC_SUPABASE_URL` at the host URL so browser session cookies remain valid.
+
+## Vercel Hobby Deployment (Phase 18C)
+
+1. Set Root Directory to `apps/web` in Vercel.
+2. Configure environment variables:
+   - `NEXT_PUBLIC_SUPABASE_URL`: `https://cdbthvuglpezdnhhmgkp.supabase.co`
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY`: Supabase anon/publishable key
+   - `NEXT_PUBLIC_API_URL`: `https://<your-render-service>.onrender.com`
+   - Leave `API_URL` and `SUPABASE_SERVER_URL` **unset** on Vercel so both browser and SSR requests use `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_SUPABASE_URL`.
+3. In Supabase Auth URL Configuration, set Site URL to `https://<your-vercel-domain>` and add `https://<your-vercel-domain>/**` to Redirect URLs.
+4. Set `CORS_ALLOWED_ORIGINS=https://<your-vercel-domain>` on Render.

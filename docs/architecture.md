@@ -1,6 +1,6 @@
 # ShopPilot AI — System Architecture
 
-**Baseline Commit:** `91a9a5e` (`main`) | **Gates 0–6 Closed (`2026-12-15`)**  
+**Baseline Commit:** `508e224` (`main`) | **Gates 0–6 Closed (`2026-12-15`)** | **Phase 18C Local Preparation Verified**  
 For phase history, product decisions (`PD-01`–`PD-09`), acceptance gates, and deferred items, see [docs/roadmap.md](roadmap.md).
 
 ---
@@ -167,7 +167,9 @@ stateDiagram-v2
   - `_QUERY_EMBEDDING_CACHE`: Thread-safe LRU+TTL keyed by `(model, dimensions, prefix, normalized_query)`.
   - `_PUBLIC_RAG_CACHE`: Keyed by in-process `kb_version`, cross-process PostgreSQL fingerprint (`get_public_kb_fingerprint`), `visibility='public'`, `rag_max_cosine_distance`, model, dimensions, and normalized query, with post-query re-verification. Never caches `internal` docs, customer data, or provider errors.
 - **Provider Concurrency & Retries:** `ProviderLimiters` (`gemini_generation_max_concurrency=2`, `gemini_embedding_max_concurrency=4`, `rag_provider_concurrency_wait_seconds=4.0`), `RetryPolicy` (`gemini_retry_window_seconds=10.0`, SDK retries disabled), `gemini_generation_timeout_seconds=20.0`, and `SharedProviderBudget` (`shoppilot_guardrail`) share one absolute request deadline (`validate_provider_budget` < 60s).
-- **Process & DB Reliability:** Single Uvicorn worker (`--workers 1`); `BoundedExecutor` for auth (`4` concurrent, `5s` transport / `8s` total) and PDF CPU work (`2` concurrent); `psycopg_pool` (`1–10` connections, `5s` checkout, `10s` statement timeout).
+- **Process & DB Reliability:** Single Uvicorn worker (`--workers 1`) supervised by `app/supervisor.py` (non-root `appuser` in `services/api/Dockerfile`, dynamic `PORT`, bounded `SIGTERM` shutdown, optional supervised `TicketWorker` with automatic crash recovery and `1s–5s` idle polling backoff); `BoundedExecutor` for auth (`4` concurrent, `5s` transport / `8s` total) and PDF CPU work (`2` concurrent); `psycopg_pool` (`1–10` connections, `DB_POOL_MAX_SIZE=5` in `render.yaml`, `5s` checkout, `10s` statement timeout).
+- **Proxy, CORS & Health Contracts:** `CORS_ALLOWED_ORIGINS` (explicit allowlist, `*` rejected), `PROXY_HEADERS_ENABLED` + `FORWARDED_ALLOW_IPS` (explicit private/CGNAT CIDRs in `render.yaml`, `*` rejected in production), fail-closed `validate_production_settings()` (rejects privileged DB roles, non-TLS remote DSNs, missing `GEMINI_API_KEY` or `GEMINI_SHARED_BUDGET=false`), and bounded health endpoints (`/health` liveness, `/health/ready` & `/health/db` `3s` DB readiness, `/health/worker` reporting `200 disabled` vs `200 healthy` vs `503 unhealthy` from `TicketWorker` loop heartbeat).
+- **Same-Container Process Non-Isolation:** Running FastAPI and `TicketWorker` inside one Render Free container shares the 512 MiB RAM / 0.5 CPU cgroup, filesystem (`/tmp`), and process environment (`DATABASE_URL`, `TICKET_WORKER_DATABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, Gemini keys); this is not a strong security isolation boundary, and DB least-privilege separation relies on PostgreSQL role credentials (`shoppilot_api` vs `shoppilot_ticket_worker`).
 - **Observability:** Correlation middleware sets `X-Request-ID`; `ProviderMetrics` (`GET /admin/metrics`) tracks 42 bounded-label series (`planner_route_total`, `synthesis_path_total`, `confirmation_events_total`, `commerce_mutations_total`, `ticket_worker_resolutions_total`, etc.) with zero PII or IDs in labels.
 
 ---

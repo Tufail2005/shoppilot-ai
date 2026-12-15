@@ -70,6 +70,10 @@ Copy `services/api/.env.example` to `services/api/.env` for local development (o
 | `INGESTION_CPU_*`, `INGESTION_CLAIM_LEASE_SECONDS`, `INGESTION_LEASE_RENEWAL_INTERVAL_SECONDS`, `INGESTION_RECOVERY_*`, `INGESTION_LEGACY_PROCESSING_*` | PDF CPU limits, atomic ingestion lease (`120s` lease, `40s` renewal), and stale-claim recovery. |
 | `ORDER_EXPIRY_SWEEP_ENABLED`, `ORDER_EXPIRY_SWEEP_INTERVAL_SECONDS`, `ORDER_EXPIRY_BATCH_SIZE`, `ORDER_EXPIRY_MAX_TICKS_PER_RUN` | Periodic `FOR UPDATE SKIP LOCKED` sweep for 30-minute unpaid pending orders. |
 | `STORAGE_IO_*`, `DOCUMENT_CLEANUP_*` | Bounded Storage upload/download admission and graceful cleanup drain. |
+| `CORS_ALLOWED_ORIGINS` | Comma-separated explicit CORS allowlist (default `http://localhost:3000`; `*` rejected). |
+| `PROXY_HEADERS_ENABLED`, `FORWARDED_ALLOW_IPS` | Enable Uvicorn `--proxy-headers` with explicit trusted proxy IPs/CIDRs (never `*` in production). |
+| `TICKET_WORKER_ENABLED`, `TICKET_WORKER_HEALTH_PATH`, `TICKET_WORKER_IDLE_MAX_SECONDS` | Supervise one `TicketWorker` inside the API container (`0` disabled by default), heartbeat file path, and idle poll backoff cap (`5.0s`). |
+| `TICKET_WORKER_QUOTA_MODE` | `shared` (production with `GEMINI_SHARED_BUDGET=true`), `independent`, or `disposable` (isolated verification stack only). |
 | `MAX_JSON_BODY_BYTES`, `MAX_MULTIPART_BODY_BYTES` | Received-byte request caps (`64 KiB` JSON, `21 MiB` multipart for `/admin/documents`). |
 
 ## Supabase Setup & Migrations
@@ -177,7 +181,7 @@ Interactive OpenAPI documentation is served at `/docs` (Swagger UI), `/redoc`, a
 
 ## Shared Gemini Quota Configuration
 
-When `GEMINI_SHARED_BUDGET=true` (mandatory in `ENVIRONMENT=production` if `GEMINI_API_KEY` is configured), `SharedProviderBudget` reads policy rows from `shoppilot_guardrail` in PostgreSQL during startup (`app.main.lifespan`) for both the configured `generation` model and `gemini-embedding-001`. Missing or malformed policies fail startup closed rather than falling back to unlimited calls.
+When `GEMINI_SHARED_BUDGET=true` (mandatory in `ENVIRONMENT=production`), `SharedProviderBudget` reads policy rows from `shoppilot_guardrail` in PostgreSQL during startup (`app.main.lifespan`) for both the configured `generation` model (`gemini-3.5-flash-lite`) and `gemini-embedding-2` (768 dimensions). Missing or malformed policies fail startup closed rather than falling back to unlimited calls.
 
 ## Automated Testing
 
@@ -230,7 +234,34 @@ Operate the unified runner directly from `services/api/`:
 ## Logging, Monitoring & Troubleshooting
 
 - **Correlation & Logs:** `CorrelationMiddleware` attaches `X-Request-ID` to every response. Set `LOG_FORMAT=json` for structured JSON logs.
-- **Metrics & Ops:** Admins can inspect `GET /admin/metrics` (42 bounded-label counters, zero PII/IDs) and `GET /admin/ai-operations` (queue counts, expired/delayed job diagnostics, generation/embedding budgets). Note `worker_health` in `/admin/ai-operations` reports `unknown` because FastAPI cannot read the worker container's health file; use `python -m app.ticket_worker --health-check` or Docker healthchecks.
+- **Health Endpoints:**
+  - `GET /health`: API liveness (`200 {"status": "ok"}`, no DB/Gemini calls).
+  - `GET /health/ready` (and `GET /health/db`): Bounded `3s` DB readiness (`200` connected, `503` sanitized on timeout/pool/DB error).
+  - `GET /health/worker`: Reports `200 {"status": "disabled", "worker": "disabled"}` when `TICKET_WORKER_ENABLED=0`, `200 {"status": "ok", "worker": "healthy"}` when worker loop heartbeat is fresh (`<= 50s`), and `503 {"status": "unhealthy", "worker": "unhealthy"}` when enabled but missing/stale.
+- **Render & UptimeRobot (Phase 18C):** `render.yaml` deploys a single non-root Docker container (`app.supervisor`) on Render Free (`512 MiB` / `0.5 CPU`) with `TICKET_WORKER_ENABLED=0`, `healthCheckPath: /health`, and `DB_POOL_MAX_SIZE=5`. Configure UptimeRobot 5-minute HTTP monitoring against `/health/ready` (and `/health/worker` only if `TicketWorker` is enabled).
+
+## Cloud Database Preparation (Owner-Executed)
+
+Before deploying to Render (`cdbthvuglpezdnhhmgkp`), run these steps out of band as the database owner (never commit credentials):
+
+1. **Backup cloud database:** `pg_dump --format=custom --file=shoppilot_cloud_backup.dump "<OWNER_DIRECT_OR_SESSION_DSN>"`
+2. **Provision least-privilege passwords & verify via IPv4 Supavisor session pooler (`?sslmode=require`, URL-encoded passwords):**
+   ```sql
+   \password shoppilot_api
+   \password shoppilot_ticket_worker
+   ```
+   Verify both roles connect through the session pooler and hold no superuser/DDL privileges.
+3. **Initialize `shoppilot_guardrail.provider_budget` without resetting counters** (substitute owner-verified Google project RPM, TPM, RPD, and `max_active` limits):
+   ```sql
+   INSERT INTO shoppilot_guardrail.provider_budget (quota_group, model, rpm, tpm, rpd, max_active)
+   VALUES
+     ('generation', 'gemini-3.5-flash-lite', <OWNER_GEN_RPM>, <OWNER_GEN_TPM>, <OWNER_GEN_RPD>, <OWNER_GEN_MAX_ACTIVE>),
+     ('embedding',  'gemini-embedding-2',    <OWNER_EMB_RPM>, <OWNER_EMB_TPM>, <OWNER_EMB_RPD>, <OWNER_EMB_MAX_ACTIVE>)
+   ON CONFLICT (quota_group) DO UPDATE SET
+     model = EXCLUDED.model, rpm = EXCLUDED.rpm, tpm = EXCLUDED.tpm,
+     rpd = EXCLUDED.rpd, max_active = EXCLUDED.max_active;
+   ```
+4. **Review seeded accounts & demo data:** Audit/rotate or remove seeded accounts (`admintest@gmail.com`, `alice@gmail.com`, `agenttest@gmail.com`, `customertest@gmail.com`, `bob@gmail.com`, `carol@gmail.com`, `david-brown@shoppilot.invalid`, `emma@gmail.com`), secure the production admin account, clear any disposable orders/tickets/conversations while preserving `public.products`, and upload `references/knowledge-base/shoppilot-public-knowledge-base.pdf` via `/dashboard/knowledge-base` after deployment.
 - **Saturation & Errors:** DB pool exhaustion (`PoolTimeout` / `TooManyRequests`), statement cancellation (`QueryCanceled`), and ticket queue capacity (`ticket_queue_capacity`) return sanitized `503` responses with `Retry-After` headers.
 
 ## Safe Shutdown, Migration & Rollback

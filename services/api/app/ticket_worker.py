@@ -262,18 +262,24 @@ class TicketWorker:
             if self.metrics_heartbeat_seconds is not None
             else None
         )
+        max_idle_delay = max(1.0, min(30.0, float(os.getenv("TICKET_WORKER_IDLE_MAX_SECONDS", "5.0"))))
         delay = 1.0
         try:
             while not stop.is_set():
                 try:
                     now = asyncio.get_running_loop().time()
+                    did_work = False
                     if now >= next_sweep:
-                        self.counts["recovered"] += await self.database.call(
+                        recovered = await self.database.call(
                             "SELECT shoppilot_ticket.recover_expired(25::smallint)"
                         )
-                        self.counts["resumed_approvals"] += await self.database.call(
+                        resumed = await self.database.call(
                             "SELECT shoppilot_ticket.recover_approved_resumptions(10::smallint)"
                         )
+                        self.counts["recovered"] += recovered
+                        self.counts["resumed_approvals"] += resumed
+                        if recovered or resumed:
+                            did_work = True
                         next_sweep = now+5
                         if self.health_path is not None:
                             self.health_path.touch()
@@ -281,8 +287,10 @@ class TicketWorker:
                         now, next_snapshot, next_heartbeat,
                     )
                     if not stop.is_set() and (self.quota is None or self.quota.permits()) and await self.once():
+                        delay = 1.0
                         continue
-                    delay = 1.0+random.random()/4
+                    base_delay = 1.0 if did_work else min(max_idle_delay, delay * 1.5)
+                    delay = base_delay + random.random() / 4
                 except (psycopg.Error, PoolTimeout):
                     delay = min(10,delay*2)
                 try:
@@ -300,12 +308,17 @@ async def run():
     mode = os.getenv("TICKET_WORKER_QUOTA_MODE")
     secret = os.getenv("TICKET_GEMINI_API_KEY")
     dsn = os.getenv("TICKET_WORKER_DATABASE_URL")
-    if mode not in ("independent","disposable") or not secret or not dsn:
+    shared_budget_enabled = TypeAdapter(bool).validate_python(os.getenv("GEMINI_SHARED_BUDGET", "false"))
+    environment = os.getenv("ENVIRONMENT", "development").casefold()
+    if mode not in ("shared", "independent", "disposable") or not secret or not dsn:
         raise RuntimeError("Ticket worker requires a restricted database and approved quota allocation")
+    if mode == "shared" and not shared_budget_enabled:
+        raise RuntimeError("Ticket worker shared quota mode requires GEMINI_SHARED_BUDGET=true")
+    if environment == "production" and (not shared_budget_enabled or mode == "disposable"):
+        raise RuntimeError("Production ticket worker requires GEMINI_SHARED_BUDGET=true and non-disposable mode")
     daily = int(os.environ["TICKET_WORKER_DAILY_HTTP_LIMIT"])
     if not 3 <= daily <= 100000:
         raise RuntimeError("Invalid worker HTTP quota")
-    shared_budget_enabled = TypeAdapter(bool).validate_python(os.getenv("GEMINI_SHARED_BUDGET", "false"))
     async with AsyncConnectionPool(dsn, min_size=1, max_size=2, timeout=.5, max_waiting=4,
                                    kwargs={"connect_timeout": 5}, open=False) as pool:
         await pool.wait(timeout=10)

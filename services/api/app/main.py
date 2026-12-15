@@ -1,6 +1,9 @@
 import asyncio
 import logging
+import os
+import time
 from contextlib import aclosing, asynccontextmanager
+from pathlib import Path
 
 import psycopg
 from fastapi import FastAPI, HTTPException
@@ -12,7 +15,7 @@ from starlette.datastructures import MutableHeaders
 
 from app.auth import close_auth_executor, start_auth_executor
 from app.core.checkpoint_pool import checkpoint_connections
-from app.core.config import settings, validate_provider_budget
+from app.core.config import settings, validate_production_settings, validate_provider_budget
 from app.core.observability import (
     CorrelationMiddleware,
     configure_logging,
@@ -124,8 +127,7 @@ class PrivateAccountReads:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_provider_budget(settings)
-    if settings.environment.casefold() == "production" and settings.gemini_api_key and not settings.gemini_shared_budget:
-        raise RuntimeError("Production Gemini requires a verified shared quota configuration")
+    validate_production_settings(settings)
     if settings.gemini_shared_budget:
         for group, model in (("generation", settings.gemini_generation_model), ("embedding", EMBEDDING_MODEL)):
             budget = SharedProviderBudget(str(settings.database_url), group, model)
@@ -198,9 +200,7 @@ app.add_middleware(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-    ],
+    allow_origins=settings.parsed_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -232,25 +232,73 @@ async def health():
     return {"status": "ok"}
 
 
+async def _probe_database(pool) -> None:
+    async with pool.connection() as conn:
+        result = await conn.execute("SELECT 1")
+        await result.fetchone()
 
-@app.get("/health/db")
-async def database_health():
+
+async def _check_database_readiness():
     try:
         pool = app.state.db
-
-        async with pool.connection() as conn:
-            result = await conn.execute("SELECT 1")
-            await result.fetchone()
+        probe = asyncio.create_task(_probe_database(pool))
+        done, _ = await asyncio.wait({probe}, timeout=3.0)
+        if probe not in done:
+            probe.cancel()
+            return JSONResponse(
+                status_code=503,
+                content={"detail": DETAIL_DATABASE_UNAVAILABLE},
+                headers=_DATABASE_RETRY_AFTER,
+            )
+        await probe
 
         return {
             "status": "ok",
             "database": "connected",
         }
-
-    except DATABASE_UNAVAILABLE_ERRORS:
+    except (PoolTimeout, TooManyRequests, PoolClosed, *DATABASE_UNAVAILABLE_ERRORS):
         raise
+    except TimeoutError:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": DETAIL_DATABASE_UNAVAILABLE},
+            headers=_DATABASE_RETRY_AFTER,
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=503,
             detail="Database unavailable",
         ) from exc
+
+
+@app.get("/health/ready")
+async def readiness_health():
+    return await _check_database_readiness()
+
+
+@app.get("/health/db")
+async def database_health():
+    return await _check_database_readiness()
+
+
+@app.get("/health/worker")
+async def worker_health():
+    if os.getenv("TICKET_WORKER_ENABLED", "0") != "1":
+        return {"status": "disabled", "worker": "disabled"}
+
+    health_path = Path(
+        os.getenv("TICKET_WORKER_HEALTH_PATH", settings.ticket_worker_health_path)
+    )
+    try:
+        elapsed = time.time() - health_path.stat().st_mtime
+    except OSError:
+        elapsed = -1.0
+
+    if not 0 <= elapsed <= 50:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "worker": "unhealthy"},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return {"status": "ok", "worker": "healthy"}

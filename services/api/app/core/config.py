@@ -1,6 +1,7 @@
 from functools import lru_cache
 import math
 from typing import Literal
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import (
     AnyHttpUrl,
@@ -74,6 +75,13 @@ class Settings(BaseSettings):
 
     gemini_api_key: SecretStr | None = None
     gemini_shared_budget: bool = False
+
+    # Phase 18C: CORS, reverse-proxy, and optional worker status contract.
+    cors_allowed_origins: str = "http://localhost:3000"
+    proxy_headers_enabled: bool = False
+    forwarded_allow_ips: str = "127.0.0.1"
+    ticket_worker_enabled: bool = False
+    ticket_worker_health_path: str = "/tmp/shoppilot-ticket-worker-health"
 
 
     # Default: Gemini 3.5 Flash Lite.
@@ -445,6 +453,16 @@ class Settings(BaseSettings):
 
     # Authentication uses Supabase claims; no local JWKS URL is needed.
 
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        return _parse_cors_origins(self.cors_allowed_origins)
+
+    @field_validator("cors_allowed_origins")
+    @classmethod
+    def _validate_cors_allowed_origins(cls, value: str) -> str:
+        _parse_cors_origins(value)
+        return value
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -484,6 +502,74 @@ def validate_provider_budget(settings: Settings) -> None:
             "2 * gemini_retry_window_seconds + "
             "2 * rag_provider_concurrency_wait_seconds"
         )
+
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+_DISALLOWED_PROD_DB_ROLES = frozenset({"postgres", "supabase_admin", "service_role"})
+_TLS_SSLMODES = frozenset({"require", "verify-ca", "verify-full"})
+
+
+def _parse_cors_origins(raw: str) -> list[str]:
+    origins: list[str] = []
+    for item in raw.split(","):
+        origin = item.strip()
+        if not origin:
+            continue
+        if origin == "*":
+            raise ValueError("cors_allowed_origins must not contain wildcard '*'")
+        parsed = urlsplit(origin)
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.netloc
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(f"Invalid CORS origin: {origin!r}")
+        normalized = f"{parsed.scheme}://{parsed.netloc}"
+        if normalized not in origins:
+            origins.append(normalized)
+    if not origins:
+        raise ValueError("cors_allowed_origins must contain at least one valid origin")
+    return origins
+
+
+def validate_production_settings(settings: Settings) -> None:
+    """Fail closed when required production credentials or security settings are missing."""
+    if settings.environment.casefold() != "production":
+        return
+
+    if not settings.supabase_service_role_key.get_secret_value().strip():
+        raise ValueError("SUPABASE_SERVICE_ROLE_KEY is required in production")
+
+    if settings.gemini_api_key is None or not settings.gemini_api_key.get_secret_value().strip():
+        raise ValueError("GEMINI_API_KEY is required in production")
+
+    if not settings.gemini_shared_budget:
+        raise ValueError("GEMINI_SHARED_BUDGET=true is required in production")
+
+    _parse_cors_origins(settings.cors_allowed_origins)
+
+    if settings.proxy_headers_enabled:
+        tokens = [part.strip() for part in settings.forwarded_allow_ips.split(",") if part.strip()]
+        if not tokens or "*" in tokens:
+            raise ValueError("FORWARDED_ALLOW_IPS must list explicit proxy IPs/CIDRs, never '*'")
+
+    db_parts = urlsplit(str(settings.database_url))
+    db_user = unquote(db_parts.username or "")
+    if db_user in _DISALLOWED_PROD_DB_ROLES:
+        raise ValueError("Production DATABASE_URL must use a least-privilege role, not postgres or service_role")
+
+    db_host = (db_parts.hostname or "").casefold()
+    if db_host not in _LOCAL_HOSTS:
+        sslmode = (parse_qs(db_parts.query).get("sslmode") or [""])[0].casefold()
+        if sslmode not in _TLS_SSLMODES:
+            raise ValueError("Production DATABASE_URL must enforce TLS (sslmode=require or stronger)")
+
+    supa_parts = urlsplit(str(settings.supabase_url))
+    supa_host = (supa_parts.hostname or "").casefold()
+    if supa_host not in _LOCAL_HOSTS and supa_parts.scheme != "https":
+        raise ValueError("Production SUPABASE_URL must use https://")
 
 
 settings = get_settings()

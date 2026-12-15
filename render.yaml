@@ -1,0 +1,53 @@
+services:
+  - type: web
+    name: shoppilot-api
+    runtime: docker
+    plan: free
+    dockerContext: ./services/api
+    dockerfilePath: ./services/api/Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: APP_NAME
+        value: ShopPilot AI API
+      - key: ENVIRONMENT
+        value: production
+      - key: LOG_FORMAT
+        value: json
+      - key: GEMINI_SHARED_BUDGET
+        value: "true"
+      - key: GEMINI_GENERATION_MODEL
+        value: gemini-3.5-flash-lite
+      - key: PROXY_HEADERS_ENABLED
+        value: "true"
+      - key: FORWARDED_ALLOW_IPS
+        value: 127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10
+      - key: DB_POOL_MIN_SIZE
+        value: "1"
+      - key: DB_POOL_MAX_SIZE
+        value: "5"
+      - key: DB_STATEMENT_TIMEOUT_MS
+        value: "10000"
+      - key: TICKET_WORKER_ENABLED
+        value: "0"
+      - key: TICKET_WORKER_QUOTA_MODE
+        value: shared
+      - key: TICKET_WORKER_HEALTH_PATH
+        value: /tmp/shoppilot-ticket-worker-health
+      - key: TICKET_GEMINI_GENERATION_MODEL
+        value: gemini-3.5-flash-lite
+      - key: TICKET_WORKER_DAILY_HTTP_LIMIT
+        value: "100"
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: TICKET_WORKER_DATABASE_URL
+        sync: false
+      - key: TICKET_GEMINI_API_KEY
+        sync: false
