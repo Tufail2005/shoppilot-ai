@@ -74,7 +74,7 @@ Copy `services/api/.env.example` to `services/api/.env` for local development (o
 | `PROXY_HEADERS_ENABLED`, `FORWARDED_ALLOW_IPS` | Enable Uvicorn `--proxy-headers` with explicit trusted proxy IPs/CIDRs (never `*` in production). |
 | `TICKET_WORKER_ENABLED`, `TICKET_WORKER_HEALTH_PATH`, `TICKET_WORKER_IDLE_MAX_SECONDS` | Supervise one `TicketWorker` inside the API container (`0` disabled by default), heartbeat file path, and idle poll backoff cap (`5.0s`). |
 | `TICKET_WORKER_QUOTA_MODE` | `shared` (production with `GEMINI_SHARED_BUDGET=true`), `independent`, or `disposable` (isolated verification stack only). |
-| `MAX_JSON_BODY_BYTES`, `MAX_MULTIPART_BODY_BYTES` | Received-byte request caps (`64 KiB` JSON, `21 MiB` multipart for `/admin/documents`). |
+| `MAX_DOCUMENT_SIZE`, `MAX_JSON_BODY_BYTES`, `MAX_MULTIPART_BODY_BYTES` | Maximum PDF upload size (`20 MiB` dev default, `5 MiB` in `render.yaml`) and received-byte request caps (`64 KiB` JSON, `21 MiB` dev / `6 MiB` Render Free multipart for `/admin/documents`). |
 
 ## Supabase Setup & Migrations
 
@@ -238,20 +238,37 @@ Operate the unified runner directly from `services/api/`:
   - `GET /health`: API liveness (`200 {"status": "ok"}`, no DB/Gemini calls).
   - `GET /health/ready` (and `GET /health/db`): Bounded `3s` DB readiness (`200` connected, `503` sanitized on timeout/pool/DB error).
   - `GET /health/worker`: Reports `200 {"status": "disabled", "worker": "disabled"}` when `TICKET_WORKER_ENABLED=0`, `200 {"status": "ok", "worker": "healthy"}` when worker loop heartbeat is fresh (`<= 50s`), and `503 {"status": "unhealthy", "worker": "unhealthy"}` when enabled but missing/stale.
-- **Render & UptimeRobot (Phase 18C):** `render.yaml` deploys a single non-root Docker container (`app.supervisor`) on Render Free (`512 MiB` / `0.5 CPU`) with `TICKET_WORKER_ENABLED=0`, `healthCheckPath: /health`, and `DB_POOL_MAX_SIZE=5`. Configure UptimeRobot 5-minute HTTP monitoring against `/health/ready` (and `/health/worker` only if `TicketWorker` is enabled).
+- **Render & UptimeRobot (Phase 18C):** `render.yaml` deploys a single non-root Docker container (`app.supervisor`) on Render Free (`512 MiB` / `0.5 CPU`) with `autoDeployTrigger: off`, `TICKET_WORKER_ENABLED=0`, `MAX_DOCUMENT_SIZE=5242880` (`5 MiB`), `MAX_MULTIPART_BODY_BYTES=6291456` (`6 MiB`), `healthCheckPath: /health`, and `DB_POOL_MAX_SIZE=5`. Configure UptimeRobot 5-minute HTTP monitoring against `/health/ready` (and `/health/worker` only if `TicketWorker` is enabled).
 
 ## Cloud Database Preparation (Owner-Executed)
 
-Before deploying to Render (`cdbthvuglpezdnhhmgkp`), run these steps out of band as the database owner (never commit credentials):
+**Completed Provisioning Status (`cdbthvuglpezdnhhmgkp`, 2026-12-15):**
+- `50/50` migrations synchronized.
+- Database roles, schema, data, and migration history backups created.
+- Storage `documents` bucket contains only a zero-byte folder placeholder.
+- Both custom role passwords (`shoppilot_api`, `shoppilot_ticket_worker`) provisioned and Supavisor session-pooler authentication verified.
+- `shoppilot_guardrail.provider_budget` initialized (`generation`: `12` RPM, `180000` TPM, `225` RPD, `max_active=1`; `embedding`: `12` RPM, `27000` TPM, `450` RPD, `max_active=2`).
+- New production administrator created.
 
-1. **Backup cloud database:** `pg_dump --format=custom --file=shoppilot_cloud_backup.dump "<OWNER_DIRECT_OR_SESSION_DSN>"`
+Before deploying to Render (`cdbthvuglpezdnhhmgkp`), run these steps out of band as the database owner (never commit credentials or execute against production without explicit authorization):
+
+1. **Backup cloud database (PostgreSQL 17 client via Docker if `pg_dump` is not on host `PATH`):**
+   ```powershell
+   docker run --rm -v "${PWD}:/backup" public.ecr.aws/supabase/postgres:17.12.0.002 `
+     pg_dump --format=custom --no-owner --no-acl --file=/backup/shoppilot_cloud_backup.dump "<OWNER_SESSION_DSN>"
+   ```
+   **Recovery Scope:** `pg_dump --format=custom` backs up application schemas (`public`, `shoppilot_ticket`, `shoppilot_guardrail`, `shoppilot_checkpoint`) and data. Full disaster recovery additionally requires:
+   - **Database & Auth:** Supabase Dashboard backups / Point-in-Time Recovery (PITR) for `auth.*` users and identities.
+   - **Custom Roles:** Reprovision `shoppilot_api` and `shoppilot_ticket_worker` passwords (`\password`) and verify migration role grants on any fresh cluster.
+   - **Storage:** Back up or re-upload objects in the private `documents` Storage bucket (not included in `pg_dump`).
 2. **Provision least-privilege passwords & verify via IPv4 Supavisor session pooler (`?sslmode=require`, URL-encoded passwords):**
+   Supavisor session-pooler (`aws-0-<region>.pooler.supabase.com:5432`) usernames **must** include the project reference suffix (`<role>.<project-ref>`, e.g., `postgres.cdbthvuglpezdnhhmgkp`, `shoppilot_api.cdbthvuglpezdnhhmgkp`, `shoppilot_ticket_worker.cdbthvuglpezdnhhmgkp`):
    ```sql
    \password shoppilot_api
    \password shoppilot_ticket_worker
    ```
-   Verify both roles connect through the session pooler and hold no superuser/DDL privileges.
-3. **Initialize `shoppilot_guardrail.provider_budget` without resetting counters** (substitute owner-verified Google project RPM, TPM, RPD, and `max_active` limits):
+   Verify both `shoppilot_api.<project-ref>` and `shoppilot_ticket_worker.<project-ref>` connect through the session pooler and hold no superuser/DDL privileges.
+3. **Initialize `shoppilot_guardrail.provider_budget` without resetting counters** (substitute owner-verified Google project RPM, TPM, RPD, and `max_active` limits; preserves `requests_minute`, `tokens_minute`, `requests_day`, `minute_start`, `day_start`, and `cooldown_until`):
    ```sql
    INSERT INTO shoppilot_guardrail.provider_budget (quota_group, model, rpm, tpm, rpd, max_active)
    VALUES
@@ -261,7 +278,7 @@ Before deploying to Render (`cdbthvuglpezdnhhmgkp`), run these steps out of band
      model = EXCLUDED.model, rpm = EXCLUDED.rpm, tpm = EXCLUDED.tpm,
      rpd = EXCLUDED.rpd, max_active = EXCLUDED.max_active;
    ```
-4. **Review seeded accounts & demo data:** Audit/rotate or remove seeded accounts (`admintest@gmail.com`, `alice@gmail.com`, `agenttest@gmail.com`, `customertest@gmail.com`, `bob@gmail.com`, `carol@gmail.com`, `david-brown@shoppilot.invalid`, `emma@gmail.com`), secure the production admin account, clear any disposable orders/tickets/conversations while preserving `public.products`, and upload `references/knowledge-base/shoppilot-public-knowledge-base.pdf` via `/dashboard/knowledge-base` after deployment.
+4. **Account hygiene & fixture review (non-destructive):** Audit/rotate or disable seeded demo accounts (`admintest@gmail.com`, `alice@gmail.com`, `agenttest@gmail.com`, `customertest@gmail.com`, `bob@gmail.com`, `carol@gmail.com`, `david-brown@shoppilot.invalid`, `emma@gmail.com`) via Supabase Auth, secure the production admin account, and preserve existing financial (`orders`, `payments`, `returns`, `refunds`), inventory (`products`), and `audit_logs` records (never run broad `DELETE` or `TRUNCATE` statements). Upload `references/knowledge-base/shoppilot-public-knowledge-base.pdf` via `/dashboard/knowledge-base` after deployment.
 - **Saturation & Errors:** DB pool exhaustion (`PoolTimeout` / `TooManyRequests`), statement cancellation (`QueryCanceled`), and ticket queue capacity (`ticket_queue_capacity`) return sanitized `503` responses with `Retry-After` headers.
 
 ## Safe Shutdown, Migration & Rollback

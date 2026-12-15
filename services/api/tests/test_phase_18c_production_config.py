@@ -183,3 +183,26 @@ def test_ticket_worker_shared_mode_requires_shared_budget(monkeypatch):
     monkeypatch.setenv("GEMINI_SHARED_BUDGET", "true")
     with pytest.raises(RuntimeError, match="non-disposable"):
         asyncio.run(ticket_worker.run())
+
+
+def test_max_document_size_and_multipart_validation():
+    default_s = Settings()
+    assert default_s.max_document_size == 20 * 1024 * 1024
+    assert default_s.max_multipart_body_bytes == 21 * 1024 * 1024
+
+    render_s = _prod_settings(
+        max_document_size=5 * 1024 * 1024,
+        max_multipart_body_bytes=6 * 1024 * 1024,
+    )
+    assert render_s.max_document_size == 5 * 1024 * 1024
+    assert render_s.max_multipart_body_bytes == 6 * 1024 * 1024
+
+    with pytest.raises(ValidationError, match="max_document_size"):
+        _prod_settings(max_document_size=512 * 1024)
+    with pytest.raises(ValidationError, match="max_document_size"):
+        _prod_settings(max_document_size=21 * 1024 * 1024)
+    with pytest.raises(ValidationError, match="max_multipart_body_bytes"):
+        _prod_settings(
+            max_document_size=5 * 1024 * 1024,
+            max_multipart_body_bytes=5 * 1024 * 1024,
+        )

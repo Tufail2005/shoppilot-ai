@@ -7,14 +7,14 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.repositories import documents as documents_repository
+from app.services.documents import get_max_document_size
 from app.services.embeddings import get_embedding_provider
 from app.storage import get_storage
 from tests.ingestion_fakes import FakeEmbeddingProvider
 from tests.test_documents_units import _build_pdf
 
 
-# 20 MiB = 20,971,520 bytes
-MAX_DOCUMENT_SIZE = 20 * 1024 * 1024
+MAX_DOCUMENT_SIZE = get_max_document_size()
 
 # The upload route now runs the real ingestion pipeline, so success
 # paths need an actually parseable, text-bearing PDF (built in-memory

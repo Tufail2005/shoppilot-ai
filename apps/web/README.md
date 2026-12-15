@@ -21,6 +21,7 @@ Create `apps/web/.env.local` (or `.env`) with the following variables. Never exp
 | `SUPABASE_SERVER_URL` | RSC, `proxy.ts` | Optional server-reachable Supabase URL (defaults to `NEXT_PUBLIC_SUPABASE_URL`). Leave unset for host `npm run dev`; set to `http://host.docker.internal:54321` inside Docker Compose. |
 | `NEXT_PUBLIC_API_URL` | Browser | FastAPI base URL reachable by the browser (`http://localhost:8000` locally). |
 | `API_URL` | RSC | FastAPI base URL reachable from the Next.js server (`http://api:8000` in Docker Compose). |
+| `NEXT_PUBLIC_MAX_DOCUMENT_SIZE` | Browser | Optional max PDF upload size in bytes (`20971520` = `20 MiB` dev default; set `5242880` = `5 MiB` when paired with Render Free). |
 
 ## Local Startup
 
@@ -46,7 +47,7 @@ npm run start    # Production server
 - `/dashboard/orders`, `/dashboard/orders/[id]` (fulfilment transitions and return inspection disposition: `restocked` or `damaged_discarded`)
 - `/dashboard/tickets`, `/dashboard/tickets/[id]` (assignment, takeover, public replies, private notes, nonfinancial return-to-AI)
 - `/dashboard/escalations`, `/dashboard/escalations/[id]` (pending/terminal escalation review and refund reconciliation)
-- `/dashboard/knowledge-base` (PDF upload up to 20 MiB, `internal`/`public` visibility toggle, deletion)
+- `/dashboard/knowledge-base` (PDF upload up to `NEXT_PUBLIC_MAX_DOCUMENT_SIZE` — `20 MiB` dev default / `5 MiB` Render Free, `internal`/`public` visibility toggle, deletion)
 - `/dashboard/knowledge-assistant` (admin RAG assistant across public + internal docs)
 - `/dashboard/ai-operations` (queue diagnostics, generation/embedding budgets, process-local metrics)
 
@@ -106,6 +107,7 @@ The Compose configuration maps `host.docker.internal:host-gateway`, sets `API_UR
    - `NEXT_PUBLIC_SUPABASE_URL`: `https://cdbthvuglpezdnhhmgkp.supabase.co`
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY`: Supabase anon/publishable key
    - `NEXT_PUBLIC_API_URL`: `https://<your-render-service>.onrender.com`
+   - `NEXT_PUBLIC_MAX_DOCUMENT_SIZE`: `5242880` (`5 MiB`, matching `render.yaml`)
    - Leave `API_URL` and `SUPABASE_SERVER_URL` **unset** on Vercel so both browser and SSR requests use `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_SUPABASE_URL`.
 3. In Supabase Auth URL Configuration, set Site URL to `https://<your-vercel-domain>` and add `https://<your-vercel-domain>/**` to Redirect URLs.
 4. Set `CORS_ALLOWED_ORIGINS=https://<your-vercel-domain>` on Render.

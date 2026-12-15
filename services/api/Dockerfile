@@ -24,7 +24,8 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH"
 
-RUN groupadd --gid 10001 appgroup \
+RUN python -m pip uninstall -y pip \
+    && groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid appgroup --no-create-home --shell /usr/sbin/nologin appuser
 
 COPY --from=builder --chown=appuser:appgroup /app/.venv /app/.venv

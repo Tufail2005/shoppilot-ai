@@ -170,9 +170,10 @@ class Settings(BaseSettings):
     document_cleanup_shutdown_grace_seconds: float = 5.0
 
     # Phase 14.2: bounded request bodies, counted from bytes actually
-    # received (never only from Content-Length). The multipart ceiling is
-    # the 20 MiB document cap in app.services.documents plus 1 MiB of
-    # multipart envelope and form fields; keep the two in step.
+    # received (never only from Content-Length). The multipart ceiling must
+    # exceed max_document_size to leave room for the multipart envelope and
+    # form fields; keep the two in step.
+    max_document_size: int = 20 * 1024 * 1024
     max_json_body_bytes: int = 64 * 1024
     max_multipart_body_bytes: int = 21 * 1024 * 1024
 
@@ -271,14 +272,17 @@ class Settings(BaseSettings):
         )
 
     @field_validator(
+        "max_document_size",
         "max_json_body_bytes",
         "max_multipart_body_bytes",
         mode="before",
     )
     @classmethod
     def _validate_body_limits(cls, value: object, info) -> int:
-        # Bounds keep a typo from disabling the Phase 14.2 ceiling.
+        # Bounds keep a typo from disabling the Phase 14.2 ceiling or
+        # exceeding the 20 MiB Supabase Storage bucket limit.
         minimum, maximum = {
+            "max_document_size": (1024 * 1024, 20 * 1024 * 1024),
             "max_json_body_bytes": (8 * 1024, 1024 * 1024),
             "max_multipart_body_bytes": (1024 * 1024, 128 * 1024 * 1024),
         }[info.field_name]
@@ -447,6 +451,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ingestion_lease_renewal_interval_seconds must be at most "
                 "half of ingestion_claim_lease_seconds"
+            )
+
+        if self.max_multipart_body_bytes <= self.max_document_size:
+            raise ValueError(
+                "max_multipart_body_bytes must be greater than max_document_size"
             )
 
         return self

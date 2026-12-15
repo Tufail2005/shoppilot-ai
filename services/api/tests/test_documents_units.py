@@ -15,9 +15,9 @@ from fastapi import HTTPException
 from pypdf import PageObject, PdfReader, PdfWriter
 from starlette.datastructures import Headers, UploadFile
 
+from app.core.config import settings
 from app.services import documents
 from app.services.documents import (
-    MAX_DOCUMENT_SIZE,
     PDFExtractionError,
     _derive_title,
     _generate_storage_path,
@@ -25,6 +25,7 @@ from app.services.documents import (
     _storage_upload_log_fields,
     _upload_to_storage,
     extract_text,
+    get_max_document_size,
 )
 
 
@@ -203,8 +204,9 @@ class TestReadUploadLimited:
         assert exc_info.value.status_code == 415
 
     def test_accepts_file_at_exact_size_limit(self):
-        data = b"%PDF-" + b"x" * (MAX_DOCUMENT_SIZE - 5)
-        assert len(data) == MAX_DOCUMENT_SIZE
+        limit = get_max_document_size()
+        data = b"%PDF-" + b"x" * (limit - 5)
+        assert len(data) == limit
 
         upload = _make_upload(data)
 
@@ -213,8 +215,9 @@ class TestReadUploadLimited:
         assert result == data
 
     def test_rejects_file_one_byte_over_limit(self):
-        data = b"%PDF-" + b"x" * (MAX_DOCUMENT_SIZE - 5 + 1)
-        assert len(data) == MAX_DOCUMENT_SIZE + 1
+        limit = get_max_document_size()
+        data = b"%PDF-" + b"x" * (limit - 5 + 1)
+        assert len(data) == limit + 1
 
         upload = _make_upload(data)
 
@@ -222,6 +225,21 @@ class TestReadUploadLimited:
             asyncio.run(_read_upload_limited(upload))
 
         assert exc_info.value.status_code == 413
+        assert "20 MiB" in exc_info.value.detail
+
+    def test_respects_configured_5mib_limit(self, monkeypatch):
+        five_mib = 5 * 1024 * 1024
+        monkeypatch.setattr(settings, "max_document_size", five_mib)
+        assert get_max_document_size() == five_mib
+
+        exact = _make_upload(b"%PDF-" + b"x" * (five_mib - 5))
+        assert len(asyncio.run(_read_upload_limited(exact))) == five_mib
+
+        oversized = _make_upload(b"%PDF-" + b"x" * (five_mib - 5 + 1))
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(_read_upload_limited(oversized))
+        assert exc_info.value.status_code == 413
+        assert "5 MiB" in exc_info.value.detail
 
     def test_rejects_pdf_signature_after_first_bytes(self):
         # Signature check is on the actual content, not the name.

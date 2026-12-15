@@ -141,6 +141,11 @@ async def create_ticket(
                 finally:
                     tasks.cancel_scope.cancel()
         if error is not None:
+            if isinstance(error, tickets_service.DuplicateOpenTicketError):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"An open ticket ({error.ticket['id']}) already exists for this issue.",
+                ) from None
             raise error
         return JSONResponse(status_code=499, content={"detail": "Client disconnected"})
 

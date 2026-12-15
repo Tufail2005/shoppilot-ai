@@ -3,6 +3,7 @@ services:
     name: shoppilot-api
     runtime: docker
     plan: free
+    autoDeployTrigger: off
     dockerContext: ./services/api
     dockerfilePath: ./services/api/Dockerfile
     healthCheckPath: /health
@@ -27,6 +28,10 @@ services:
         value: "5"
       - key: DB_STATEMENT_TIMEOUT_MS
         value: "10000"
+      - key: MAX_DOCUMENT_SIZE
+        value: "5242880"
+      - key: MAX_MULTIPART_BODY_BYTES
+        value: "6291456"
       - key: TICKET_WORKER_ENABLED
         value: "0"
       - key: TICKET_WORKER_QUOTA_MODE

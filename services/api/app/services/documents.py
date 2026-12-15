@@ -26,8 +26,18 @@ from app.storage import DOCUMENTS_BUCKET, get_upload_executor
 logger = logging.getLogger(__name__)
 
 
-# Matches the `documents` Storage bucket limit in supabase/config.toml.
-MAX_DOCUMENT_SIZE = 20 * 1024 * 1024  # 20 MiB = 20,971,520 bytes
+def format_document_size_limit(limit_bytes: int) -> str:
+    """Format a byte limit as a human-readable MiB string."""
+    mib = 1024 * 1024
+    if limit_bytes % mib == 0:
+        return f"{limit_bytes // mib} MiB"
+    return f"{limit_bytes / mib:.1f} MiB"
+
+
+def get_max_document_size() -> int:
+    """Return the configured maximum PDF upload size in bytes."""
+    return settings.max_document_size
+
 
 _PDF_SIGNATURE = b"%PDF-"
 _READ_CHUNK_SIZE = 64 * 1024
@@ -232,6 +242,7 @@ async def _read_upload_limited(upload: UploadFile) -> bytes:
     chunks: list[bytes] = []
     size = 0
 
+    limit = get_max_document_size()
     while True:
         chunk = await upload.read(_READ_CHUNK_SIZE)
 
@@ -240,12 +251,12 @@ async def _read_upload_limited(upload: UploadFile) -> bytes:
 
         size += len(chunk)
 
-        if size > MAX_DOCUMENT_SIZE:
+        if size > limit:
             await upload.close()
 
             raise HTTPException(
                 status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail="Document exceeds the 20 MiB upload limit",
+                detail=f"Document exceeds the {format_document_size_limit(limit)} upload limit",
             )
 
         chunks.append(chunk)
@@ -1080,7 +1091,8 @@ async def _ingest_registered_document(
 
 
 __all__ = [
-    "MAX_DOCUMENT_SIZE",
+    "format_document_size_limit",
+    "get_max_document_size",
     "PDFExtractionError",
     "aclose_document_cancellation",
     "delete_document",

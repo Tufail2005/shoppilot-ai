@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, useTransition, type FormEvent } from "reac
 import { ApiError } from "@/lib/api";
 import { uploadAdminDocument, type DocumentVisibility } from "@/lib/admin-workspaces";
 import { createClient } from "@/lib/supabase/browser";
-import { pdfSelectionError } from "./pdf-selection";
+import { maxPdfLabel, pdfSelectionError } from "./pdf-selection";
 
 const button = "sp-button";
 
@@ -125,7 +125,7 @@ export function DocumentUpload({ accountId }: { accountId: string }) {
             <path d="M12 16V4m-4 4 4-4 4 4M4 15v5h16v-5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
           <label htmlFor="document-pdf" className="font-semibold">Drop a PDF or choose a file</label>
-          <p className="sp-muted text-sm" id="document-pdf-limit">One PDF, up to 20 MiB</p>
+          <p className="sp-muted text-sm" id="document-pdf-limit">One PDF, up to {maxPdfLabel}</p>
           <input ref={input} id="document-pdf" className="max-w-full text-sm file:mr-2 file:rounded-md file:border-0 file:bg-[var(--surface)] file:px-3 file:py-1.5 file:font-semibold file:text-[var(--accent)]"
             type="file" accept="application/pdf,.pdf" aria-describedby="document-pdf-limit" required disabled={uploading}
             onChange={(event) => { if (event.target.files) selectFiles(event.target.files); }} />

@@ -157,7 +157,7 @@ try {
     $env:PHASE13_LIVE = '0'
     $env:PHASE14_LIVE = '0'
     if ($Mode -in @('Phase18Upgrade', 'Phase18Rollback', 'Phase23Upgrade') -or
-        ($Offline -and $Mode -in @('Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback'))) {
+        ($Offline -and $Mode -in @('All', 'Fresh', 'Verify', 'Targeted', 'Browser', 'DockerApi', 'Eval', 'Phase13Manual', 'Phase16Rollback'))) {
         $env:GEMINI_API_KEY = ''
         $env:GEMINI_SHARED_BUDGET = 'false'
     }
