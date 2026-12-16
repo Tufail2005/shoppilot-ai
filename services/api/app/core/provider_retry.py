@@ -634,7 +634,15 @@ def call_with_retries(
 
         try:
             value = attempt()
-        except (ProviderCallAborted, ProviderCallError):
+        except ProviderCallAborted:
+            raise
+        except ProviderCallError as exc:
+            if exc.attempts == 0 and attempts > 1:
+                raise ProviderCallError(
+                    exc.kind,
+                    attempts=attempts - 1,
+                    retry_after_seconds=exc.retry_after_seconds,
+                ) from exc.__cause__
             raise
         except Exception as exc:
             kind = classify_provider_error(exc)

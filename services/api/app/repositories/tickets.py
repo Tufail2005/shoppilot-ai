@@ -41,13 +41,13 @@ async def list_tickets(
         f"""
         WITH filtered AS NOT MATERIALIZED (
             SELECT {_TICKET_COLUMNS} FROM public.tickets {where_sql}
-        ), page AS (
-            SELECT * FROM filtered ORDER BY id LIMIT %s OFFSET %s
+        ), page AS MATERIALIZED (
+            SELECT * FROM filtered ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s
         )
         SELECT totals.total, page.*
         FROM (SELECT count(*) AS total FROM filtered) totals
         LEFT JOIN page ON true
-        ORDER BY page.id
+        ORDER BY page.created_at DESC, page.id DESC
         """,
         [*params, limit, offset],
     )
@@ -128,7 +128,7 @@ async def list_customer_page(cursor: AsyncCursor, *, customer_id: uuid.UUID,
         f"""
         SELECT {_TICKET_SUMMARY} FROM public.tickets
         WHERE customer_id = %s AND (%s::public.ticket_status IS NULL OR status = %s)
-        ORDER BY created_at DESC, id ASC LIMIT %s OFFSET %s
+        ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s
         """,
         (customer_id, status, status, limit, offset),
     )

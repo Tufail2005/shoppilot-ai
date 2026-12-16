@@ -167,8 +167,8 @@ def test_order_count_uses_total_count_not_paginated_page_len():
         response=response,
         deadline_at=9999999999.0,
     ))
-    assert result == "You have 12 pending orders."
-    assert calls[0]["payload"]["data"]["total_count"] == 12
+    assert result == "You have 12 matching orders."
+    assert calls == []
 
 
 @pytest.mark.parametrize(("question", "expected"), [
@@ -889,7 +889,7 @@ def test_zero_verified_replies_preserve_safe_fallback(monkeypatch):
     assert text == chat_synthesis.deterministic_fallback(resp, "What is its price?")
 
 
-def test_multi_reply_list_orders_preserves_provider_synthesis():
+def test_multi_reply_list_orders_bypasses_provider_synthesis():
     orders = (
         schema.Order(
             id=uuid4(), status="confirmed", total=Decimal("2370.00"), currency="INR",
@@ -908,11 +908,7 @@ def test_multi_reply_list_orders_preserves_provider_synthesis():
         ),
         evidence=chat_tools.Evidence(orders=tuple(o.id for o in orders)),
     )
-    expected = (
-        "Order 1, placed on 2026-12-09, is confirmed and totals ₹2,370. "
-        "Order 2, placed on 2026-11-15, is delivered and totals USD 79.96."
-    )
-    provider, calls = _synth_provider(expected)
+    provider, calls = _synth_provider("unused")
 
     text = asyncio.run(chat_synthesis.synthesize_business_response(
         provider, None,
@@ -922,8 +918,9 @@ def test_multi_reply_list_orders_preserves_provider_synthesis():
         response=resp,
         deadline_at=9999999999.0,
     ))
-    assert len(calls) == 1
-    assert text == expected
+    assert len(calls) == 0
+    assert "confirmed order placed 2026-12-09 (total: ₹2,370)" in text
+    assert "delivered order placed 2026-11-15 (total: USD 79.96)" in text
 
 
 def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
@@ -1112,7 +1109,7 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
         ("Latest order", "Show my latest order", '{"intent":"order","operation":"get_order","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
          False, None, 0, (),
-         (1, 1, 0, 0, 0, 0, 0, 1)),
+         (1, 0, 0, 0, 0, 0, 0, 0)),
         ("Order details", f"Show order {order_id}", json.dumps({"intent":"order","operation":"get_order","entity":{"type":"order","selector":"id","id":str(order_id)},"parameters":{}}),
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_ORDER, result=schema.Success[schema.OrderDetail](outcome="ok", payload=ord_detail), evidence=chat_tools.Evidence(orders=(order_id,), items=(order_item_id,))),
          False, None, 0, (),
@@ -1120,19 +1117,19 @@ def test_t20_2_provider_call_counts_across_scenarios(monkeypatch):
         ("Order list", "List my orders", '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id))),
          False, None, 0, (),
-         (2, 1, 0, 0, 0, 0, 1, 2)),
+         (1, 0, 0, 0, 0, 0, 0, 0)),
         ("Order count", "How many orders do I have?", '{"intent":"order","operation":"list_orders","entity":{"type":"order","selector":"none"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_ORDERS, result=schema.Success[schema.Records[schema.Order]](outcome="ok", payload=schema.Records[schema.Order](rows=(ord_1, ord_2), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(orders=(order_id, older_order_id)), total_count=2),
          False, None, 0, (),
-         (1, 1, 0, 0, 0, 0, 0, 1)),
+         (1, 0, 0, 0, 0, 0, 0, 0)),
         ("Ticket list", "List my open tickets", '{"intent":"ticket","operation":"list_tickets","entity":{"type":"ticket","selector":"none"},"parameters":{"status":"open"}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.LIST_TICKETS, result=schema.Success[schema.Records[schema.Ticket]](outcome="ok", payload=schema.Records[schema.Ticket](rows=(tkt_1,), limit=5, offset=0, has_more=False)), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
          False, None, 0, (),
-         (1, 1, 0, 0, 0, 0, 0, 1)),
+         (1, 0, 0, 0, 0, 0, 0, 0)),
         ("Ticket details", "Show my latest ticket", '{"intent":"ticket","operation":"get_ticket","entity":{"type":"ticket","selector":"latest"},"parameters":{"include_messages":false}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.GET_TICKET, result=schema.Success[schema.TicketDetail](outcome="ok", payload=tkt_detail), evidence=chat_tools.Evidence(tickets=(ticket_id,))),
          False, None, 0, (),
-         (1, 1, 0, 0, 0, 0, 0, 1)),
+         (1, 0, 0, 0, 0, 0, 0, 0)),
         ("Return policy (order-specific)", "Can I return my latest order?", '{"intent":"refund","operation":"check_return_policy","entity":{"type":"order","selector":"latest"},"parameters":{}}',
          chat_tools.BusinessResponse(tool=chat_tools.Tool.CHECK_RETURN_POLICY, result=schema.Success[schema.ReturnPolicy](outcome="incomplete", payload=ret_policy), evidence=chat_tools.Evidence(orders=(order_id,))),
          False, None, 0, (),

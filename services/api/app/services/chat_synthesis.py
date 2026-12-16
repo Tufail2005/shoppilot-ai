@@ -804,25 +804,7 @@ def _verified_replies(
                 return (fallback,)
             return (alternate, fallback) if alternate != fallback else (fallback,)
         if response.tool is chat_tools.Tool.LIST_ORDERS:
-            if _COUNT_Q.search(q):
-                criteria = chat_selection.list_request(q, "order", indirect=True) or {}
-                status = criteria.get("status")
-                if status and all(row.status == status for row in payload.rows):
-                    count = response.total_count if response.total_count is not None else len(payload.rows)
-                    noun = "order" if count == 1 else "orders"
-                    return (f"You have {count} {status.replace('_', ' ')} {noun}.", fallback)
-            else:
-                orders = " ".join(
-                    f"Order {position}, placed on {order.created_at.date().isoformat()}, is "
-                    f"{order.status.replace('_', ' ')} and totals {chat_tools.money(order.total, order.currency)}."
-                    for position, order in enumerate(payload.rows, 1)
-                )
-                suffix = (
-                    f" Showing {len(payload.rows)} orders; more orders are available."
-                    if payload.has_more
-                    else ""
-                )
-                return (f"{orders}{suffix}", fallback)
+            return (fallback,)
     return (fallback,)
 
 

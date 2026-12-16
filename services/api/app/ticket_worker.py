@@ -371,6 +371,17 @@ async def run():
                 client.close()
 
 
+def _sanitize_startup_error(exc: Exception) -> str:
+    if isinstance(exc, KeyError):
+        return f"missing environment variable {exc.args[0]}" if exc.args else "missing required environment variable"
+    if isinstance(exc, RuntimeError):
+        return str(exc)
+    if isinstance(exc, psycopg.Error):
+        sqlstate = getattr(exc, "sqlstate", None)
+        return f"database error (sqlstate={sqlstate})" if sqlstate else "database connection or query failed"
+    return "invalid configuration or pool timeout"
+
+
 def main():
     logging.basicConfig(level=logging.INFO)
     if sys.argv[1:] == ["--health-check"]:
@@ -381,8 +392,8 @@ def main():
         return int(not 0 <= elapsed <= 50)
     try:
         asyncio.run(run(), loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None)
-    except (KeyError, ValueError, RuntimeError, psycopg.Error, PoolTimeout):
-        logger.error("Ticket worker could not start")
+    except (KeyError, ValueError, RuntimeError, psycopg.Error, PoolTimeout) as exc:
+        logger.error("Ticket worker could not start (%s): %s", type(exc).__name__, _sanitize_startup_error(exc))
         return 1
     return 0
 

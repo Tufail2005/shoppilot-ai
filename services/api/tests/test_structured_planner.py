@@ -210,7 +210,6 @@ def test_fast_path_exact_uuid_order_and_ticket_lookups():
         "Hello, where is my refund?",
         "Show my orders and tickets",
         "What was the total of my most recent order?",
-        "Cancel my latest order.",
         f"Can I return order {SAMPLE_ORDER_ID}?",
         "What is the tracking number for order " + SAMPLE_ORDER_ID + "?",
     ],
@@ -409,13 +408,13 @@ def test_logical_planner_call_vs_physical_retry_attempts():
             True,
         ),
         (
-            "How many products do you sell?",
+            "Do you sell ceramic mugs?",
             {
                 "intent": "product",
                 "operation": "search_products",
                 "entity": {"type": "product", "selector": "none"},
                 "requested_fields": ["name"],
-                "parameters": {"limit": 10},
+                "parameters": {"query": "ceramic mugs"},
             },
             "product",
             "search_products",
@@ -460,11 +459,11 @@ def test_logical_planner_call_vs_physical_retry_attempts():
             False,
         ),
         (
-            "Cancel my latest order.",
+            "Cancel my order from yesterday.",
             {
                 "intent": "order",
                 "operation": "cancel_order",
-                "entity": {"type": "order", "selector": "latest"},
+                "entity": {"type": "order", "selector": "filter", "order_date": "2026-12-15"},
                 "parameters": {},
             },
             "order",

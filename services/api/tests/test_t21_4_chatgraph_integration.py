@@ -14,7 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from app.core.provider_concurrency import ProviderLimiters
 from app.schemas import chat_tools as schema
-from app.services import ai_context, chat_graph, chat_tools, plan_resolver
+from app.services import ai_context, chat_graph, chat_tools, plan_resolver, structured_planner
 from app.services.ai_context import AICapability, AIContext, AIExecutionMode
 from app.services.conversation_memory import MemoryWork
 from app.services.generation import GenerationError, RagAnswer
@@ -200,12 +200,13 @@ def test_stage0_paraphrases_execute_without_clarify_veto(
     assert "delivered" in answer.answer
     assert "2026-12-01" in answer.answer
     assert answer.answer != chat_graph.ReplyTemplate.CLARIFY.value
-    assert provider.plan_calls == 1
+    expected_calls = 0 if structured_planner.try_fast_path(question) is not None else 1
+    assert provider.plan_calls == expected_calls
     assert provider.legacy_classify_calls == 0
     assert provider.legacy_select_calls == 0
     assert provider.synthesis_calls == 0
     assert execution.planner_result is not None
-    assert execution.planner_result.logical_calls == 1
+    assert execution.planner_result.logical_calls == expected_calls
     assert execution.business_reference_kind == "order"
     assert execution.business_reference_ids == (order_id,)
 

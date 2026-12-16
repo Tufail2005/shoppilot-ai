@@ -1,0 +1,33 @@
+services:
+  api:
+    build:
+      context: ./services/api
+      dockerfile: Dockerfile
+    container_name: shoppilot-api-prod
+    ports:
+      - "10000:10000"
+    env_file:
+      - ./services/api/.env.production
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 0.5
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      target: verification
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:10000}
+        NEXT_PUBLIC_SUPABASE_URL: ${NEXT_PUBLIC_SUPABASE_URL:-https://cdbthvuglpezdnhhmgkp.supabase.co}
+        NEXT_PUBLIC_SUPABASE_ANON_KEY: ${NEXT_PUBLIC_SUPABASE_ANON_KEY:-}
+        NEXT_PUBLIC_MAX_DOCUMENT_SIZE: ${NEXT_PUBLIC_MAX_DOCUMENT_SIZE:-5242880}
+    container_name: shoppilot-web-prod
+    ports:
+      - "3000:3000"
+    env_file:
+      - ./apps/web/.env.production
+    depends_on:
+      - api
+    restart: unless-stopped

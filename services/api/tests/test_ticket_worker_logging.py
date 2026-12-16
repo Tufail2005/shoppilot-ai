@@ -111,3 +111,30 @@ def test_serve_preserves_recovery_sweeps_and_polling_without_extra_logs(monkeypa
     assert any("recover_expired" in sql for sql in calls)
     assert any("recover_approved_resumptions" in sql for sql in calls)
     assert [r.getMessage() for r in caplog.records if "Ticket worker process metrics" in r.getMessage()] == []
+
+
+def test_main_logs_sanitized_startup_error_without_secrets(monkeypatch, caplog):
+    import psycopg
+
+    async def fail_runtime():
+        raise RuntimeError("Ticket worker shared quota mode requires GEMINI_SHARED_BUDGET=true")
+
+    monkeypatch.setattr(ticket_worker, "run", fail_runtime)
+    monkeypatch.setattr(ticket_worker.sys, "argv", ["ticket_worker"])
+    with caplog.at_level(logging.ERROR, logger="shoppilot.ticket_worker"):
+        rc = ticket_worker.main()
+    assert rc == 1
+    assert "Ticket worker could not start (RuntimeError): Ticket worker shared quota mode requires GEMINI_SHARED_BUDGET=true" in caplog.text
+
+    caplog.clear()
+
+    async def fail_pg():
+        raise psycopg.OperationalError("connection failed: password=supersecret host=db.internal")
+
+    monkeypatch.setattr(ticket_worker, "run", fail_pg)
+    with caplog.at_level(logging.ERROR, logger="shoppilot.ticket_worker"):
+        rc = ticket_worker.main()
+    assert rc == 1
+    assert "supersecret" not in caplog.text
+    assert "db.internal" not in caplog.text
+    assert "Ticket worker could not start (OperationalError):" in caplog.text

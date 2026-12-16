@@ -77,10 +77,10 @@ _CURRENCY_ATTACHED_NUMBER = re.compile(
 )
 _NEGATED_PRICE_CUE = re.compile(
     r"\b(?:not|n't|never|no|without|except|excluding|exclude)\s+"
-    r"(?:under|below|less than|lower than|at most|up to|upto|over|above|more than|greater than|at least|between)\b"
+    r"(?:under|below|less th[ae]n|lower th[ae]n|at most|up to|upto|over|above|more th[ae]n|greater th[ae]n|at least|between)\b"
 )
 _AMBIGUOUS_PRICE_CUE = re.compile(
-    rf"(?<!\w)(?:around|about|approx(?:imately)?|roughly|nearly|near|close to)\s+{_CURRENCY_PREFIX}{_AMOUNT_BODY}"
+    rf"(?<!\w)(?:around|about|approx(?:imately)?|roughly|nearly|near|close to)\s+{_CURRENCY_PREFIX}?{_AMOUNT_BODY}"
     rf"|(?<!\w)(?:price|priced|cost)\s+(?:around|about|near)\s+{_AMOUNT_BODY}"
 )
 _PRICE_RANGE_PATTERNS = (
@@ -89,19 +89,33 @@ _PRICE_RANGE_PATTERNS = (
     re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:-|–|—|to)\s*{_PRICE_VALUE}"),
     re.compile(rf"(?<!\w){_AMOUNT_BODY}{_CURRENCY_SUFFIX}\s*(?:-|–|—|to)\s*{_PRICE_VALUE}"),
 )
-_LOWER_PRICE_PATTERNS = (
+_LOWER_PRICE_STRICT = (
     re.compile(
-        rf"(?<!\w)(?:over|more than|greater than|above|higher than|at least|minimum|min|starting (?:at|from)|>=|>)\s*{_PRICE_VALUE}"
+        rf"(?<!\w)(?:over|more th[ae]n|greater th[ae]n|above|higher th[ae]n|>)\s*{_PRICE_VALUE}"
+    ),
+)
+_LOWER_PRICE_INCLUSIVE = (
+    re.compile(
+        rf"(?<!\w)(?:at least|minimum|min|starting (?:at|from)|>=)\s*{_PRICE_VALUE}"
     ),
     re.compile(rf"(?<!\w)from\s+{_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?"),
     re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:\+|and above|or more|and up|or higher)\b"),
 )
-_UPPER_PRICE_PATTERNS = (
+_LOWER_PRICE_PATTERNS = _LOWER_PRICE_STRICT + _LOWER_PRICE_INCLUSIVE
+_UPPER_PRICE_STRICT = (
     re.compile(
-        rf"(?<!\w)(?:under|less than|lower than|below|cheaper than|at most|maximum|max|up to|upto|within|<=|<)\s*{_PRICE_VALUE}"
+        rf"(?<!\w)(?:under|less th[ae]n|lower th[ae]n|below|cheaper th[ae]n|<)\s*{_PRICE_VALUE}"
+    ),
+)
+_UPPER_PRICE_INCLUSIVE = (
+    re.compile(
+        rf"(?<!\w)(?:at most|maximum|max|up to|upto|within|<=)\s*{_PRICE_VALUE}"
     ),
     re.compile(rf"(?<!\w){_CURRENCY_PREFIX}{_AMOUNT_BODY}{_CURRENCY_SUFFIX}?\s*(?:or less|and below|or under|or lower)\b"),
 )
+_UPPER_PRICE_PATTERNS = _UPPER_PRICE_STRICT + _UPPER_PRICE_INCLUSIVE
+_INR_CURRENCY_CUE = re.compile(r"(?:₹|\binr\b|\brs\.?\b|\brupees?\b)")
+_NON_INR_CURRENCY_CUE = re.compile(r"(?:[$€£¥]|\busd\b|\beur\b|\bgbp\b|\bdollars?\b|\beuros?\b|\bpounds?\b)")
 _STATUS_NEGATION_PREFIX = re.compile(
     r"(?:(?:\bnot|\b[a-z]+n't|\bnever|\bno|\bnon|\bwithout|\bexcept|\bexcluding|\bexclude|\bother than|\bapart from)"
     r"(?:\s+(?:the|a|an|in|with|status|been|are|is|were|to|be))*|non-)\s*$"
@@ -332,14 +346,23 @@ def _parse_decimal(whole: str | None, frac: str | None) -> Decimal | None:
         return None
 
 
-def _extract_price_bounds(text_norm: str) -> tuple[set[Decimal], set[Decimal], bool]:
+def _extract_price_bounds_with_ops(
+    text_norm: str,
+) -> tuple[dict[Decimal, Literal["gt", "gte"]], dict[Decimal, Literal["lt", "lte"]], bool, str]:
     if _NEGATED_PRICE_CUE.search(text_norm) or _AMBIGUOUS_PRICE_CUE.search(text_norm):
-        return set(), set(), True
+        return {}, {}, True, text_norm
+    if _INR_CURRENCY_CUE.search(text_norm) and _NON_INR_CURRENCY_CUE.search(text_norm):
+        return {}, {}, True, text_norm
 
-    lower_bounds: set[Decimal] = set()
-    upper_bounds: set[Decimal] = set()
+    lower_bounds: dict[Decimal, Literal["gt", "gte"]] = {}
+    upper_bounds: dict[Decimal, Literal["lt", "lte"]] = {}
     unrepresentable = False
     remaining = text_norm
+
+    def _blank(text: str, spans: list[tuple[int, int]]) -> str:
+        for start, end in reversed(spans):
+            text = text[:start] + (" " * (end - start)) + text[end:]
+        return text
 
     for pattern in _PRICE_RANGE_PATTERNS:
         spans: list[tuple[int, int]] = []
@@ -350,25 +373,40 @@ def _extract_price_bounds(text_norm: str) -> tuple[set[Decimal], set[Decimal], b
                 if low > high:
                     unrepresentable = True
                 else:
-                    lower_bounds.add(low)
-                    upper_bounds.add(high)
+                    lower_bounds[low] = "gte"
+                    upper_bounds[high] = "lte"
                 spans.append(match.span())
-        for start, end in reversed(spans):
-            remaining = remaining[:start] + (" " * (end - start)) + remaining[end:]
+        remaining = _blank(remaining, spans)
 
-    for pattern in _LOWER_PRICE_PATTERNS:
-        for match in pattern.finditer(remaining):
-            val = _parse_decimal(match.group(1), match.group(2))
-            if val is not None:
-                lower_bounds.add(val)
+    for op, patterns in (("gt", _LOWER_PRICE_STRICT), ("gte", _LOWER_PRICE_INCLUSIVE)):
+        for pattern in patterns:
+            spans = []
+            for match in pattern.finditer(remaining):
+                val = _parse_decimal(match.group(1), match.group(2))
+                if val is not None:
+                    lower_bounds[val] = op
+                    spans.append(match.span())
+            remaining = _blank(remaining, spans)
 
-    for pattern in _UPPER_PRICE_PATTERNS:
-        for match in pattern.finditer(remaining):
-            val = _parse_decimal(match.group(1), match.group(2))
-            if val is not None:
-                upper_bounds.add(val)
+    for op, patterns in (("lt", _UPPER_PRICE_STRICT), ("lte", _UPPER_PRICE_INCLUSIVE)):
+        for pattern in patterns:
+            spans = []
+            for match in pattern.finditer(remaining):
+                val = _parse_decimal(match.group(1), match.group(2))
+                if val is not None:
+                    upper_bounds[val] = op
+                    spans.append(match.span())
+            remaining = _blank(remaining, spans)
 
-    return lower_bounds, upper_bounds, unrepresentable
+    if lower_bounds and upper_bounds and max(lower_bounds) > min(upper_bounds):
+        unrepresentable = True
+
+    return lower_bounds, upper_bounds, unrepresentable, remaining
+
+
+def _extract_price_bounds(text_norm: str) -> tuple[set[Decimal], set[Decimal], bool]:
+    lower_bounds, upper_bounds, unrepresentable, _ = _extract_price_bounds_with_ops(text_norm)
+    return set(lower_bounds), set(upper_bounds), unrepresentable
 
 
 def _has_integer_cue(text_norm: str, value: int) -> bool:

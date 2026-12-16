@@ -19,12 +19,14 @@ import asyncio
 import copy
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 
 from app.core.observability import log_stage_event, provider_metrics
 from app.core.provider_concurrency import (
@@ -41,7 +43,7 @@ from app.schemas.request_plan import (
     RequestedField,
     TicketLookupParams,
 )
-from app.services import chat_selection, rag
+from app.services import chat_selection, plan_resolver, rag
 from app.services.capabilities import ApplicationCapability, build_application_capability
 from app.services.chat_intent import observe_classification, observe_selection, social_reply
 from app.services.chat_tools import corroborates
@@ -51,7 +53,7 @@ from app.services.rag_output import _invalid_json_constant, _unique_object
 
 logger = logging.getLogger(__name__)
 
-PLANNER_TIMEOUT_SECONDS = 12.0
+PLANNER_TIMEOUT_SECONDS = 18.0
 PLANNER_ADMISSION_WAIT_SECONDS = 2.0
 PLANNER_MAX_OUTPUT_TOKENS = 512
 MAX_PLAN_BYTES = 4096
@@ -248,11 +250,55 @@ def _has_conversation_context(
     return bool(parsed)
 
 
+_CATALOGUE_BROWSE = re.compile(
+    r"^(?:(?:can|could|would) you )?(?:show|list|view|see|display|browse)"
+    r"(?: me)?(?: all)?(?: the)? (?:product )?(?:products?|catalog(?:ue)?)$"
+)
+_PRICE_FILTER_FILLER = frozenset(
+    "show list view see find display get give me all the a an any "
+    "products product items item catalog catalogue that are is with "
+    "price priced cost costing in range".split()
+)
+_CANCEL_ORDER_FAST_PATH = re.compile(
+    r"^(?:please )?(?:(?:can|could|would|will) you |(?:i want|i need|i'd like) (?:you )?to )?"
+    r"(?:please )?cancel (?:(?:my|the) )?"
+    rf"(?:(?P<latest>latest|newest|most recent|last) order|order (?:#|id )?(?P<id>{tools.UUID_PATTERN}))$"
+)
+
+
+def _fast_path_price_search(text: str) -> dict[str, Any] | None:
+    if not re.search(r"\b(?:products?|items?|catalog(?:ue)?)\b", text):
+        return None
+    lower_bounds, upper_bounds, unrepresentable, remaining = plan_resolver._extract_price_bounds_with_ops(text)
+    if unrepresentable or (not lower_bounds and not upper_bounds):
+        return None
+    if len(lower_bounds) > 1 or len(upper_bounds) > 1:
+        return None
+    if any(token not in _PRICE_FILTER_FILLER for token in remaining.split()):
+        return None
+    params: dict[str, Any] = {}
+    if lower_bounds:
+        val, op = next(iter(lower_bounds.items()))
+        params["min_price"] = {"amount": str(val), "comparison": op}
+    if upper_bounds:
+        val, op = next(iter(upper_bounds.items()))
+        params["max_price"] = {"amount": str(val), "comparison": op}
+    return params
+
+
+def _validated_fast_plan(payload: dict[str, Any]) -> RequestPlan | None:
+    try:
+        return RequestPlan.model_validate(payload)
+    except ValidationError:
+        return None
+
+
 def try_fast_path(
     question: str,
     *,
     selected_product_id: UUID | str | None = None,
     has_conversation_context: bool = False,
+    capabilities: ApplicationCapability | None = None,
 ) -> RequestPlan | None:
     """Return a validated RequestPlan for unambiguous zero-LLM fast paths, else None."""
     if social_reply(question) is not None:
@@ -264,14 +310,34 @@ def try_fast_path(
         )
 
     text = chat_selection.normalized_request(question)
-    if chat_selection.unsupported_action(text) or chat_selection.conflicting_request(text):
+    if chat_selection.conflicting_request(text):
+        return None
+
+    if (capabilities is None or not capabilities.is_unavailable("cancel_order")) and (
+        cancel_match := _CANCEL_ORDER_FAST_PATH.fullmatch(text)
+    ):
+        entity = (
+            {"type": "order", "selector": "latest"}
+            if cancel_match.group("latest")
+            else {"type": "order", "selector": "id", "id": cancel_match.group("id")}
+        )
+        return _validated_fast_plan(
+            {
+                "intent": "order",
+                "operation": "cancel_order",
+                "entity": entity,
+                "parameters": {},
+            }
+        )
+
+    if chat_selection.unsupported_action(text):
         return None
 
     explicit_sku = chat_selection.explicit_product_sku(text)
     if explicit_sku is not None:
         proposed = tools.ProductSearch(query=explicit_sku)
         if corroborates(proposed, question):
-            return RequestPlan.model_validate(
+            return _validated_fast_plan(
                 {
                     "intent": "product",
                     "operation": "search_products",
@@ -281,11 +347,47 @@ def try_fast_path(
                 }
             )
 
+    explicit_name = chat_selection.explicit_product_name(text)
+    if explicit_name is not None:
+        proposed = tools.ProductSearch(query=explicit_name)
+        if corroborates(proposed, question):
+            return _validated_fast_plan(
+                {
+                    "intent": "product",
+                    "operation": "search_products",
+                    "entity": {"type": "product", "selector": "none"},
+                    "requested_fields": _product_requested_fields(text),
+                    "parameters": {"query": explicit_name},
+                }
+            )
+
+    if (price_params := _fast_path_price_search(text)) is not None:
+        return _validated_fast_plan(
+            {
+                "intent": "product",
+                "operation": "search_products",
+                "entity": {"type": "product", "selector": "none"},
+                "requested_fields": ["name", "price", "stock", "availability"],
+                "parameters": price_params,
+            }
+        )
+
+    if (_CATALOGUE_BROWSE.fullmatch(text) or chat_selection.catalogue_count(text)) and selected_product_id is None:
+        return _validated_fast_plan(
+            {
+                "intent": "product",
+                "operation": "search_products",
+                "entity": {"type": "product", "selector": "none"},
+                "requested_fields": ["name", "price", "stock", "availability"],
+                "parameters": {},
+            }
+        )
+
     generic = chat_selection.generic_product_question(text)
     selected_detail = chat_selection.selected_product_detail_question(text)
     if generic or selected_detail:
         if selected_product_id is not None:
-            return RequestPlan.model_validate(
+            return _validated_fast_plan(
                 {
                     "intent": "product",
                     "operation": "search_products",
@@ -296,7 +398,7 @@ def try_fast_path(
                 }
             )
         if generic and not has_conversation_context:
-            return RequestPlan.model_validate(
+            return _validated_fast_plan(
                 {
                     "intent": "clarify",
                     "operation": "clarify",
@@ -306,27 +408,63 @@ def try_fast_path(
             )
 
     if not chat_selection.unavailable_order_facts(text) and not chat_selection.PRODUCT_POLICY_SUBJECT.search(text):
-        detail = chat_selection.detail_request(text, indirect=False)
-        if detail is not None and detail.kind in {"order", "ticket"} and detail.selector.get("by") == "id":
-            target_id = detail.selector["id"]
-            if detail.kind == "order":
-                return RequestPlan.model_validate(
-                    {
-                        "intent": "order",
-                        "operation": "get_order",
-                        "entity": {"type": "order", "selector": "id", "id": target_id},
-                        "requested_fields": ["status", "total", "created_at", "items"],
-                    }
-                )
-            return RequestPlan.model_validate(
+        order_list = chat_selection.list_request(text, "order", indirect=False)
+        if order_list is not None:
+            return _validated_fast_plan(
                 {
-                    "intent": "ticket",
-                    "operation": "get_ticket",
-                    "entity": {"type": "ticket", "selector": "id", "id": target_id},
-                    "requested_fields": ["subject", "status", "messages"] if detail.include_messages else ["subject", "status", "updated_at"],
-                    "parameters": {"include_messages": detail.include_messages},
+                    "intent": "order",
+                    "operation": "list_orders",
+                    "entity": {"type": "order", "selector": "none"},
+                    "requested_fields": ["status", "total", "created_at"],
+                    "parameters": order_list,
                 }
             )
+
+        ticket_list = chat_selection.list_request(text, "ticket", indirect=False)
+        if ticket_list is not None:
+            return _validated_fast_plan(
+                {
+                    "intent": "ticket",
+                    "operation": "list_tickets",
+                    "entity": {"type": "ticket", "selector": "none"},
+                    "requested_fields": ["subject", "status", "updated_at"],
+                    "parameters": ticket_list,
+                }
+            )
+
+        detail = chat_selection.detail_request(text, indirect=False)
+        if detail is not None and detail.kind in {"order", "ticket"}:
+            selector = detail.selector.get("by")
+            if selector in {"id", "latest", "sole_open"} or (selector == "reference" and has_conversation_context):
+                entity: dict[str, Any] = {"type": detail.kind, "selector": selector}
+                if selector == "id":
+                    entity["id"] = detail.selector["id"]
+                elif selector == "reference" and "position" in detail.selector:
+                    entity["position"] = detail.selector["position"]
+                if detail.kind == "order":
+                    return _validated_fast_plan(
+                        {
+                            "intent": "order",
+                            "operation": "get_order",
+                            "entity": entity,
+                            "requested_fields": ["status", "total", "created_at", "items"],
+                            "follow_up_to_previous": selector == "reference",
+                        }
+                    )
+                return _validated_fast_plan(
+                    {
+                        "intent": "ticket",
+                        "operation": "get_ticket",
+                        "entity": entity,
+                        "requested_fields": (
+                            ["subject", "status", "messages"]
+                            if detail.include_messages
+                            else ["subject", "status", "updated_at"]
+                        ),
+                        "parameters": {"include_messages": detail.include_messages},
+                        "follow_up_to_previous": selector == "reference",
+                    }
+                )
 
     return None
 
@@ -390,6 +528,7 @@ async def plan_request(
     capabilities: ApplicationCapability | None = None,
 ) -> PlannerResult:
     """Plan one customer request via deterministic fast path or one structured LLM call."""
+    cap = capabilities if capabilities is not None else build_application_capability()
     fast_plan = try_fast_path(
         question,
         selected_product_id=selected_product_id,
@@ -398,6 +537,7 @@ async def plan_request(
             or selected_order_id is not None
             or _has_conversation_context(history, verified_reference_kind)
         ),
+        capabilities=cap,
     )
     if fast_plan is not None:
         observe_classification("fast_path")
@@ -428,7 +568,6 @@ async def plan_request(
         verified_reference_kind=verified_reference_kind,
         verified_context=verified_context,
     )
-    cap = capabilities if capabilities is not None else build_application_capability()
     instruction = f"{PLANNER_INSTRUCTION}\n{cap.prompt_summary()}"
     if selected_product_id is not None or selected_order_id is not None or (verified_context and any(verified_context.values())):
         instruction += STRUCTURED_CONTEXT_INSTRUCTION

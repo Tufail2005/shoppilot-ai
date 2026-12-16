@@ -18,6 +18,10 @@ services:
         value: "true"
       - key: GEMINI_GENERATION_MODEL
         value: gemini-3.5-flash-lite
+      - key: GEMINI_GENERATION_MAX_CONCURRENCY
+        value: "1"
+      - key: GEMINI_EMBEDDING_MAX_CONCURRENCY
+        value: "2"
       - key: PROXY_HEADERS_ENABLED
         value: "true"
       - key: FORWARDED_ALLOW_IPS
@@ -32,12 +36,16 @@ services:
         value: "5242880"
       - key: MAX_MULTIPART_BODY_BYTES
         value: "6291456"
+      - key: INGESTION_CPU_MAX_CONCURRENCY
+        value: "1"
       - key: TICKET_WORKER_ENABLED
         value: "0"
       - key: TICKET_WORKER_QUOTA_MODE
         value: shared
       - key: TICKET_WORKER_HEALTH_PATH
         value: /tmp/shoppilot-ticket-worker-health
+      - key: TICKET_WORKER_IDLE_MAX_SECONDS
+        value: "5"
       - key: TICKET_GEMINI_GENERATION_MODEL
         value: gemini-3.5-flash-lite
       - key: TICKET_WORKER_DAILY_HTTP_LIMIT

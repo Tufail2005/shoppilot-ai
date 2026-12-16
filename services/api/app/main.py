@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
@@ -124,54 +125,79 @@ class PrivateAccountReads:
         return await self.app(scope, receive, private_response)
 
 
+_STARTUP_CREDENTIAL_RE = re.compile(r"(://[^:\s/]+:)[^@\s]+(@)")
+
+
+def _sanitize_startup_error(exc: Exception) -> str:
+    if isinstance(exc, psycopg.Error):
+        sqlstate = getattr(exc, "sqlstate", None)
+        return f"database error (sqlstate={sqlstate})" if sqlstate else "database connection or query failed"
+    if isinstance(exc, PoolTimeout):
+        return "database pool timeout"
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return _STARTUP_CREDENTIAL_RE.sub(r"\1[REDACTED]@", str(exc))
+    return type(exc).__name__
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    validate_provider_budget(settings)
-    validate_production_settings(settings)
-    if settings.gemini_shared_budget:
-        for group, model in (("generation", settings.gemini_generation_model), ("embedding", EMBEDDING_MODEL)):
-            budget = SharedProviderBudget(str(settings.database_url), group, model)
-            await asyncio.to_thread(budget.ensure_ready)
+    started = False
+    try:
+        validate_provider_budget(settings)
+        validate_production_settings(settings)
+        if settings.gemini_shared_budget:
+            for group, model in (("generation", settings.gemini_generation_model), ("embedding", EMBEDDING_MODEL)):
+                budget = SharedProviderBudget(str(settings.database_url), group, model)
+                await asyncio.to_thread(budget.ensure_ready)
 
-    limiters = ProviderLimiters.from_settings(settings)
-    app.state.provider_limiters = limiters
+        limiters = ProviderLimiters.from_settings(settings)
+        app.state.provider_limiters = limiters
 
-    async with (
-        aclosing(init_db(app)) as database,
-        checkpoint_connections(str(settings.database_url)) as checkpoint_pool,
-    ):
-        await anext(database)
-        app.state.chat_graph = ChatGraph(checkpoint_pool)
-        try:
-            start_auth_executor()
-            start_cpu_executor()
-            start_storage_executors()
-            reset_cleanup_manager()
-            await start_document_recovery(app.state.db)
-            await start_order_expiry_sweep(app.state.db)
-            yield
-        finally:
-            # Phase 6.12 shutdown order. Each step is bounded and none
-            # claims completion it did not observe.
-            #
-            # Refuse uploads/downloads before draining owned cleanup.
-            await close_upload_executor()
-            # 2. Stop periodic maintenance loops so no new database work
-            #    starts while the pool is still open.
-            await stop_order_expiry_sweep(grace=SHUTDOWN_GRACE_SECONDS)
-            await stop_document_recovery(grace=SHUTDOWN_GRACE_SECONDS)
-            # 3. Drain cancellation markers (short, fenced DB writes).
-            await aclose_document_cancellation(grace=SHUTDOWN_GRACE_SECONDS)
-            # 4. Let cleanup operations this process already owns finish.
-            #    The cleanup executor stays OPEN for that drain, and is
-            #    closed only afterwards.
-            await get_cleanup_manager().aclose(
-                grace=settings.document_cleanup_shutdown_grace_seconds
+        async with (
+            aclosing(init_db(app)) as database,
+            checkpoint_connections(str(settings.database_url)) as checkpoint_pool,
+        ):
+            await anext(database)
+            app.state.chat_graph = ChatGraph(checkpoint_pool)
+            try:
+                start_auth_executor()
+                start_cpu_executor()
+                start_storage_executors()
+                reset_cleanup_manager()
+                await start_document_recovery(app.state.db)
+                await start_order_expiry_sweep(app.state.db)
+                started = True
+                yield
+            finally:
+                # Phase 6.12 shutdown order. Each step is bounded and none
+                # claims completion it did not observe.
+                #
+                # Refuse uploads/downloads before draining owned cleanup.
+                await close_upload_executor()
+                # 2. Stop periodic maintenance loops so no new database work
+                #    starts while the pool is still open.
+                await stop_order_expiry_sweep(grace=SHUTDOWN_GRACE_SECONDS)
+                await stop_document_recovery(grace=SHUTDOWN_GRACE_SECONDS)
+                # 3. Drain cancellation markers (short, fenced DB writes).
+                await aclose_document_cancellation(grace=SHUTDOWN_GRACE_SECONDS)
+                # 4. Let cleanup operations this process already owns finish.
+                #    The cleanup executor stays OPEN for that drain, and is
+                #    closed only afterwards.
+                await get_cleanup_manager().aclose(
+                    grace=settings.document_cleanup_shutdown_grace_seconds
+                )
+                await close_cleanup_executor()
+                await asyncio.gather(
+                    limiters.aclose(), close_auth_executor(), close_cpu_executor()
+                )
+    except Exception as exc:
+        if not started:
+            logger.error(
+                "FastAPI startup failed (%s): %s",
+                type(exc).__name__,
+                _sanitize_startup_error(exc),
             )
-            await close_cleanup_executor()
-            await asyncio.gather(
-                limiters.aclose(), close_auth_executor(), close_cpu_executor()
-            )
+        raise
 
 
 app = FastAPI(

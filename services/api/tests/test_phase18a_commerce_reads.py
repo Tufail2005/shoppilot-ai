@@ -14,6 +14,7 @@ from tests.test_admin_overview import bearer_accounts, db  # noqa: F401
 
 ORDER = "20000000-0000-0000-0000-000000000001"
 TICKET = "30000000-0000-0000-0000-000000000001"
+SECOND_TICKET = "30000000-0000-0000-0000-000000000002"
 FUNCTION = "shoppilot_ticket.admin_commerce_customer_labels(uuid,text,uuid[])"
 LABELS = "select * from shoppilot_ticket.admin_commerce_customer_labels(%s, %s, %s::uuid[])"
 
@@ -57,10 +58,11 @@ def test_owner_order_filters_summary_and_pagination(db, customer_client, monkeyp
 def test_ticket_filters_preserve_default_and_scope(db, customer_client):
     default = customer_client.get("/tickets").json()
     assert default["total"] == 2
-    assert default["items"][0]["id"] == TICKET
-    assert "customer_label" not in default["items"][0]
+    assert default["items"][0]["created_at"] == default["items"][1]["created_at"]
+    assert [item["id"] for item in default["items"]] == [SECOND_TICKET, TICKET]
+    assert all("customer_label" not in item for item in default["items"])
     filters = {"status": "resolved", "priority": "medium", "order_id": ORDER, "customer_view": "true"}
-    assert customer_client.get("/tickets", params=filters).json()["items"] == [default["items"][0]]
+    assert customer_client.get("/tickets", params=filters).json()["items"] == [default["items"][1]]
     assert customer_client.get("/tickets", params={**filters, "offset": 1}).json()["total"] == 1
     assert customer_client.get("/tickets", params={**filters, "priority": "low"}).json()["total"] == 0
     assert customer_client.get("/tickets", params={"order_id": ORDER[:-1] + "4"}).json()["total"] == 0
