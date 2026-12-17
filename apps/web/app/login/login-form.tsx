@@ -1,8 +1,9 @@
 "use client";
 
 import { isAuthError, type Session } from "@supabase/supabase-js";
+import { Check, Copy } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 
 import { ApiError, getMe } from "@/lib/api";
 import { postLoginDestination } from "@/lib/login-redirect";
@@ -12,6 +13,11 @@ import { PasswordInput } from "./password-input";
 
 const subscribeToHydration = () => () => {};
 
+const DEMO_CREDENTIALS = {
+  email: "testtufail@gmail.com",
+  password: "123456",
+} as const;
+
 export function LoginForm({ redirectTo }: { redirectTo: string }) {
   const router = useRouter();
   const hydrated = useSyncExternalStore(subscribeToHydration, () => true, () => false);
@@ -20,6 +26,32 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retrySession, setRetrySession] = useState<Session | null>(null);
+  const [copiedField, setCopiedField] = useState<"email" | "password" | null>(null);
+
+  useEffect(() => {
+    if (!copiedField) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => setCopiedField(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedField]);
+
+  async function copyDemoField(field: "email" | "password", value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+    } catch {
+      setCopiedField(null);
+    }
+  }
+
+  function applyDemoCredentials() {
+    setEmail(DEMO_CREDENTIALS.email);
+    setPassword(DEMO_CREDENTIALS.password);
+    setError(null);
+    setRetrySession(null);
+  }
 
   async function completeSignIn(session: Session) {
     setLoading(true);
@@ -91,7 +123,8 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
   }
 
   return (
-    <form method="post" onSubmit={handleSubmit} className="space-y-5">
+    <>
+      <form method="post" onSubmit={handleSubmit} className="space-y-5">
       {/* Error */}
       {error && (
         <div
@@ -167,5 +200,69 @@ export function LoginForm({ redirectTo }: { redirectTo: string }) {
         )}
       </button>
     </form>
+
+    <section
+      aria-labelledby="demo-account-heading"
+      className="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-4"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="demo-account-heading" className="text-sm font-semibold text-slate-950">
+          Demo Account
+        </h2>
+        <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-xs font-medium text-slate-700">
+          Customer
+        </span>
+      </div>
+
+      <p className="mt-1 text-xs leading-5 text-slate-600">
+        Try ShopPilot AI using the demo account without creating a new account.
+      </p>
+
+      <div className="mt-3 space-y-2 text-xs">
+        {(
+          [
+            { key: "email", label: "Email", value: DEMO_CREDENTIALS.email },
+            { key: "password", label: "Password", value: DEMO_CREDENTIALS.password },
+          ] as const
+        ).map(({ key, label, value }) => {
+          const isCopied = copiedField === key;
+          const Icon = isCopied ? Check : Copy;
+
+          return (
+            <div
+              key={key}
+              className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2"
+            >
+              <div className="min-w-0">
+                <span className="text-slate-500">{label}: </span>
+                <span className="font-mono font-medium text-slate-900 break-all">
+                  {value}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void copyDemoField(key, value)}
+                aria-label={isCopied ? `Copied demo ${key}` : `Copy demo ${key}`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 hover:text-slate-950"
+              >
+                <Icon size={13} aria-hidden />
+                <span>{isCopied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      <button
+        type="button"
+        onClick={applyDemoCredentials}
+        disabled={loading || !hydrated}
+        className="mt-3 flex h-10 w-full items-center justify-center rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-900 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        Use Demo Credentials
+      </button>
+    </section>
+    </>
   );
 }
