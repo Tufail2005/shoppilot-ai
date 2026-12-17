@@ -253,7 +253,7 @@ app.include_router(chat.feedback_router)
 app.include_router(me.router)
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "ok"}
 
